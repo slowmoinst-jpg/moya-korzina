@@ -6,6 +6,7 @@
     "dev": "tsx src/server.ts",
     "build": "vite build && tsc -p tsconfig.server.json",
     "build:apk": "vite build --base=./ --outDir=android/app/app/src/main/assets/ui",
+    "test": "node --import tsx --test client/utils/trust.test.ts client/utils/unconfirmed.test.ts",
     "start": "node dist/server/server.js",
     "lint": "tsc --noEmit && tsc -p tsconfig.server.json --noEmit"
   },

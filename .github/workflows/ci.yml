@@ -1,0 +1,51 @@
+# Проверки на каждый pull request и на main. До этого прогон жил только на
+# сервере после выкладки, и красный main обнаруживался уже в бою.
+#
+# Порядок шагов важен: сверка оптимизаторов (tests/test_optimizer_parity.py)
+# запускает клиентский оптимизатор через tsx, поэтому npm ci идёт раньше pytest.
+name: checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Зависимости
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          npm ci
+
+      - name: Тесты Python и сверка оптимизаторов
+        run: python -m pytest -q
+
+      - name: Типы (tsc)
+        run: npm run lint
+
+      - name: Тесты клиента
+        run: npm test
+
+      - name: Сборка интерфейса
+        run: npx vite build
