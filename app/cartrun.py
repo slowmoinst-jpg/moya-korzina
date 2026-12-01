@@ -878,7 +878,7 @@ def progress(report: dict, *, by: str = DEVICE) -> Row:
     if code not in networks():
         raise ValueError(f"для сети «{code or '—'}» строки сборки нет")
     state = str(report.get("state") or GOING).strip().lower()
-    if state not in (GOING, EMPTY, FAILED):
+    if state not in (GOING, EMPTY, FAILED, REFUSED):
         state = GOING
     with _START:
         current = get(code)

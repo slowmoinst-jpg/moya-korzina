@@ -178,6 +178,7 @@ export interface StorePerk {
 
 export type StoreQuoteReason =
   | 'login'
+  | 'address'
   | 'refused'
   | 'empty'
   | 'cant'

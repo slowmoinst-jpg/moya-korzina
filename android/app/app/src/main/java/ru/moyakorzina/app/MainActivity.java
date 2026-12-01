@@ -7022,9 +7022,20 @@ public class MainActivity extends Activity {
             String stage = res.optString("stage", "");
             String why = res.optString("why", "");
 
-            // Пятёрочка: «обрыв» — это 403 защиты сети, спрятанный CORS «*». Её куки обновляет
-            // только скрипт своей страницы, robots.txt этого не умеет (эмулятор, 09.11.2026).
+            // Статус 0 не подтверждает ни отсутствие товара, ни истечение сессии.
             boolean pyatNet = "pyaterochka".equals(r.code) && "net".equals(stage);
+            if (pyatNet && r.deadline > 0 && r.slot != null) {
+                // У короткой фоновой попытки нет надёжного результата. Не повторяем возможную запись:
+                // экран предложит открыть магазин и сверить корзину в обычном режиме сборки.
+                if (superseded(r)) { supersede(r); return; }
+                endBackground(r, "failed", why);
+                return;
+            }
+            if ("dixy".equals(r.code) && "wall".equals(stage)) {
+                memory().edit().putLong("apiblock." + r.code, System.currentTimeMillis() + ASK_WAIT_MS).apply();
+                endBackground(r, "refused", why);
+                return;
+            }
             // Куку лечим только на быстрый отказ защиты при живой связи (fast из cartapi.js): таймаут, обрыв посреди
             // записи и телефон без сети ею не лечатся. И не чаще HEAL_GAP_MS: лечили недавно, и не помогло — дальше
             // стена и касания.
@@ -7060,7 +7071,7 @@ public class MainActivity extends Activity {
                 return;
             }
 
-            if ("address".equals(stage)) {
+            if ("address".equals(stage) || ("dixy".equals(r.code) && "auth".equals(stage))) {
                 for (int i = 0; i < skippedLines.size(); i++) {
                     JSONObject sLine = skippedLines.get(i);
                     String sWhy = skippedReasons.get(i);

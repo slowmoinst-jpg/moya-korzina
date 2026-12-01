@@ -922,6 +922,29 @@ def test_pyaterochka_edit_waits_for_the_peek_and_writes_by_its_memo():
 
 
 @pytest.mark.skipif(NODE is None, reason="node не установлен")
+def test_dixy_asks_for_an_address_only_after_an_explicit_answer():
+    result = _run_node_script(FAKE_XHR + """
+global.localStorage = {};
+let answer;
+fakeXhr(() => answer);
+(async function () {
+  const cases = [false, 'false', 0, '0', {}, '<html></html>',
+                 {__status: 401}, {__status: 403}, {__status: 429}, {__status: 503, action: 'showMap'}];
+  const results = [];
+  for (const value of cases) {
+    answer = ['object', 'string'].includes(typeof value) && value !== 'false' && value !== '0'
+             ? value : {storeDefined: value};
+    const r = await api.run({chain: 'dixy', lines: [{sku: '3001', target: 1}], pause_ms: 300});
+    results.push([r.stage, seen.splice(0).length]);
+  }
+  console.log(JSON.stringify(results));
+})();
+""")
+    assert result == [[stage, 1] for stage in (
+        "address", "address", "address", "address", "read", "read", "auth", "wall", "wall", "read")]
+
+
+@pytest.mark.skipif(NODE is None, reason="node не установлен")
 def test_dixy_asks_the_store_once_and_rereads_only_after_a_change():
     """Магазин Дикси спрашиваем раз в 6 часов, а не при каждом запуске приложения (метка в localStorage:
     первая правка после запуска шла шестью запросами, 4,4 с), а корзину перечитываем, только если меняли."""

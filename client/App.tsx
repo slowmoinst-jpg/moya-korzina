@@ -1223,6 +1223,7 @@ export const App: React.FC = () => {
         isDesktop={isDesktop}
         activeCollecting={collectingChains}
         collectionNotice={collectionNotice}
+        pendingPyat={Boolean(collection?.localStamp === basketStamp && collection?.expired && !collection.syncing && collection.pending.includes('pyaterochka'))}
         reportStores={collection?.starting.filter((code) => !collection.pending.includes(code) && ws.storeQuotes?.[code]?.stamp === collection.stamp) || []}
         onChangeView={handleChangeView}
         onUpdateQty={handleUpdateQty}

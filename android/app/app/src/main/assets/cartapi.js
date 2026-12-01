@@ -1169,6 +1169,15 @@ var KZ_CARTAPI = (function () {
     return fd;
   }
 
+  function dixyReadFailure(result, makeFail) {
+    var status = result.status;
+    if (status === 0) return makeFail('net', 0, 'Дикси: обрыв сети');
+    if (status === 401) return makeFail('auth', status, 'Дикси: требуется вход');
+    if (status === 403 || status === 429) return makeFail('wall', status, 'Дикси: сеть ограничила запросы (' + status + ')');
+    if (status < 200 || status >= 300) return makeFail('read', status, 'Дикси: ошибка чтения (' + status + ')');
+    return null;
+  }
+
   var DIXY_STORE_MS = 6 * 3600 * 1000;
   // Корзина Дикси из последнего ответа сети — та же память, что у Пятёрочки (1.41): чтение корзины у
   // Дикси считает скидки и занимает от 0,3 до 1,4 с (замер 13.11.2026), а правка читала её дважды.
@@ -1190,11 +1199,14 @@ var KZ_CARTAPI = (function () {
       var chkFd = new FormData();
       chkFd.append('action', 'isStoreDefined');
       var chkRes = await httpReq('POST', '/ajax/ajax.php', null, chkFd);
-      if (chkRes.status === 0) {
-        return makeFail('net', 0, 'Дикси: обрыв сети');
-      }
-      if (!chkRes.json || !chkRes.json.storeDefined) {
+      var checkFailure = dixyReadFailure(chkRes, makeFail);
+      if (checkFailure) return checkFailure;
+      var defined = chkRes.json && chkRes.json.storeDefined;
+      if ([false, 0, '0', 'false'].indexOf(defined) >= 0 || (chkRes.json && chkRes.json.action === 'showMap')) {
         return makeFail('address', chkRes.status, 'Дикси: на сайте сети не выбран магазин или адрес');
+      }
+      if ([true, 1, '1', 'true'].indexOf(defined) < 0) {
+        return makeFail('read', chkRes.status, 'Дикси: сеть не подтвердила выбор магазина');
       }
       try { localStorage['kz.dixy.store'] = String(Date.now()); } catch (e) {}
     }
@@ -1242,8 +1254,10 @@ var KZ_CARTAPI = (function () {
     if (!parsed) {
       await pace(pauseMs, burst);
       var initRes = await httpReq('POST', '/ajax/ajax.php', null, dixyFormData('calculateDiscounts', 0, 0));
-      if (initRes.status === 0) {
-        return makeFail('net', 0, 'Дикси: обрыв сети');
+      var cartFailure = dixyReadFailure(initRes, plainFail);
+      if (cartFailure) {
+        try { delete localStorage['kz.dixy.store']; delete localStorage[DIXY_CART]; } catch (e) {}
+        return cartFailure;
       }
       // Магазин сброшен или корзина не читается: и памяти о корзине веры нет (чтение заранее её не стирает).
       if (initRes.json && initRes.json.action === 'showMap') {

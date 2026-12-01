@@ -10,7 +10,7 @@ export interface UnconfirmedStoreInfo {
   storeName: string;
   reason: StoreQuoteReason;
   label: string;
-  needsSettings: boolean;
+  action?: 'login' | 'address' | 'store';
 }
 
 export function reportFromCollection(
@@ -40,17 +40,24 @@ export function getUnconfirmedStores(
   connections: Record<string, StoreConnection> | undefined,
   storeQuotes: Record<string, StoreCartQuote> | undefined,
   reportStores: string[],
-  itemsCount: number
+  itemsCount: number,
+  pendingPyat = false
 ): UnconfirmedStoreInfo[] {
   if (itemsCount <= 0) return [];
   const reported = new Set(reportStores);
   const out: UnconfirmedStoreInfo[] = [];
 
   for (const st of stores) {
-    if (!reported.has(st.code)) continue;
     const conn = connections?.[st.code];
     if (!conn || (!conn.connected && !conn.again)) continue;
 
+    if (!reported.has(st.code)) {
+      if (pendingPyat && st.code === 'pyaterochka' && conn.connected && !conn.again) {
+        out.push({ storeCode: st.code, storeName: st.name, reason: 'failed',
+          label: 'магазин пока не подтвердил корзину', action: 'store' });
+      }
+      continue;
+    }
     const q = storeQuotes?.[st.code];
     if (q?.status === 'collecting' || q?.status === 'ready') continue;
 
@@ -60,20 +67,22 @@ export function getUnconfirmedStores(
         storeName: st.name,
         reason: 'login',
         label: 'нужен повторный вход',
-        needsSettings: true,
+        action: 'login',
       });
       continue;
     }
 
     if (!q) continue;
 
-    if (q.reason === 'refused') {
+    if (q.reason === 'address') {
+      out.push({ storeCode: st.code, storeName: st.name, reason: 'address',
+        label: 'выберите магазин или адрес доставки на сайте сети', action: 'address' });
+    } else if (q.reason === 'refused') {
       out.push({
         storeCode: st.code,
         storeName: st.name,
         reason: 'refused',
         label: 'временное ограничение запросов',
-        needsSettings: false,
       });
     } else if (q.reason === 'empty') {
       out.push({
@@ -81,7 +90,6 @@ export function getUnconfirmedStores(
         storeName: st.name,
         reason: 'empty',
         label: 'нет этих товаров в сети',
-        needsSettings: false,
       });
     } else if (q.reason === 'cant') {
       out.push({
@@ -89,7 +97,6 @@ export function getUnconfirmedStores(
         storeName: st.name,
         reason: 'cant',
         label: q.note?.trim() || 'сборка в эту сеть недоступна',
-        needsSettings: false,
       });
     } else if (q.reason === 'lost') {
       out.push({
@@ -97,7 +104,6 @@ export function getUnconfirmedStores(
         storeName: st.name,
         reason: 'lost',
         label: 'сборка прервалась, повторим при обновлении',
-        needsSettings: false,
       });
     } else if (q.status === 'error' || q.reason === 'failed') {
       out.push({
@@ -105,7 +111,7 @@ export function getUnconfirmedStores(
         storeName: st.name,
         reason: 'failed',
         label: q.note?.trim() || 'не удалось подтвердить корзину',
-        needsSettings: false,
+        action: st.code === 'pyaterochka' ? 'store' : undefined,
       });
     }
   }
