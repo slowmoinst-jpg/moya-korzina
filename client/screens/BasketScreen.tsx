@@ -535,17 +535,13 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
     return (
       <div key={item.product_id} className="it">
         <ProductPic photo={item.photo} title={item.name} />
-        <div className="info">
-          <div className="nm">{item.name}</div>
-          <div className="sub">
-            {displayPrice !== undefined ? (
-              <span className="pr-val">
-                <MoneyWhole value={displayPrice} />
-              </span>
-            ) : (
-              <span>{unitLabel(item.unit)}</span>
-            )}
-          </div>
+        <div className="nm">{item.name}</div>
+        <div className="sub">
+          {displayPrice !== undefined ? (
+            <span className="pr-val"><MoneyWhole value={displayPrice} /></span>
+          ) : (
+            <span>{chosen && !assigned.has(item.product_id) ? 'Цена не подтверждена' : unitLabel(item.unit)}</span>
+          )}
         </div>
         <div className="qty">
           <button
@@ -718,7 +714,6 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
   );
 
   const warnBadgeCount = unconfirmed.length;
-  const headerTitle = basketName === 'Корзина' ? 'Корзина' : basketName;
 
   return (
     <div className="spa-screen spa-basket-screen">
@@ -733,7 +728,7 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
               title={basketName}
               aria-label={`Мои корзины. Текущая корзина: ${basketName}`}
             >
-              <h1>{headerTitle}</h1>
+              <h1>Корзина</h1>
               <Icon name="down" />
               {items.length > 0 && <span className="spa-title-sub">{items.length}</span>}
             </button>

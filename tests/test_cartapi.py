@@ -493,7 +493,7 @@ const input = {chain: 'pyaterochka', lines: [{sku: '123', target: 1}], mine: {},
     assert out["placed"] == [False, "read"]
     assert out["calls"] == ["GET https://5d.5ka.ru/api/orders/v3/orders/?in_action=true",
                             "GET https://5d.5ka.ru/api/orders/v10/orders/live/"], "записи нет"
-    assert out["down"] == [False, "read"] and out["kept"] is None
+    assert out["down"] == [False, "service"] and out["kept"] is None
     assert out["auth"] == [False, "auth"], "401 списка заказов — вход истёк, а не «не читается»"
 
 
@@ -507,10 +507,12 @@ function order() {
   const items = Object.keys(cart).map(function (k) {
     return {product_plu: Number(k), quantity: cart[k], uom: 'шт', total: 50 * cart[k]};
   });
+  const sum = items.reduce((t, i) => t + i.total, 0);
   return {id: 'live', is_active: true, payed_time: shop.placed ? '2026-11-13T00:00:00' : null,
-          status: shop.placed ? 2 : 0, basket: {items: items, items_count: items.length}};
+          status: shop.placed ? 2 : 0, basket: {items, items_count: items.length, final_sum: sum, total_sum: sum}};
 }
 fakeXhr(function (u, b, m) {
+  if (u.includes('/v3/orders/')) return {items: shop.placed ? [] : [order()]};
   const sku = (u.split('/item/')[1] || '').replace('/', '');
   if (m === 'GET' && shop.getStatus) return {__status: shop.getStatus, status: shop.getStatus};
   if (m === 'PUT') {
@@ -755,13 +757,13 @@ def test_pyaterochka_does_not_reread_or_repeat_when_the_refusal_is_not_about_the
   const walled = await api.run(edit(4));
   console.log(JSON.stringify({first: firstCalls,
                               firstLines: [first.lines['999'].ok, first.lines['123'].q, first.lines['123'].ok],
-                              walled: calls(n), walledOk: [walled.ok, walled.lines['123'].ok],
+                              walled: calls(n), walledOk: [walled.ok, walled.stage],
                               memo: localStorage['kz.5ka.cart'] || null}));
 })();
 """)
     assert out["first"] == ["POST v8/orders/live/item/", "GET v10/orders/live/", "PUT v8/orders/live/item/123/"]
     assert out["firstLines"] == [False, 3, True]
-    assert out["walled"] == ["PUT v8/orders/live/item/123/"] and out["walledOk"] == [True, False]
+    assert out["walled"] == ["PUT v8/orders/live/item/123/"] and out["walledOk"] == [False, "wall"]
     assert out["memo"] is None
 
 
@@ -781,7 +783,7 @@ def test_pyaterochka_failed_peek_leaves_the_memo_it_had():
                               busy: window.__kzPeek || null}));
 })();
 """)
-    assert out == {"peek": [False, "read"], "calls": ["PUT v8/orders/live/item/123/"], "q": 3, "busy": None}
+    assert out == {"peek": [False, "service"], "calls": ["PUT v8/orders/live/item/123/"], "q": 3, "busy": None}
 
 
 @pytest.mark.skipif(NODE is None, reason="node не установлен")
@@ -873,8 +875,100 @@ def test_pyaterochka_reads_the_cart_again_after_a_write_that_answers_without_it(
 """)
     wrote = ["GET v10/orders/live/", "PUT v8/orders/live/item/123/", "GET v10/orders/live/"]
     assert out["first"] == wrote and out["line"] == [3, 1] and out["cart"] == 3 and out["memo"] is True
-    assert out["blind"] == wrote and out["blindOk"] == [True, True], "отказ чтения — не оформленный заказ"
+    assert out["blind"] == wrote and out["blindOk"] == [False, True], "отказ чтения — не оформленный заказ"
     assert out["kept"] is None and out["next"] == ["GET v10/orders/live/"]
+
+
+@pytest.mark.skipif(NODE is None, reason="node не установлен")
+@pytest.mark.parametrize("applied", [True, False])
+def test_pyat_uncertain_post_is_verified_without_a_second_write(applied):
+    out = _run_node_script(PYAT_SHOP + """
+const Shop = global.XMLHttpRequest;
+global.XMLHttpRequest = function () {
+  const x = new Shop(), send = x.send;
+  x.send = function (body) {
+    if (x.m !== 'POST') return send(body);
+    if (APPLIED) cart[789] = 1;
+    setTimeout(() => x.onerror(), 0);
+  };
+  return x;
+};
+(async () => {
+  const r = await api.run(edit(2, {touch: false, budget_ms: 4500, lines: [{sku:'789',target:1}]}));
+  console.log(JSON.stringify({calls: calls(), confirmed: !!(r.ok && r.lines[789].ok)}));
+})();
+""".replace("APPLIED", "true" if applied else "false"))
+    assert out["calls"] == ["GET v10/orders/live/", "POST v8/orders/live/item/", "GET v10/orders/live/"]
+    assert out["confirmed"] is applied
+
+
+@pytest.mark.skipif(NODE is None, reason="node не установлен")
+def test_pyat_partial_quantity_and_disappearing_line_are_not_confirmed():
+    out = _run_node_script(PYAT_SHOP.replace("cart[sku] = JSON.parse(b).qty;", "cart[sku] = 3; delete cart[456];") + """
+api.run(edit(4, {touch:false})).then(r =>
+  console.log(JSON.stringify([r.lines[123].ok, r.lines[123].q, r.lines[456].ok])));
+""")
+    assert out == [False, 3, False]
+
+
+@pytest.mark.skipif(NODE is None, reason="node не установлен")
+@pytest.mark.parametrize("status,stage", [(401, "auth"), (403, "wall"), (429, "wall"), (503, "service")])
+def test_pyat_stops_an_entire_batch_on_store_failure(status, stage):
+    out = _run_node_script(PYAT_SHOP + """
+shop.getStatus = STATUS;
+api.run(edit(3, {touch:false})).then(r => console.log(JSON.stringify([r.ok,r.stage,r.status,calls()])));
+""".replace("STATUS", str(status)))
+    assert out == [False, stage, status, ["GET v10/orders/live/"]]
+
+
+@pytest.mark.skipif(NODE is None, reason="node не установлен")
+def test_pyat_recovers_once_from_a_transient_initial_read_and_honours_retry_after():
+    out = _run_node_script(PYAT_SHOP + """
+const Shop = global.XMLHttpRequest;
+let mode = 'transient';
+global.XMLHttpRequest = function () {
+  const x = new Shop(), send = x.send;
+  x.getResponseHeader = () => mode === 'pause' ? '120' : null;
+  x.send = function (body) {
+    if (mode === 'transient') { mode = 'ok'; setTimeout(() => x.onerror(), 0); return; }
+    send(body);
+  };
+  return x;
+};
+(async () => {
+  const r = await api.run(edit(3, {touch:false,budget_ms:4500}));
+  const first = calls();
+  mode = 'pause'; shop.getStatus = 503;
+  const n = seen.length;
+  const busy = await api.run(edit(3, {touch:false,budget_ms:4500}));
+  const again = await api.run(edit(4, {touch:false,budget_ms:4500}));
+  console.log(JSON.stringify({first, qty:r.lines[123].q, pause:[busy.stage,again.stage], during:calls(n)}));
+})();
+""")
+    assert out["first"] == ["GET v10/orders/live/", "GET v10/orders/live/", "PUT v8/orders/live/item/123/"]
+    assert out["qty"] == 3 and out["pause"] == ["wall", "wall"]
+    assert out["during"] == ["GET v10/orders/live/"]
+
+
+@pytest.mark.skipif(NODE is None, reason="node не установлен")
+def test_pyat_missing_items_are_not_an_empty_basket_and_missing_total_is_not_free():
+    got = _run_node_script("""
+console.log(JSON.stringify([
+  api.parse.pyaterochka({basket:{items_count:1}}),
+  api.parse.pyaterochka({basket:{items:[{product_plu:123,quantity:1,uom:'шт'}],items_count:1}}).total
+]));
+""")
+    assert got == [None, None]
+
+
+@pytest.mark.skipif(NODE is None, reason="node не установлен")
+def test_pyat_stale_edit_cannot_write_after_the_new_basket_arrives():
+    out = _run_node_script(PYAT_SHOP + """
+window.__kzNewer = 'old';
+api.run(edit(3, {touch:false,key:'old'})).then(r =>
+  console.log(JSON.stringify({ok:r.ok, stage:r.stage, calls:calls(), qty:cart[123]})));
+""")
+    assert out == {"ok": False, "stage": "superseded", "calls": ["GET v10/orders/live/"], "qty": 2}
 
 
 def test_the_app_and_the_adapter_agree_on_the_cart_memo():

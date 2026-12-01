@@ -985,46 +985,39 @@ a.cta {
 }
 
 .items.list .it {
-  display: flex;
+  display: grid;
+  grid-template: "photo name name" auto "photo price quantity" auto / 44px minmax(0, 1fr) auto;
   align-items: center;
-  gap: 12px;
-  padding: 10px 12px;
+  column-gap: 8px;
+  padding: 9px 10px 1px;
   background: var(--card);
   border-radius: var(--r-lg);
   box-shadow: var(--shadow-sm);
   border: 1px solid rgba(17, 18, 20, 0.04);
 }
-
-.items.list .it .info {
-  flex: 1;
-  min-width: 0;
+.items.list .it > .pic { grid-area: photo; width: 42px; height: 44px; }
+.items.list .it > .nm { grid-area: name; font-size: 14px; font-weight: 700; line-height: 1.24; overflow-wrap: anywhere; }
+.items.list .it > .sub { grid-area: price; color: var(--ink2); font-size: 13px; overflow-wrap: anywhere; }
+.items.list .it .pr-val { color: var(--ink); font-size: 15px; font-weight: 800; }
+.items.list .it > .qty { grid-area: quantity; justify-self: end; padding: 0; gap: 0; background: transparent; }
+.items.list .it .qty button {
+  position: relative;
+  isolation: isolate;
+  width: 44px;
+  height: 44px;
+  background: transparent;
+  box-shadow: none;
 }
-
-.items.list .it .nm {
-  font-size: 14px;
-  font-weight: 700;
-  color: var(--ink);
-  line-height: 1.28;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
+.items.list .it .qty button::before {
+  content: "";
+  position: absolute;
+  inset: 8px;
+  z-index: -1;
+  border-radius: 9px;
+  background: var(--surface);
 }
-
-.items.list .it .sub {
-  margin-top: 3px;
-  font-size: 13px;
-  font-weight: 700;
-  color: var(--ink2);
-  font-variant-numeric: tabular-nums;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.items.list .it .sub .pr-val {
-  color: var(--ink);
-}
+.items.list .it .qty button:active::before { background: var(--lime); }
+.items.list .it .qty .n { min-width: 12px; padding: 0; }
 
 /* Pill Stepper — clean, balanced, generous tap targets */
 .qty {
@@ -3081,7 +3074,7 @@ a.cta {
 .basket-group .items { margin:0; padding:0; }
 .basket-group .items.list { gap:0; }
 .basket-group .items.list .it { box-shadow:none; border-radius:0; border-bottom:1px solid var(--line-soft); }
-.basket-group.unavailable, .unavailable .it { background:#e8eaed; color:var(--ink2); }
+.basket-group.unavailable, .basket-group.unavailable .items .it { background:#e8eaed; color:var(--ink2); }
 .unavailable .pic { filter:grayscale(1); }
 .group-delivery { color:var(--ink2); font-size:13px; padding:8px 12px; }
 .store-add { position:relative; width:100%; min-height:67px; border:0; background:var(--card); color:var(--ink2); font-weight:800; }

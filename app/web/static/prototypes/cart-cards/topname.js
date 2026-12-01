@@ -1,1 +1,0 @@
-const topnameRows = () => basketLayout('topname');

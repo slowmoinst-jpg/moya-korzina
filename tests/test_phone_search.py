@@ -1599,7 +1599,7 @@ def test_request_failures_and_leftovers_wait_for_the_report():
         < gave_up.index("toTail(r, r.lines);")
     ended = method_body(clean, "private boolean endBlocked(")
     assert "if (r.slot == null || !blocked(r.code)) return false;" in ended, "сборку человека («Собрать») не трогаем"
-    assert re.search(r'endBackground\(r, "failed", r\.name \+ ": защита сети закрыла адрес, пауза ещё " \+ left \+ " мин"\);\s+'
+    assert re.search(r'endBackground\(r, "refused", r\.name \+ ": сеть ограничила запросы, пауза ещё " \+ left \+ " мин"\);\s+'
                      r'return true;', ended)
     # Тот же конец — в начале сборки (сеть без запросов и поиск хвостом). Хвост, блок которому поставило лечение, просто
     # не идёт: отказ затёр бы на сервере строку уже отправленного отчёта головы.
@@ -2235,9 +2235,7 @@ def test_a_refused_pyaterochka_cart_node_is_healed_by_erasing_the_stale_protecti
     with open(os.path.join(ROOT, "android", "app", "app", "src", "main", "assets", "cartapi.js"), encoding="utf-8") as fh:
         js = fh.read()
     assert js.count("function netFail(res, lastCart)") == 1 and "return netFail(actRes);" in js and "return netFail(initRes);" in js
-    # Все семь «обрывов» Пятёрочки строит netFail: отказ первого запроса сборки — защита, позже — связь.
-    for res in ("dRes", "pRes", "putRes", "rDel", "rPut"):
-        assert f"if ({res}.status === 0) return netFail({res}, lastCart);" in js, res
+    # Потерянная запись проходит отдельную сверку в test_pyat_uncertain_post_is_verified_without_a_second_write.
     assert "'Пятёрочка: обрыв сети'" not in js
     assert "out.fast = stats.requests === 1 && res.ms < 8000 && (typeof navigator === 'undefined' || navigator.onLine !== false);" in js
     # Без разрешения на состояние сети navigator.onLine может не отличить телефон без связи от отказа защиты.
@@ -2273,7 +2271,7 @@ def test_pyaterochka_heal_timings_and_wall_readers_agree():
 
 def test_short_pyat_collection_reports_transport_failure_before_refreshing():
     result = method_body(strip_comments(source()), "private void handleCartApiResult(")
-    short = result.index("if (pyatNet && r.deadline > 0 && r.slot != null)")
+    short = result.index('if (pyatNet && r.slot != null && (r.deadline > 0 || res.optBoolean("uncertain", false)))')
     failed = result.index('endBackground(r, "failed", why);', short)
     assert short < failed < result.index("boolean pyatRefresh")
     assert "superseded(r)" in result[short:failed]
