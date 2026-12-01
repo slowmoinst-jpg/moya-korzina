@@ -57,11 +57,11 @@ test('maps login, refused, empty, and skips ready/collecting/disconnected chains
   const res = getUnconfirmedStores(STORES, conns, quotes, STORES.map(s => s.code), 3);
   assert.equal(res.length, 3);
   assert.deepEqual(
-    res.map((r) => [r.storeCode, r.reason, r.needsSettings]),
+    res.map((r) => [r.storeCode, r.reason, r.action]),
     [
-      ['pyaterochka', 'login', true],
-      ['magnit', 'refused', false],
-      ['dixy', 'empty', false],
+      ['pyaterochka', 'login', 'login'],
+      ['magnit', 'refused', undefined],
+      ['dixy', 'empty', undefined],
     ]
   );
 
@@ -86,4 +86,20 @@ test('keeps the latest failure detail and excludes stale reports', () => {
   const conns = { pyaterochka: {store_code: 'pyaterochka', connected: true, again: false, last: null} };
   assert.equal(getUnconfirmedStores(STORES, conns, {pyaterochka: fresh}, [], 7).length, 0);
   assert.equal(getUnconfirmedStores(STORES, conns, {pyaterochka: fresh}, ['pyaterochka'], 7)[0].label, note);
+});
+
+test('only offers the store for a current Pyat failure or a pending attempt past its deadline', () => {
+  const conns = Object.fromEntries(STORES.map(s => [s.code, {store_code: s.code, connected: true, again: false, last: null}]));
+  const quotes = {
+    dixy: baseQuote('dixy', {status: 'error', reason: 'address'}),
+    pyaterochka: baseQuote('pyaterochka', {status: 'error', reason: 'failed'}),
+  };
+  const reports = ['dixy', 'pyaterochka'];
+  assert.deepEqual(getUnconfirmedStores(STORES, conns, quotes, reports, 2).map(s => s.action), ['store', 'address']);
+  for (const reason of ['refused', 'empty', 'login'] as const) {
+    const blocked = {...quotes, pyaterochka: {...quotes.pyaterochka, reason}};
+    assert.notEqual(getUnconfirmedStores(STORES, conns, blocked, reports, 2, true)[0].action, 'store');
+  }
+  assert.equal(getUnconfirmedStores(STORES, conns, quotes, [], 2).length, 0);
+  assert.equal(getUnconfirmedStores(STORES, conns, quotes, [], 2, true)[0].action, 'store');
 });

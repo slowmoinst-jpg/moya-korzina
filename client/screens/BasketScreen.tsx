@@ -4,10 +4,12 @@ import {
   whom,
   num,
   stepForUnit,
+  STORE_HOME_URLS,
   unitLabel,
 } from '../../src/shared/format';
 import { searchServerCatalog, searchReplacements, confirmReplacement } from '../api';
 import { purchasedProducts, rankProducts } from '../../src/shared/searchRank';
+import { KorzinaBridge } from '../device';
 import { loadBasketLayout } from '../storage';
 import { StoreProductPicker } from '../components/StoreProductPicker';
 import { SearchPic } from '../components/SearchPic';
@@ -37,6 +39,7 @@ interface BasketScreenProps {
   isDesktop: boolean;
   collectionNotice: string;
   reportStores: string[];
+  pendingPyat?: boolean;
   activeCollecting?: string[];
   onChangeView: (mode: 'grid' | 'list') => void;
   onUpdateQty: (productId: number, nextQty: number) => void;
@@ -66,6 +69,7 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
   activeCollecting = [],
   collectionNotice,
   reportStores,
+  pendingPyat = false,
   onChangeView,
   onUpdateQty,
   onAddFromSearch,
@@ -106,13 +110,14 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
         ws.connections,
         ws.storeQuotes || {},
         reportStores,
-        items.length
+        items.length,
+        pendingPyat
       ),
-    [ws.stores, ws.connections, ws.storeQuotes, reportStores, items.length]
+    [ws.stores, ws.connections, ws.storeQuotes, reportStores, items.length, pendingPyat]
   );
 
-  const loginNeeded = useMemo(() => unconfirmed.filter((s) => s.needsSettings), [unconfirmed]);
-  const passiveUnconfirmed = useMemo(() => unconfirmed.filter((s) => !s.needsSettings), [unconfirmed]);
+  const actionable = useMemo(() => unconfirmed.filter((s) => s.action), [unconfirmed]);
+  const passiveUnconfirmed = useMemo(() => unconfirmed.filter((s) => !s.action), [unconfirmed]);
 
   const trustProfile = useMemo(
     () => buildTrustProfile(ws.history, ws.products),
@@ -712,7 +717,7 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
     </>
   );
 
-  const warnBadgeCount = loginNeeded.length > 0 ? loginNeeded.length : unconfirmed.length;
+  const warnBadgeCount = unconfirmed.length;
   const headerTitle = basketName === 'Корзина' ? 'Корзина' : basketName;
 
   return (
@@ -887,25 +892,30 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
             </button>
             {unconfirmed.length > 0 && (
               <div className="spa-warn-list">
-                {loginNeeded.map((store) => (
+                {actionable.map((store) => (
                   <div key={store.storeCode} className="spa-warn-item">
                     <span className="spa-warn-store">
                       <ChainMark code={store.storeCode} />
                       <span className="spa-warn-txt">
                         <strong>{store.storeName}</strong>
-                        <span>{[reportTime(ws.storeQuotes?.[store.storeCode]?.updated_at), store.label].filter(Boolean).join(' · ')}</span>
+                        <span>{[reportStores.includes(store.storeCode) && reportTime(ws.storeQuotes?.[store.storeCode]?.updated_at), store.label].filter(Boolean).join(' · ')}</span>
+                        {store.action === 'store' && KorzinaBridge.available() && <span>В магазине нажмите «Собрать».</span>}
                       </span>
                     </span>
                     <button
                       type="button"
                       className="bt sm"
-                      onClick={() =>
-                        onConnectStore
-                          ? onConnectStore(store.storeCode)
-                          : onOpenSettings()
-                      }
+                      onClick={() => {
+                        if (store.action === 'login') {
+                          if (onConnectStore) onConnectStore(store.storeCode);
+                          else onOpenSettings();
+                        } else if (!KorzinaBridge.openStore(store.storeCode)) {
+                          const home = STORE_HOME_URLS[store.storeCode];
+                          if (home) window.open(home, '_blank', 'noopener,noreferrer');
+                        }
+                      }}
                     >
-                      Войти
+                      {store.action === 'address' ? 'Выбрать адрес' : store.action === 'store' ? 'Открыть магазин' : 'Войти'}
                     </button>
                   </div>
                 ))}

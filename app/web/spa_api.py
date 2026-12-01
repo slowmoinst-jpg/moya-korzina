@@ -274,7 +274,7 @@ def _serialize_connections(stores: list) -> dict[str, dict]:
             if row
             else (c.last_seen_at if c else None)
         )
-        again = bool(row and row.state == cartrun.LOGIN and not (c and c.device))
+        again = bool(row and row.state == cartrun.LOGIN and row.login != "store" and not (c and c.device))
         out[st.code] = {
             "store_code": st.code,
             "connected": bool(c and c.connected and not again),
@@ -288,7 +288,7 @@ def _serialize_connections(stores: list) -> dict[str, dict]:
 
 def _quote_reason(row: cartrun.Row) -> str | None:
     if row.state == cartrun.LOGIN:
-        return "login"
+        return "address" if row.login == "store" else "login"
     if row.state == cartrun.REFUSED:
         return "refused"
     if row.state == cartrun.EMPTY:

@@ -2269,3 +2269,11 @@ def test_pyaterochka_heal_timings_and_wall_readers_agree():
     assert "if (d < 0)" in up and 'remove("apiwall." + code)' in up, "метка из «будущего» стену не держит и не оживает"
     assert "wallUp(s.code)" in method_body(clean, "private void peekAt(")
     assert "wallUp(r.code)" in method_body(clean, "private void cartApi(")
+
+
+def test_short_pyat_collection_reports_transport_failure_before_refreshing():
+    result = method_body(strip_comments(source()), "private void handleCartApiResult(")
+    short = result.index("if (pyatNet && r.deadline > 0 && r.slot != null)")
+    failed = result.index('endBackground(r, "failed", why);', short)
+    assert short < failed < result.index("boolean pyatRefresh")
+    assert "superseded(r)" in result[short:failed]

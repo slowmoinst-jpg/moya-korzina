@@ -640,3 +640,19 @@ def web(home, monkeypatch):
     users.open_workspace(PHONE)
 
 
+
+
+def test_store_selection_preserves_the_connection_and_has_its_own_action(home, monkeypatch):
+    from types import SimpleNamespace
+    from app.web.spa_api import _quote_reason, _serialize_connections
+
+    account = SimpleNamespace(store_code="dixy", connected=True, device=False, connected_at=None, last_seen_at=None)
+    monkeypatch.setattr(store_accounts, "connections", lambda: [account])
+    store = repo.get_store("dixy")
+    for login, reason, connected in [("store", "address", True), ("again", "login", False)]:
+        row = cartrun.accept({"store": "dixy", "state": "login", "login": login})
+        assert _quote_reason(row) == reason
+        connection = _serialize_connections([store])["dixy"]
+        assert connection["connected"] is connected and connection["again"] is not connected
+    row = cartrun.progress({"store": "dixy", "state": "refused"})
+    assert _quote_reason(row) == "refused" and row.finished_at
