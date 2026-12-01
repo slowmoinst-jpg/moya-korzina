@@ -6291,6 +6291,7 @@ public class MainActivity extends Activity {
      * трогаем. Метка дальше HEAL_BLOCK_MS от «сейчас» (часы телефона ушли назад) блок не держит и стирается, как стена.
      */
     private boolean blocked(String code) {
+        if (memory().getLong("storeRetryUntil." + code, 0) > System.currentTimeMillis()) return true;
         long until = memory().getLong("apiblock." + code, 0), now = System.currentTimeMillis();
         if (until - now > HEAL_BLOCK_MS) memory().edit().remove("apiblock." + code).apply();
         return until > now && until - now <= HEAL_BLOCK_MS;
@@ -6872,8 +6873,9 @@ public class MainActivity extends Activity {
      */
     private boolean endBlocked(CartRun r) {
         if (r.slot == null || !blocked(r.code)) return false;
-        long left = (memory().getLong("apiblock." + r.code, 0) - System.currentTimeMillis()) / 60000 + 1;
-        endBackground(r, "failed", r.name + ": защита сети закрыла адрес, пауза ещё " + left + " мин");
+        long until = Math.max(memory().getLong("apiblock." + r.code, 0), memory().getLong("storeRetryUntil." + r.code, 0));
+        long left = (until - System.currentTimeMillis()) / 60000 + 1;
+        endBackground(r, "refused", r.name + ": сеть ограничила запросы, пауза ещё " + left + " мин");
         return true;
     }
 
@@ -7024,7 +7026,22 @@ public class MainActivity extends Activity {
 
             // Статус 0 не подтверждает ни отсутствие товара, ни истечение сессии.
             boolean pyatNet = "pyaterochka".equals(r.code) && "net".equals(stage);
-            if (pyatNet && r.deadline > 0 && r.slot != null) {
+            if ("pyaterochka".equals(r.code) && r.slot != null && !pyatNet) {
+                if (superseded(r)) { supersede(r); return; }
+                String state = "failed";
+                if ("wall".equals(stage)) {
+                    long until = Math.max(res.optLong("retryAt"), System.currentTimeMillis() + ASK_WAIT_MS);
+                    memory().edit().putLong("storeRetryUntil." + r.code, until).apply();
+                    state = "refused";
+                } else if ("auth".equals(stage) && res.optInt("status") == 401) {
+                    state = "login";
+                } else if ("address".equals(stage)) {
+                    state = "address";
+                }
+                endBackground(r, state, why);
+                return;
+            }
+            if (pyatNet && r.slot != null && (r.deadline > 0 || res.optBoolean("uncertain", false))) {
                 // У короткой фоновой попытки нет надёжного результата. Не повторяем возможную запись:
                 // экран предложит открыть магазин и сверить корзину в обычном режиме сборки.
                 if (superseded(r)) { supersede(r); return; }

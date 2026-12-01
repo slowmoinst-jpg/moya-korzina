@@ -130,7 +130,7 @@ var KZ_CARTAPI = (function () {
    */
   var requestDeadline = 0;
 
-  function httpReq(method, url, headers, body, withCredentials) {
+  function httpReq(method, url, headers, body, withCredentials, boundedWrite) {
     var left = requestDeadline ? requestDeadline - Date.now() : 15000;
     if (left <= 0) return Promise.resolve({ status: 0, ms: 0, json: null, text: '', failure: 'истекло время сборки до отправки запроса' });
     stats.requests++;
@@ -139,7 +139,7 @@ var KZ_CARTAPI = (function () {
       var xhr = new XMLHttpRequest();
       // An in-flight write can have reached the retailer. Let its normal response
       // reconcile the ledger, while preventing new requests after the deadline.
-      xhr.timeout = method === 'GET' ? Math.min(15000, left) : 15000;
+      xhr.timeout = method === 'GET' || boundedWrite ? Math.min(15000, left) : 15000;
       if (withCredentials) {
         xhr.withCredentials = true;
       }
@@ -157,7 +157,13 @@ var KZ_CARTAPI = (function () {
         try {
           if (text) json = JSON.parse(text);
         } catch (e) {}
-        resolve({ status: status, ms: ms, json: json, text: text || '', failure: failure });
+        var retryAt = 0;
+        if ((status === 403 || status === 429 || status === 503) && xhr.getResponseHeader) {
+          var header = xhr.getResponseHeader('Retry-After');
+          if (header) retryAt = /^\d+$/.test(header) ? Date.now() + Number(header) * 1000 : Date.parse(header);
+        }
+        resolve({ status: status, ms: ms, json: json, text: text || '', failure: failure,
+          retryAt: Number.isSafeInteger(retryAt) && retryAt > Date.now() ? retryAt : 0 });
       }
       xhr.onload = function () {
         done(xhr.status, xhr.responseText);
@@ -255,9 +261,9 @@ var KZ_CARTAPI = (function () {
    * Разбор ответа корзины Пятёрочки (/api/orders/v10/orders/<oid>/).
    */
   function pyatParse(json) {
-    if (!json || !json.basket) return null;
+    if (!json || !json.basket || !Array.isArray(json.basket.items)) return null;
     var b = json.basket;
-    var itemsList = Array.isArray(b.items) ? b.items : [];
+    var itemsList = b.items;
     var cart = {};
     var items = {};
 
@@ -281,7 +287,7 @@ var KZ_CARTAPI = (function () {
 
     var count = parseInt(b.items_count, 10) || 0;
     var total = null;
-    if (count > 0) {
+    if (count > 0 && isFinite(parseFloat(b.final_sum)) && isFinite(parseFloat(b.total_sum))) {
       var base = parseFloat(b.total_sum) || 0;
       var discount = parseFloat(b.total_discount) || 0;
       var goods = Math.round((base - discount) * 100) / 100;
@@ -427,6 +433,7 @@ var KZ_CARTAPI = (function () {
       try {
         return await runners[chain](input, linesIn, pauseMs, burst, tStart, makeFail);
       } catch (err) {
+        if (err instanceof CartRunFailure) return err.result;
         return makeFail('js', 0, 'cartapi.js: ' + (err && err.message ? err.message : String(err)));
       }
     })();
@@ -721,7 +728,22 @@ var KZ_CARTAPI = (function () {
     return !!o && (!!o.payed_time || (o.status != null && o.status !== 0) || o.is_active === false);
   }
 
+  class CartRunFailure extends Error {
+    constructor(result) {
+      super(result.why);
+      this.result = result;
+    }
+  }
+
   async function runPyaterochka(input, linesIn, pauseMs, burst, tStart, makeFail) {
+    var retryKey = 'kz.5ka.retryAfter';
+    try {
+      var pendingUntil = Number(localStorage[retryKey]);
+      if (pendingUntil > Date.now()) {
+        return Object.assign(makeFail('wall', 429, 'Пятёрочка попросила подождать перед повтором'),
+          { retryAt: pendingUntil });
+      }
+    } catch (e) { }
     var rawCartStore = (typeof localStorage !== 'undefined' && localStorage['cart-store']) || '{}';
     var cs;
     try {
@@ -746,7 +768,7 @@ var KZ_CARTAPI = (function () {
     }
     var dev = (typeof localStorage !== 'undefined' && localStorage.deviceId) || '';
     if (!dev) {
-      return makeFail('auth', 0, 'Пятёрочка: нет deviceId');
+      return makeFail('read', 0, 'Пятёрочка: сайт ещё не подготовил корзину');
     }
 
     function headers(hasBody) {
@@ -782,13 +804,15 @@ var KZ_CARTAPI = (function () {
     // сети уводили класть касаниями: корзину там могли поменять или оформить в заказ, памяти старше
     // веры нет. Часы телефона отскакивают и назад, поэтому abs.
     var memo = null;
+    var memoAddress = null;
     try {
       var rawCart = localStorage[PYAT_CART];
       if (!input.peek) delete localStorage[PYAT_CART];
       var keptCart = JSON.parse(rawCart || 'null');
       if (input.touch && keptCart && keptCart.parsed && keptCart.oid === oid
           && keptCart.at >= (input.since || 0) && Math.abs(Date.now() - keptCart.at) < PYAT_CART_MS) {
-        memo = keptCart.parsed;
+        memoAddress = keptCart.address || null;
+        if (!input.place || !input.place.lat || memoAddress) memo = keptCart.parsed;
       }
     } catch (e) { }
     // Что сборка успела по памяти, повтор с чтением учитывает (carry): положенное остаётся в отчёте
@@ -813,7 +837,83 @@ var KZ_CARTAPI = (function () {
       if (linesIn[ri] && linesIn[ri].again) refused[String(linesIn[ri].sku)] = true;
     }
 
-    var initUrl, initRes;
+    function orderUrl() {
+      return 'https://5d.5ka.ru/api/orders/v10/orders/' + encodeURIComponent(oid) + '/';
+    }
+
+    var retriedRead = false;
+    function canRecover() {
+      return !input.peek && !newer(input) && requestDeadline > Date.now() + pauseMs + 150
+        && (typeof navigator === 'undefined' || navigator.onLine !== false);
+    }
+
+    function checkResponse(res) {
+      var status = res.status;
+      var failure;
+      if (status === 401) failure = makeFail('auth', status, 'Пятёрочка просит войти заново');
+      if (status === 403 || status === 429) failure = makeFail('wall', status, 'Пятёрочка временно ограничила запросы (' + status + ')');
+      if (status >= 500) failure = makeFail('service', status, 'Сервис корзины Пятёрочки временно недоступен (' + status + ')');
+      if (res.retryAt) {
+        try { localStorage[retryKey] = String(res.retryAt); } catch (e) { }
+        failure = Object.assign(makeFail('wall', status, 'Пятёрочка попросила подождать перед повтором (' + status + ')'),
+          { retryAt: res.retryAt });
+      }
+      if (failure) {
+        if (status === 401 || status === 403 || status === 429) forget();
+        throw new CartRunFailure(failure);
+      }
+      return res;
+    }
+
+    async function read(url, retry) {
+      var res = await httpReq('GET', url, headers(false), null, true);
+      // A single, paced retry of an ordinary read. Never retry a refusal or a cancelled edit.
+      if (retry && !retriedRead && !res.retryAt && canRecover() && (res.status === 502 || res.status === 503 || res.status === 504
+          || (res.status === 0 && res.failure === 'ошибка связи'))) {
+        retriedRead = true;
+        await waitMs(pauseMs);
+        await pace(pauseMs, burst);
+        if (!newer(input)) res = await httpReq('GET', url, headers(false), null, true);
+      }
+      return checkResponse(res);
+    }
+
+    async function verifyWrite() {
+      await pace(pauseMs, burst);
+      var readBack = await read(orderUrl(), false);
+      if (readBack.status < 200 || readBack.status >= 300 || !pyatDraft(readBack.json)
+          || (readBack.json.id != null && String(readBack.json.id) !== String(oid)) || !pyatParse(readBack.json)) {
+        forget();
+        throw new CartRunFailure(makeFail('confirm', readBack.status, 'Пятёрочка не подтвердила состав корзины после изменения'));
+      }
+      return readBack;
+    }
+
+    async function write(method, url, body, sku, quantity) {
+      if (newer(input)) throw new CartRunFailure(makeFail('superseded', 0, 'Список покупок уже изменился'));
+      var res = await httpReq(method, url, headers(body != null), body, true, true);
+      // A write with a lost response may have reached the store. Only read back the same cart.
+      if (!res.retryAt && (res.status === 0 || res.status >= 500)) {
+        if (canRecover()) {
+          var verified = await verifyWrite();
+          var confirmedCart = pyatParse(verified.json).cart;
+          var actual = confirmedCart[sku] || 0;
+          if (actual !== quantity) {
+            throw new CartRunFailure(makeFail('confirm', res.status,
+              'Пятёрочка подтвердила ' + actual + ' шт. после изменения до ' + quantity, confirmedCart));
+          }
+          return verified;
+        }
+        if (res.status === 0) {
+          var lostWrite = netFail(res);
+          lostWrite.uncertain = true;
+          throw new CartRunFailure(lostWrite);
+        }
+      }
+      return checkResponse(res);
+    }
+
+    var initRes;
     for (;;) {
       if (memo) break;
       var found = false;
@@ -821,15 +921,12 @@ var KZ_CARTAPI = (function () {
         // Сайт теряет orderId из cart-store, а корзина в сети жива (эмулятор, 09.11.2026):
         // берём действующую. Оплаченный или оформленный заказ не трогаем никогда.
         await pace(pauseMs, burst);
-        var actRes = await httpReq('GET', 'https://5d.5ka.ru/api/orders/v3/orders/?in_action=true', headers(false), null, true);
+        var actRes = await read('https://5d.5ka.ru/api/orders/v3/orders/?in_action=true', true);
         if (actRes.status === 0) {
           return netFail(actRes);
         }
-        if (actRes.status === 401) {
-          return makeFail('auth', 401, 'Пятёрочка: 401');
-        }
         // Отказ сети — не «адрес не выбран»: шаг человека тут не нужен.
-        if (actRes.status >= 400 || !actRes.json) {
+        if (actRes.status >= 400 || !actRes.json || !Array.isArray(actRes.json.items)) {
           return makeFail('read', actRes.status, 'Пятёрочка: список заказов не читается');
         }
         var act = (actRes.json.items || []).filter(pyatDraft)[0];
@@ -842,12 +939,11 @@ var KZ_CARTAPI = (function () {
       }
 
       await pace(pauseMs, burst);
-      initUrl = 'https://5d.5ka.ru/api/orders/v10/orders/' + encodeURIComponent(oid) + '/';
-      initRes = await httpReq('GET', initUrl, headers(false), null, true);
+      initRes = await read(orderUrl(), true);
       // Номер от сайта или из памяти мог устареть: заказ оформили, оплатили или его больше нет.
       // Такой не трогаем — ищем действующий. Прочие отказы сети — не про номер, его не забываем.
       var stale = initRes.status === 404 || initRes.status === 410
-        || (initRes.status > 0 && initRes.status < 400 && !pyatDraft(initRes.json));
+        || (initRes.status >= 200 && initRes.status < 300 && pyatPlaced(initRes.json));
       if (stale) forget();
       if (found || !stale) break;
       oid = '';
@@ -858,9 +954,6 @@ var KZ_CARTAPI = (function () {
     if (carry.oid && carry.oid !== oid) carry = { lines: {}, dropped: 0 };
     var parsed = memo;
     if (!parsed) {
-      if (initRes.status === 401) {
-        return makeFail('auth', 401, 'Пятёрочка: 401');
-      }
       if (initRes.status === 0) {
         return netFail(initRes);
       }
@@ -868,8 +961,8 @@ var KZ_CARTAPI = (function () {
         return makeFail('read', initRes.status, 'Пятёрочка: корзина не читается');
       }
       // Только что найденный заказ тем временем оформили: это уже не корзина, писать в него нельзя.
-      if (!pyatDraft(initRes.json)) {
-        return makeFail('read', initRes.status, 'Пятёрочка: корзина сети уже оформлена в заказ');
+      if (!pyatDraft(initRes.json) || (initRes.json.id != null && String(initRes.json.id) !== String(oid))) {
+        return makeFail('read', initRes.status, 'Пятёрочка не подтвердила действующую корзину');
       }
 
       parsed = pyatParse(initRes.json);
@@ -888,7 +981,7 @@ var KZ_CARTAPI = (function () {
     // Петербурге. Цены и наличие такой корзины — чужого магазина: не пишем в неё и честно говорим, что выбрать.
     // Сам адрес в причину не пишем (она уходит в журнал сервера), только расстояние.
     var home = input.place && input.place.lat && input.place.lon ? input.place : null;
-    var there = home ? pyatAddress(initRes && initRes.json, cs) : null;
+    var there = pyatAddress(initRes && initRes.json, cs) || (memo && memoAddress);
     if (home && there && samokatApart(there, home) > PYAT_NEAR_M) {
       forget();
       return makeFail('address', 0, 'Пятёрочка: в окне сети выбран адрес в ' + Math.round(samokatApart(there, home) / 1000)
@@ -898,19 +991,19 @@ var KZ_CARTAPI = (function () {
     var lastCart = parsed.cart;
     var lastTotal = parsed.total;
     var fresh = !memo;          // parsed — ответ сети из этой сборки, а не память
-    var hot = false;            // сеть отказывает не из-за памяти (403, 429, 5xx): лишним чтением её не дёргаем
+    var hot = false;            // отказ по конкретной позиции не требует перечитывать корзину
     var same = false;           // давний отказ (again) снова получил 400: корзина та же, что в памяти (1.60)
     var stop;
     /** Ответ удачной записи — корзина целиком. null — идём дальше; иначе итог, с которым сборка выходит. */
     async function after(json) {
       var p = json && pyatParse(json);
-      if (!p && !memo && !pyatPlaced(json)) {
-        // Корзины в ответе нет, а шли с чтением: читаем её ещё раз, иначе отчёт остался бы по корзине до записи.
-        await pace(pauseMs, burst);
-        var seenRes = await httpReq('GET', initUrl, headers(false), null, true);
-        // Тело отказа (403, 429) — не заказ: по нему не судим, оформлен ли он.
-        json = seenRes.status > 0 && seenRes.status < 400 ? seenRes.json : null;
-        p = json && pyatParse(json);
+      if (!p && !pyatPlaced(json)) {
+        json = (await verifyWrite()).json;
+        p = pyatParse(json);
+      }
+      if (json && json.id != null && String(json.id) !== String(oid)) {
+        forget();
+        return makeFail('confirm', 0, 'Пятёрочка вернула другую корзину');
       }
       if (pyatPlaced(json)) {
         // Корзину оформили в заказ, пока мы шли по памяти или между чтением и записью: больше в него
@@ -921,16 +1014,15 @@ var KZ_CARTAPI = (function () {
         } catch (e) { }
         return makeFail('read', 0, 'Пятёрочка: корзина сети уже оформлена в заказ', lastCart);
       }
-      if (p) {
-        parsed = p;
-        lastCart = p.cart;
-        lastTotal = p.total;
-        fresh = true;
-      } else if (memo) {
-        return reread();        // шли по памяти, а корзины в ответе нет: состояние неизвестно
-      } else {
-        fresh = false;          // корзина после этой записи не прочиталась: запоминать её нельзя
+      there = pyatAddress(json, null) || there;
+      if (home && there && samokatApart(there, home) > PYAT_NEAR_M) {
+        forget();
+        return makeFail('address', 0, 'Пятёрочка: выберите адрес доставки в магазине');
       }
+      parsed = p;
+      lastCart = p.cart;
+      lastTotal = p.total;
+      fresh = true;
       return null;
     }
 
@@ -973,10 +1065,8 @@ var KZ_CARTAPI = (function () {
 
       if (to === 0) {
         var delUrl = 'https://5d.5ka.ru/api/orders/v8/orders/' + encodeURIComponent(oid) + '/item/' + encodeURIComponent(sku) + '/';
-        var dRes = await httpReq('DELETE', delUrl, headers(false), null, true);
+        var dRes = await write('DELETE', delUrl, null, sku, 0);
         calls.push(formatCall('DELETE', delUrl, dRes, oid));
-        if (dRes.status === 401) return makeFail('auth', 401, 'Пятёрочка: 401', lastCart);
-        if (dRes.status === 0) return netFail(dRes, lastCart);
         if (dRes.status >= 400) {
           var wd = errText(dRes);
           linesRes[sku] = { ok: false, how: 'request', put: 0, q: from, price: 0, gone: false, retry: false, why: 'сеть ответила ' + dRes.status + ': ' + wd, calls: calls };
@@ -992,10 +1082,8 @@ var KZ_CARTAPI = (function () {
       } else if (from === 0) {
         var postUrl = 'https://5d.5ka.ru/api/orders/v8/orders/' + encodeURIComponent(oid) + '/item/';
         var postBody = JSON.stringify({ plu: Number(sku), qty: to, uom: 'шт' });
-        var pRes = await httpReq('POST', postUrl, headers(true), postBody, true);
+        var pRes = await write('POST', postUrl, postBody, sku, to);
         calls.push(formatCall('POST', postUrl, pRes, oid));
-        if (pRes.status === 401) return makeFail('auth', 401, 'Пятёрочка: 401', lastCart);
-        if (pRes.status === 0) return netFail(pRes, lastCart);
         if (pRes.status >= 400) {
           var wp = errText(pRes);
           var outP = wp === 'нет в наличии';
@@ -1025,10 +1113,8 @@ var KZ_CARTAPI = (function () {
       } else {
         var putUrl = 'https://5d.5ka.ru/api/orders/v8/orders/' + encodeURIComponent(oid) + '/item/' + encodeURIComponent(sku) + '/';
         var putBody = JSON.stringify({ qty: to });
-        var putRes = await httpReq('PUT', putUrl, headers(true), putBody, true);
+        var putRes = await write('PUT', putUrl, putBody, sku, to);
         calls.push(formatCall('PUT', putUrl, putRes, oid));
-        if (putRes.status === 401) return makeFail('auth', 401, 'Пятёрочка: 401', lastCart);
-        if (putRes.status === 0) return netFail(putRes, lastCart);
         if (putRes.status >= 400) {
           var wu = errText(putRes);
           linesRes[sku] = { ok: false, how: 'request', put: 0, q: from, price: 0, gone: false, retry: false, why: 'сеть ответила ' + putRes.status + ': ' + wu, calls: calls };
@@ -1068,33 +1154,29 @@ var KZ_CARTAPI = (function () {
 
       if (dTo === 0) {
         var dropDelUrl = 'https://5d.5ka.ru/api/orders/v8/orders/' + encodeURIComponent(oid) + '/item/' + encodeURIComponent(dSku) + '/';
-        var rDel = await httpReq('DELETE', dropDelUrl, headers(false), null, true);
-        if (rDel.status === 401) return makeFail('auth', 401, 'Пятёрочка: 401', lastCart);
-        if (rDel.status === 0) return netFail(rDel, lastCart);
+        var rDel = await write('DELETE', dropDelUrl, null, dSku, 0);
         if (rDel.status >= 400 && memo) {
           if (staleBy(rDel.status)) return reread();
           hot = true;
         }
-        if (rDel.status < 400) {
-          dropped += (dFrom - dTo);
-          stop = await after(rDel.json);
-          if (stop) return stop;
-        }
+        if (rDel.status >= 400) return makeFail('confirm', rDel.status, 'Пятёрочка не подтвердила удаление товара');
+        stop = await after(rDel.json);
+        if (stop) return stop;
       } else {
         var dropPutUrl = 'https://5d.5ka.ru/api/orders/v8/orders/' + encodeURIComponent(oid) + '/item/' + encodeURIComponent(dSku) + '/';
-        var rPut = await httpReq('PUT', dropPutUrl, headers(true), JSON.stringify({ qty: dTo }), true);
-        if (rPut.status === 401) return makeFail('auth', 401, 'Пятёрочка: 401', lastCart);
-        if (rPut.status === 0) return netFail(rPut, lastCart);
+        var rPut = await write('PUT', dropPutUrl, JSON.stringify({ qty: dTo }), dSku, dTo);
         if (rPut.status >= 400 && memo) {
           if (staleBy(rPut.status)) return reread();
           hot = true;
         }
-        if (rPut.status < 400) {
-          dropped += (dFrom - dTo);
-          stop = await after(rPut.json);
-          if (stop) return stop;
-        }
+        if (rPut.status >= 400) return makeFail('confirm', rPut.status, 'Пятёрочка не подтвердила уменьшение количества');
+        stop = await after(rPut.json);
+        if (stop) return stop;
       }
+      if ((lastCart[dSku] || 0) !== dTo) {
+        return makeFail('confirm', 0, 'Количество в корзине Пятёрочки отличается после удаления', lastCart);
+      }
+      dropped += dFrom - dTo;
     }
 
     // Записи не вышло (весовое лишнее не снимаем) — свериться не с чем: читаем. Сеть отказывает
@@ -1126,6 +1208,22 @@ var KZ_CARTAPI = (function () {
       };
     }
 
+    // A later response can reduce a quantity or remove a previously confirmed line.
+    for (var wantedLine of opsLines) {
+      var result = linesRes[wantedLine.sku];
+      if (!result || !result.ok) continue;
+      var entry = parsed.items[wantedLine.sku];
+      var expected = Number(wantedLine.target == null ? 1 : wantedLine.target);
+      result.q = lastCart[wantedLine.sku] || 0;
+      if (result.q < expected || (entry && entry.gone)) {
+        result.ok = false;
+        result.gone = !!(entry && entry.gone);
+        result.why = result.gone ? 'нет в наличии у сети' : 'Пятёрочка подтвердила ' + result.q + ' из ' + expected;
+      }
+      result.put = Math.min(result.put, result.q);
+      result.price = entry ? entry.price : 0;
+    }
+
     // Положенное по памяти до перечитывания остаётся в отчёте нашим.
     for (var cSku in carry.lines) {
       var was = carry.lines[cSku];
@@ -1139,7 +1237,7 @@ var KZ_CARTAPI = (function () {
 
     if (fresh) {
       try {
-        localStorage[PYAT_CART] = JSON.stringify({ oid: oid, at: Date.now(), parsed: parsed });
+        localStorage[PYAT_CART] = JSON.stringify({ oid: oid, at: Date.now(), parsed: parsed, address: there });
       } catch (e) { }
     } else if (memo && same && !hot) {
       // Ничего не записалось: корзина та, что в памяти, и следующей правке читать её незачем. Срок прежний (at).

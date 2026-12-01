@@ -878,7 +878,11 @@ def progress(report: dict, *, by: str = DEVICE) -> Row:
     if code not in networks():
         raise ValueError(f"для сети «{code or '—'}» строки сборки нет")
     state = str(report.get("state") or GOING).strip().lower()
-    if state not in (GOING, EMPTY, FAILED, REFUSED):
+    login = ""
+    if state in ("address", LOGIN):
+        login = "store" if state == "address" else "again"
+        state = LOGIN
+    if state not in (GOING, EMPTY, FAILED, REFUSED, LOGIN):
         state = GOING
     with _START:
         current = get(code)
@@ -910,7 +914,7 @@ def progress(report: dict, *, by: str = DEVICE) -> Row:
                 # оценка «осталось» считалась бы от брошенной попытки.
                 and alive(current))
         row = Row(code=code, name=store.name if store else code,
-                  road=current.road if current else road(code), state=state,
+                  road=current.road if current else road(code), state=state, login=login,
                   by=by if by in (SERVER, DEVICE) else DEVICE,
                   note=" ".join(str(report.get("note") or "").split())[:600],
                   planned=_int(report.get("planned")), at=_int(report.get("at")),

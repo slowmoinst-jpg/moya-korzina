@@ -1,1 +1,0 @@
-const compactRows = () => basketLayout('compact');

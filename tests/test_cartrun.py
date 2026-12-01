@@ -656,3 +656,12 @@ def test_store_selection_preserves_the_connection_and_has_its_own_action(home, m
         assert connection["connected"] is connected and connection["again"] is not connected
     row = cartrun.progress({"store": "dixy", "state": "refused"})
     assert _quote_reason(row) == "refused" and row.finished_at
+
+@pytest.mark.parametrize("event, state, login", [
+    ("address", cartrun.LOGIN, "store"), ("login", cartrun.LOGIN, "again"),
+    ("refused", cartrun.REFUSED, ""), ("failed", cartrun.FAILED, ""),
+])
+def test_pyat_phone_failures_finish_the_run_with_the_store_action(home, event, state, login):
+    row = cartrun.progress({"store": "pyaterochka", "state": event, "stamp": "f0a123"})
+    assert (row.state, row.login, row.stamp) == (state, login, "f0a123")
+    assert row.finished_at and not row.landed
