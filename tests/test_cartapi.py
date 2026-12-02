@@ -269,6 +269,36 @@ api.run({chain: 'pyaterochka', lines: [{sku: '123', target: 1}], budget_ms: 40})
 
 
 @pytest.mark.skipif(NODE is None, reason="node не установлен")
+@pytest.mark.parametrize("busy", [False, True])
+def test_pyat_wrong_address_is_reported_even_when_the_orders_service_is_unreachable(busy):
+    out = _run_node_script(FAKE_XHR + """
+const place = {lat: 60.05, lon: 30.33};
+const order = {id: 'live', address: {lat: '55.757', lon: '37.615'}};
+global.localStorage = {deviceId: 'test', 'cart-store': JSON.stringify({orderId: 'live', order})};
+if (%s) window.__kzPeek = new Promise(() => {});
+fakeXhr(() => ({__status: 503}));
+api.run({chain: 'pyaterochka', lines: [{sku: '123', target: 1}], place, budget_ms: 100})
+  .then(result => console.log(JSON.stringify({stage: result.stage, seen})));
+""" % json.dumps(busy))
+    assert out == {"stage": "address", "seen": []}
+
+
+@pytest.mark.skipif(NODE is None, reason="node не установлен")
+def test_pyat_address_is_read_again_after_the_shopper_changes_the_store_address():
+    states = _run_node_script("""
+global.localStorage = {};
+const home = {lat: 60.05, lon: 30.33};
+function update(orderId, storedId, address) {
+  localStorage['cart-store'] = JSON.stringify({orderId, order:{id:storedId, address}});
+  return api.pyatLocalPlace(home);
+}
+const far = {lat:'55.757', lon:'37.615'};
+console.log(JSON.stringify([update(1, 1, far), update(2, 1, far), update(2, 2, home)]));
+""")
+    assert states == ["far", "unknown", "near"]
+
+
+@pytest.mark.skipif(NODE is None, reason="node не установлен")
 def test_pyaterochka_takes_the_live_cart_when_the_site_lost_its_order_id():
     """Сайт потерял orderId из cart-store: берём действующую корзину, оплаченный заказ не трогаем."""
     out = _run_node_script(FAKE_XHR + """
@@ -305,7 +335,7 @@ api.run({chain: 'pyaterochka', lines: [{sku: '123', target: 1}], mine: {}, want:
 @pytest.mark.parametrize("where, stage", [
     ({"lat": "55.757", "lon": "37.615"}, "address"),     # Тверская, 1 в Москве — адрес сайта по умолчанию
     ({"lat": 60.0505, "lon": 30.3301}, None),            # рядом с адресом из приложения
-    (None, None),                                        # адреса в заказе нет — сверять не с чем
+    (None, "address"),                                   # адрес доставки не удалось проверить
 ])
 def test_pyaterochka_does_not_write_into_a_cart_at_another_address(where, stage):
     """Корзина сети по чужому адресу (1.63): владелец 16.11.2026 открыл окно Пятёрочки, а там «Тверская улица, 1»

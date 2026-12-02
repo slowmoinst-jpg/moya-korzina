@@ -1939,7 +1939,7 @@ def test_an_empty_plan_is_remembered_and_the_report_names_why_requests_failed():
     (why) сервер разбирает по словам сети («войдите», «выберите магазин»), текст ответа сети туда нельзя."""
     clean = strip_comments(source())
     finish = method_body(clean, "private void finishRun(")
-    assert "if (!early && stoppedWhy.isEmpty()) remember(r, r.items.length() > 0 || !hasExcess(r));" in finish
+    assert "if (!early && stoppedWhy.isEmpty()) remember(r, r.items.length() > 0 || !hasExcess(r), false);" in finish
     assert "r.apiWhy = why;" in method_body(clean, "private void apiGaveUp(")
     assert re.search(r'\? "запросом не легла, положу касаниями" : "ищу в сети после знакомых"\)\s+'
                      r'\.put\("note", fitWhy\(r\.apiWhy\)\)', finish)
@@ -2234,7 +2234,7 @@ def test_a_refused_pyaterochka_cart_node_is_healed_by_erasing_the_stale_protecti
     # «Обрыв» первых запросов Пятёрочки несёт время запроса: быстрый отказ защиты или таймаут.
     with open(os.path.join(ROOT, "android", "app", "app", "src", "main", "assets", "cartapi.js"), encoding="utf-8") as fh:
         js = fh.read()
-    assert js.count("function netFail(res, lastCart)") == 1 and "return netFail(actRes);" in js and "return netFail(initRes);" in js
+    assert "return netFail(actRes, 'list_orders');" in js and "return netFail(initRes, 'read_cart');" in js
     # Потерянная запись проходит отдельную сверку в test_pyat_uncertain_post_is_verified_without_a_second_write.
     assert "'Пятёрочка: обрыв сети'" not in js
     assert "out.fast = stats.requests === 1 && res.ms < 8000 && (typeof navigator === 'undefined' || navigator.onLine !== false);" in js

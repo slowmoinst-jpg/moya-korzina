@@ -1787,6 +1787,23 @@ def test_the_magnit_place_remembered_before_1_55_is_picked_again(tmp_path, monke
         users.deactivate()
 
 
+def test_pyat_failure_before_report_keeps_the_failed_step(web):
+    client = logged_in(web)
+    for phase in ("read_cart", "plan"):
+        result = client.post("/api/device/cartprogress", json={
+            "store": "pyaterochka", "state": "failed", "planned": 8, "phase": phase,
+            "elapsed_ms": 5000, "app_version": "1.87", "note": "Сеть не подтвердила корзину",
+        })
+        assert result.status_code == 200
+    users.open_workspace(PHONE)
+    try:
+        traces = phonecart.traces(phonecart.SLOW_KEY)
+        assert [entry["trace"] for entry in traces] == [["read_cart · 5000 мс"], ["plan · 5000 мс"]]
+        assert all(entry["at"] and entry["planned"] == 8 for entry in traces)
+    finally:
+        users.deactivate()
+
+
 def test_the_app_sends_a_trace_without_a_report_when_a_run_drags(web):
     """Хроника без отчёта (1.55): сборка идёт долго, отчёта нет — приложение шлёт журнал само, и он лежит
     отдельно от хроник отчётов. Пустая хроника и сеть без названия — отказ, чужое в полях не ломает приём."""

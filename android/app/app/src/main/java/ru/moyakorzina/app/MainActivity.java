@@ -2000,6 +2000,9 @@ public class MainActivity extends Activity {
         if (currentChain >= 0) {
             homeSince = System.currentTimeMillis();
             for (Slot s : slots.values()) s.peekStartedAt = 0;
+            String code = CHAINS[currentChain][1];
+            JSONObject done = doneOf(code);
+            if (done != null && done.optBoolean("needsAddress")) memory().edit().remove("done." + code).apply();
         }
         if (cartRun != null) stopRun("Сборка остановлена: вы ушли со страницы сети.");
         currentChain = -1;
@@ -2180,6 +2183,7 @@ public class MainActivity extends Activity {
         int changedPid = 0;          // товар этого касания (Slot.changedPid)
         boolean apiOver = false;     // ответ cartapi.js пришёл: окна с касаниями больше не ждут
         String apiWhy = "";          // почему запросами сети не вышло (1.45): уходит в отчёт
+        String pyatPhase = "plan";
         String healNote = "";        // как лечили куку защиты Пятёрочки (1.50): дописывается к причине отказа
         String apiKey = "";          // ключ идущего запуска cartapi.js: им правка говорит адаптеру, что сборку догнали (1.46)
         boolean fast = false;        // наряд не у сервера, а прежний с правкой по касанию (1.27)
@@ -2373,7 +2377,7 @@ public class MainActivity extends Activity {
             if (status == 400 && r.slot != null && alive(r) && serverError(status, text).contains("кладёт сервер")) {
                 Slot s = r.slot;
                 stopBackground(s, true);
-                remember(r, false);
+                remember(r, false, false);
                 rest(s);
                 return;
             }
@@ -2547,7 +2551,7 @@ public class MainActivity extends Activity {
         // Человек сам собирает в этой сети — значит, вошёл в неё: фоновая сборка пойдёт сюда тоже.
         memory().edit().putBoolean("in." + r.code, true).apply();
         say(Sign.GOING, "", r.name, "Беру у сервера, что положить в " + r.name);
-        askPlan(r, () -> {
+        askPlan(r, () -> withPyatAddress(r, () -> {
             if (r.lines.length() == 0) {
                 offerThisCard(r, r.rules.optString("_note", ""));
                 return;
@@ -2556,6 +2560,36 @@ public class MainActivity extends Activity {
             say(Sign.GOING, "0/" + r.lines.length(), r.name, r.name + ": позиций " + r.lines.length() + ", начинаю");
             beat(r, true);
             nextLine(r);
+        }));
+    }
+
+    /** Обычная кнопка в магазине кладёт товары касаниями и не получает адрес из ответа API. */
+    private void withPyatAddress(CartRun r, Runnable proceed) {
+        JSONObject place = r.rules.optJSONObject("place");
+        if (!"pyaterochka".equals(r.code) || place == null) {
+            proceed.run();
+            return;
+        }
+        r.pyatPhase = "address";
+        String script = "(function(){if(location.origin!=='https://5ka.ru')return 'unknown';"
+                + cartApiScript() + "\nreturn KZ_CARTAPI.pyatLocalPlace(" + place.toString() + ");})()";
+        r.view.evaluateJavascript(script, value -> {
+            if (!alive(r)) return;
+            String selected = unquote(value);
+            if ("far".equals(selected) || (r.slot == null && !"near".equals(selected))) {
+                String note = "far".equals(selected) ? "В Пятёрочке выбран другой адрес доставки."
+                        : "Не удалось проверить адрес доставки в Пятёрочке.";
+                note += " Выберите свой адрес в магазине.";
+                if (r.slot == null) {
+                    sendEnd(r, "address", note);
+                    failRun(r, note);
+                } else {
+                    endBackground(r, "address", note);
+                }
+                return;
+            }
+            r.pyatPhase = "prepare";
+            proceed.run();
         });
     }
 
@@ -5443,7 +5477,7 @@ public class MainActivity extends Activity {
         // с каждой страницей — телефон владельца, 13.11.2026: Лента 7 раз и Пятёрочка 4 раза за минуту.
         // Своё не снялось — «не вышло»: повтор не раньше RETRY_MS или после правки корзины.
         // shortcut: то, что снять нельзя вовсе, пробуем каждые RETRY_MS, пока корзина пуста; счётчик попыток — если увидим в журнале.
-        if (!early && stoppedWhy.isEmpty()) remember(r, r.items.length() > 0 || !hasExcess(r));
+        if (!early && stoppedWhy.isEmpty()) remember(r, r.items.length() > 0 || !hasExcess(r), false);
         try {
             JSONArray reportItems = r.items;
             if (early) {
@@ -6472,12 +6506,12 @@ public class MainActivity extends Activity {
             r.now = "наряд из памяти телефона";
             beat(r, true);
             Log.i(TAG, r.name + ": наряд из памяти телефона, позиций " + r.lines.length());
-            begin(r);
+            withPyatAddress(r, () -> begin(r));
             return;
         }
         r.now = "беру наряд у сервера";
         beat(r, true);
-        askPlan(r, () -> begin(r));
+        askPlan(r, () -> withPyatAddress(r, () -> begin(r)));
     }
 
     /**
@@ -6928,6 +6962,7 @@ public class MainActivity extends Activity {
         if (collectionBudgetExpired(r)) return;
         String execCode = script + ";" + CARTAPI_START.replace("%s", input.toString());
         r.apiAt = SystemClock.uptimeMillis();
+        if ("pyaterochka".equals(r.code)) r.pyatPhase = "request";
         r.apiOver = false;
         r.view.evaluateJavascript(execCode, startedVal -> {
             if (!alive(r)) return;
@@ -7026,6 +7061,7 @@ public class MainActivity extends Activity {
 
             // Статус 0 не подтверждает ни отсутствие товара, ни истечение сессии.
             boolean pyatNet = "pyaterochka".equals(r.code) && "net".equals(stage);
+            if ("pyaterochka".equals(r.code)) r.pyatPhase = res.optString("operation", stage);
             if ("pyaterochka".equals(r.code) && r.slot != null && !pyatNet) {
                 if (superseded(r)) { supersede(r); return; }
                 String state = "failed";
@@ -7467,7 +7503,7 @@ public class MainActivity extends Activity {
         s.run = null;
         r.now = note;
         sendEnd(r, state, note);
-        remember(r, "empty".equals(state));
+        remember(r, "empty".equals(state), "address".equals(state));
         Log.i(TAG, r.name + ": фоновая сборка не пошла — " + note);
         rest(s);
     }
@@ -7478,6 +7514,11 @@ public class MainActivity extends Activity {
         try {
             body.put("store", r.code).put("state", state).put("note", note)
                 .put("planned", r.lines.length()).put("at", r.at);
+            if ("pyaterochka".equals(r.code) && !"empty".equals(state)) {
+                long start = r.changedAt > 0 ? r.changedAt : r.startedAt;
+                body.put("phase", r.pyatPhase).put("elapsed_ms", SystemClock.uptimeMillis() - start)
+                    .put("app_version", BuildConfig.VERSION_NAME);
+            }
             if (r.basket >= 0) body.put("basket", r.basket);
             if (!r.stamp.isEmpty()) body.put("stamp", r.stamp);
         } catch (Exception ignored) { }
@@ -8046,7 +8087,7 @@ public class MainActivity extends Activity {
     }
 
     /** Эту корзину в этой сети собрали (ok) или пытались: без перемен в корзине — не повторять. */
-    private void remember(CartRun r, boolean ok) {
+    private void remember(CartRun r, boolean ok, boolean needsAddress) {
         if (r.stamp.isEmpty()) return;
         try {
             JSONObject done = new JSONObject()
@@ -8054,6 +8095,7 @@ public class MainActivity extends Activity {
                 .put("at", System.currentTimeMillis());
             if (r.orderAt > 0) done.put("order", r.orderAt);
             if (r.wall) done.put("wall", true);
+            if (needsAddress) done.put("needsAddress", true);
             memory().edit().putString("done." + r.code, done.toString()).apply();
         } catch (Exception ignored) { }
     }
