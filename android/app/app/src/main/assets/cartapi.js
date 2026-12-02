@@ -403,6 +403,9 @@ var KZ_CARTAPI = (function () {
     if (!Object.prototype.hasOwnProperty.call(runners, chain)) {
       return makeFail('chain', 0, 'неизвестная сеть ' + chain);
     }
+    if (chain === 'pyaterochka' && pyatLocalPlace(input.place) === 'far') {
+      return makeFail('address', 0, 'В Пятёрочке выбран другой адрес доставки. Выберите свой адрес в магазине.');
+    }
 
     // Чтение корзины заранее (peek, 1.41) сборка ждёт: корзину она возьмёт из памяти, которую оно
     // оставит, а два чтения разом сети ни к чему.
@@ -703,19 +706,28 @@ var KZ_CARTAPI = (function () {
   // Адрес корзины сети дальше этого от адреса человека в приложении — другое место (как у Самоката).
   var PYAT_NEAR_M = 5000;
 
-  /**
-   * Точка, по которой Пятёрочка собирает корзину: адрес заказа ({lat, lon}) из ответа сети, а нет его — из
-   * localStorage.cart-store (order.address, docs/design/store-apis.md). Не нашлось — null: сверять не с чем.
-   */
-  function pyatAddress(order, cs) {
-    var cands = [order && order.address, cs && cs.order && cs.order.address];
-    for (var i = 0; i < cands.length; i++) {
-      var a = cands[i];
-      var lat = a && parseFloat(a.lat != null ? a.lat : a.latitude);
-      var lon = a && parseFloat(a.lon != null ? a.lon : a.longitude);
-      if (lat && lon && isFinite(lat) && isFinite(lon)) return { lat: lat, lon: lon };
-    }
-    return null;
+  function pyatAddress(order) {
+    var a = order && order.address;
+    if (!a) return null;
+    var lat = Number(a.lat != null ? a.lat : a.latitude);
+    var lon = Number(a.lon != null ? a.lon : a.longitude);
+    return lat && lon && Math.abs(lat) <= 90 && Math.abs(lon) <= 180 ? { lat: lat, lon: lon } : null;
+  }
+
+  function pyatCartStore() {
+    try { return JSON.parse(localStorage['cart-store']) || {}; }
+    catch (e) { return {}; }
+  }
+
+  // Доступно и при недоступном сервисе заказов. Номер старого заказа может остаться после смены адреса.
+  function pyatLocalPlace(home) {
+    if (!home || !home.lat || !home.lon) return 'unknown';
+    var cs = pyatCartStore();
+    var order = cs.order;
+    if (!order || pyatPlaced(order) || (cs.orderId && order.id && String(cs.orderId) !== String(order.id))) return 'unknown';
+    var there = pyatAddress(order);
+    if (!there) return 'unknown';
+    return samokatApart(there, home) > PYAT_NEAR_M ? 'far' : 'near';
   }
 
   /** Корзина Пятёрочки — действующий неоплаченный заказ. Оформленный или оплаченный не трогаем никогда. */
@@ -744,14 +756,8 @@ var KZ_CARTAPI = (function () {
           { retryAt: pendingUntil });
       }
     } catch (e) { }
-    var rawCartStore = (typeof localStorage !== 'undefined' && localStorage['cart-store']) || '{}';
-    var cs;
-    try {
-      cs = JSON.parse(rawCartStore);
-    } catch (e) {
-      cs = {};
-    }
-    var oid = cs && cs.orderId;
+    var cs = pyatCartStore();
+    var oid = cs.orderId || (pyatDraft(cs.order) && cs.order.id);
     // Сайт свой номер заказа теряет, а поиск действующего — до двух секунд на каждую правку
     // (замер 11.11.2026: 1,5 с). Найденный номер помним сами.
     // shortcut: час верим запомненному; сменит человек адрес в Пятёрочке — до часа пишем в прежнюю
@@ -790,8 +796,9 @@ var KZ_CARTAPI = (function () {
      * живой связи. Таймаут, обрыв посреди записи (принятый запрос значит, что кука жива) и телефон без сети — не он:
      * только fast приложение лечит стиранием куки spsc (1.50). Время — самого запроса, без темпа и очереди.
      */
-    function netFail(res, lastCart) {
-      var out = makeFail('net', 0, 'Пятёрочка: ' + (res.failure || 'нет HTTP-ответа') + ' (' + res.ms + ' мс)', lastCart);
+    function netFail(res, operation) {
+      var out = makeFail('net', 0, 'Пятёрочка: ' + (res.failure || 'нет HTTP-ответа') + ' (' + res.ms + ' мс)');
+      out.operation = operation;
       out.fast = stats.requests === 1 && res.ms < 8000 && (typeof navigator === 'undefined' || navigator.onLine !== false);
       return out;
     }
@@ -905,7 +912,7 @@ var KZ_CARTAPI = (function () {
           return verified;
         }
         if (res.status === 0) {
-          var lostWrite = netFail(res);
+          var lostWrite = netFail(res, 'write');
           lostWrite.uncertain = true;
           throw new CartRunFailure(lostWrite);
         }
@@ -923,13 +930,17 @@ var KZ_CARTAPI = (function () {
         await pace(pauseMs, burst);
         var actRes = await read('https://5d.5ka.ru/api/orders/v3/orders/?in_action=true', true);
         if (actRes.status === 0) {
-          return netFail(actRes);
+          return netFail(actRes, 'list_orders');
         }
         // Отказ сети — не «адрес не выбран»: шаг человека тут не нужен.
         if (actRes.status >= 400 || !actRes.json || !Array.isArray(actRes.json.items)) {
           return makeFail('read', actRes.status, 'Пятёрочка: список заказов не читается');
         }
-        var act = (actRes.json.items || []).filter(pyatDraft)[0];
+        var drafts = actRes.json.items.filter(pyatDraft);
+        var act = drafts.find(function (draft) {
+          var point = pyatAddress(draft);
+          return input.place && point && samokatApart(point, input.place) <= PYAT_NEAR_M;
+        }) || drafts[0];
         oid = act && act.id;
         found = true;
       }
@@ -944,6 +955,11 @@ var KZ_CARTAPI = (function () {
       // Такой не трогаем — ищем действующий. Прочие отказы сети — не про номер, его не забываем.
       var stale = initRes.status === 404 || initRes.status === 410
         || (initRes.status >= 200 && initRes.status < 300 && pyatPlaced(initRes.json));
+      // После смены адреса старый номер из памяти может всё ещё отвечать успешным заказом в другом городе.
+      if (known && !stale && initRes.status === 200 && input.place) {
+        var cachedPoint = pyatAddress(initRes.json);
+        stale = cachedPoint && samokatApart(cachedPoint, input.place) > PYAT_NEAR_M;
+      }
       if (stale) forget();
       if (found || !stale) break;
       oid = '';
@@ -955,7 +971,7 @@ var KZ_CARTAPI = (function () {
     var parsed = memo;
     if (!parsed) {
       if (initRes.status === 0) {
-        return netFail(initRes);
+        return netFail(initRes, 'read_cart');
       }
       if (initRes.status >= 400 || !initRes.json) {
         return makeFail('read', initRes.status, 'Пятёрочка: корзина не читается');
@@ -981,7 +997,14 @@ var KZ_CARTAPI = (function () {
     // Петербурге. Цены и наличие такой корзины — чужого магазина: не пишем в неё и честно говорим, что выбрать.
     // Сам адрес в причину не пишем (она уходит в журнал сервера), только расстояние.
     var home = input.place && input.place.lat && input.place.lon ? input.place : null;
-    var there = pyatAddress(initRes && initRes.json, cs) || (memo && memoAddress);
+    var there = pyatAddress(initRes && initRes.json) || (memo && memoAddress);
+    if (!there && cs.order && !pyatPlaced(cs.order) && String(cs.order.id || cs.orderId) === String(oid)) {
+      there = pyatAddress(cs.order);
+    }
+    if (home && !there) {
+      forget();
+      return makeFail('address', 0, 'Не удалось проверить адрес доставки в Пятёрочке. Выберите свой адрес в магазине.');
+    }
     if (home && there && samokatApart(there, home) > PYAT_NEAR_M) {
       forget();
       return makeFail('address', 0, 'Пятёрочка: в окне сети выбран адрес в ' + Math.round(samokatApart(there, home) / 1000)
@@ -1014,7 +1037,7 @@ var KZ_CARTAPI = (function () {
         } catch (e) { }
         return makeFail('read', 0, 'Пятёрочка: корзина сети уже оформлена в заказ', lastCart);
       }
-      there = pyatAddress(json, null) || there;
+      there = pyatAddress(json) || there;
       if (home && there && samokatApart(there, home) > PYAT_NEAR_M) {
         forget();
         return makeFail('address', 0, 'Пятёрочка: выберите адрес доставки в магазине');
@@ -2728,6 +2751,7 @@ var KZ_CARTAPI = (function () {
   return {
     ops: ops,
     run: run,
+    pyatLocalPlace: pyatLocalPlace,
     parse: {
       perekrestok: perekParse,
       pyaterochka: pyatParse,

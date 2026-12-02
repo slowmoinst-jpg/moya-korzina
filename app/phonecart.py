@@ -1796,6 +1796,16 @@ def progress(body: dict) -> dict:
         "now": _text(body.get("now"), 160), "state": _text(body.get("state"), 10),
         "note": _text(body.get("note"), 400),
     }, by=cartrun.DEVICE)
+    # Телефон может завершить попытку до отчёта. Следующая правка перезапишет строку cartrun.
+    phase = _text(body.get("phase"), 24)
+    if (store == "pyaterochka" and body.get("state") in ("failed", "address", "refused", "login")
+            and phase in {"plan", "address", "prepare", "request", "list_orders", "read_cart", "write",
+                          "deadline", "net", "read", "confirm", "wall", "auth", "service", "js"}):
+        elapsed = _count(body.get("elapsed_ms"))
+        if elapsed is not None:
+            note_trace({"at": row.finished_at, "store": store, "landed": 0, "planned": row.planned,
+                        "app_version": _text(body.get("app_version"), 16), "reason": row.note},
+                       [f"{phase} · {elapsed} мс"], key=SLOW_KEY, keep=SLOW_KEEP)
     return {"ok": True, "store": store, "state": row.state}
 
 
