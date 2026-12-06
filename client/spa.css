@@ -3509,23 +3509,71 @@ a.cta {
 }
 
 /* Inline trusted replacement card inside unavailable items */
+.missing-orig-wrap {
+  display: flex;
+  align-items: center;
+  background: var(--card);
+}
+
+.missing-orig-wrap > .it {
+  flex: 1;
+  min-width: 0;
+}
+
+.missing-remove-btn {
+  flex: none;
+  width: 34px;
+  height: 34px;
+  margin-right: 10px;
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--ink2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+}
+
+.missing-remove-btn::before {
+  content: '';
+  position: absolute;
+  inset: -4px;
+}
+
+.missing-remove-btn .i {
+  width: 17px;
+  height: 17px;
+}
+
+.missing-remove-btn:active {
+  background: var(--tint2, #E8EAED);
+  color: var(--red, #C40D00);
+}
+
 .trust-suggest {
-  margin: 0 10px 10px;
+  margin: 0 10px 10px 18px;
   padding: 10px;
   border-radius: 12px;
   background: var(--card);
   color: var(--ink);
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
   border: 1px solid var(--line);
+  border-left: 3px solid var(--lime);
 }
 
 .trust-suggest-top {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.trust-suggest-kicker {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--ink2);
 }
 
 .trust-badge {
@@ -3555,8 +3603,23 @@ a.cta {
 }
 
 .trust-suggest-price {
+  margin-left: auto;
   font: 600 13px/1 Unbounded, sans-serif;
   font-variant-numeric: tabular-nums;
+}
+
+.trust-suggest-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.trust-suggest-row .pic {
+  width: 36px;
+  height: 36px;
+  border-radius: 8px;
+  flex: none;
 }
 
 .trust-suggest-name {
@@ -3564,6 +3627,17 @@ a.cta {
   font-weight: 700;
   line-height: 1.3;
   color: var(--ink);
+  min-width: 0;
+}
+
+.trust-suggest-err {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--red, #C40D00);
+  background: var(--red-bg, #FEEBEA);
+  padding: 6px 8px;
+  border-radius: 8px;
+  line-height: 1.35;
 }
 
 .missing-actions {
@@ -3585,6 +3659,55 @@ a.cta {
 .bt.sm.ghost {
   background: var(--surface);
   color: var(--ink);
+}
+
+.spa-search-empty-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+/* CheaperScreen continuity & honest min-order hierarchy */
+.pl-role-tag {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 6px;
+  font-size: 10px;
+  font-weight: 800;
+  vertical-align: middle;
+  background: rgba(17, 18, 20, 0.08);
+  color: var(--ink);
+}
+
+.pl .df.df-warn {
+  color: var(--warn);
+  font-weight: 800;
+}
+
+.more-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.more-group-title {
+  font-size: 12px;
+  font-weight: 800;
+  color: var(--ink2);
+  padding: 4px 4px 0;
+}
+
+.cheaper-missing-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.cheaper-missing-text {
+  line-height: 1.4;
 }
 
 /* Accessibility & Reduced Motion (DESIGN.md) */

@@ -138,3 +138,37 @@ test('estimateSingleStoreWithReplacements calculates honest full-basket total wi
   assert.equal(est.suggestions.get(1)?.item.product.id, 2);
   assert.equal(est.suggestions.get(1)?.label, 'Ваш бренд');
 });
+
+test('estimateSingleStoreWithReplacements never suggests a product already in the basket', () => {
+  const missingCurd = makeProduct(1, 'Биотворог детский Тема Груша 4%, 95г', 'Тема', 'Детское питание', 95);
+  const alreadyInBasketYogurt = makeProduct(2, 'Биойогурт детский ТЕМА Малина 2,5%, 210г', 'Тема', 'Детское питание', 210);
+  const alternativeCurd = makeProduct(3, 'Биотворог детский Тема Яблоко 4%, 95г', 'Тема', 'Детское питание', 95);
+
+  const products = [missingCurd, alreadyInBasketYogurt, alternativeCurd];
+  const history = [makeHistory(1, 2, 50), makeHistory(2, 3, 55)];
+  const profile = buildTrustProfile(history, products);
+
+  const ws = {
+    products,
+    history,
+    prices: {
+      '1': { dixy: makeOffer('dixy', 52) },
+      '2': { magnit: makeOffer('magnit', 50) },
+      '3': { magnit: makeOffer('magnit', 55) },
+    },
+  } as unknown as WorkspaceSnapshot;
+
+  const est = estimateSingleStoreWithReplacements(
+    'magnit',
+    'Магнит',
+    200,
+    1,
+    [{ product_id: 1, name: missingCurd.name, unit: 'pcs', weight_g: 95, qty: 2, photo: null }],
+    ws,
+    profile,
+    [1, 2]
+  );
+
+  assert.equal(est.suggestions.get(1)?.item.product.id, 3);
+});
+

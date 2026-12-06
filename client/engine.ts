@@ -254,8 +254,17 @@ export function buildBoardClient(
       ? pickedIndex
       : bestIndex;
 
+  const minOrderByCode = new Map(ws.stores.map((s) => [s.code, s.min_order || 0]));
+
   const rawPlaces: BoardPlace[] = every.map((variant, n) => {
     const lack = variant.missing_products.length;
+    const minOrderShortfall = Math.round(
+      variant.stores.reduce((acc, s) => {
+        if (!s.below_min_order) return acc;
+        const minOrder = minOrderByCode.get(s.store_code) || 0;
+        return acc + Math.max(0, minOrder - s.subtotal);
+      }, 0) * 100
+    ) / 100;
     return {
       n,
       title: variant.title,
@@ -269,17 +278,24 @@ export function buildBoardClient(
       on: n === onIndex,
       rank: 0,
       diff: 0,
+      minOrderShortfall,
     };
   });
 
   const fewest = Math.min(...rawPlaces.map((p) => p.lack));
+  const hasDeliverable = rawPlaces.some((p) => p.minOrderShortfall === 0);
   // Only defer strictly inferior *incomplete* variants (fewer items AND more expensive than a fuller option)
   const strictlyInferiorIncomplete = (p: BoardPlace) =>
     p.lack > fewest &&
-    rawPlaces.some((q) => q !== p && q.lack < p.lack && q.total <= p.total);
+    rawPlaces.some((q) => q !== p && q.lack < p.lack && q.minOrderShortfall === 0 && q.total <= p.total);
 
   const primaryRaw = rawPlaces.filter(
-    (p) => p.on || p.best || (p.lack <= fewest + 2 && !strictlyInferiorIncomplete(p))
+    (p) =>
+      p.on ||
+      p.best ||
+      ((!hasDeliverable || p.minOrderShortfall === 0) &&
+        p.lack <= fewest + 2 &&
+        !strictlyInferiorIncomplete(p))
   );
   const secondaryRaw = rawPlaces.filter((p) => !primaryRaw.includes(p));
 

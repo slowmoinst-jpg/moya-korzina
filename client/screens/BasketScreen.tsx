@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   goods,
+  where,
   whom,
   num,
   stepForUnit,
@@ -96,7 +97,8 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
   const [confirmClear, setConfirmClear] = useState(false);
   const [observedStores, setObservedStores] = useState<string[] | null>(null);
   const [searchError, setSearchError] = useState('');
-  const [confirming, setConfirming] = useState(false);
+  const [confirmingId, setConfirmingId] = useState<number | null>(null);
+  const [replaceError, setReplaceError] = useState<{ id: number; text: string } | null>(null);
   const [retry, setRetry] = useState(0);
   const searchRequestRef = useRef(0);
   const applying = useRef(false);
@@ -239,7 +241,8 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
       singleStore.lines.length,
       singleMissing,
       ws,
-      trustProfile
+      trustProfile,
+      items.map((it) => it.product_id)
     );
   }, [single, items, ws, trustProfile]);
 
@@ -307,6 +310,34 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
             if (current && request === searchRequestRef.current) {
               setObservedStores(found.observedStores ?? null);
             }
+            // If server has no fresh crawl for these stores, supplement with local known offers so user isn't stuck
+            if (rows.length === 0) {
+              const localRaw = localSearchProducts(snapshot, q, Infinity)
+                .filter((r) => r.product.id !== replacing.product_id && r.product.unit === replacing.unit)
+                .map((r) => {
+                  const prices = Object.fromEntries(
+                    Object.entries(r.prices).filter(
+                      ([code, p]) => stores.includes(code) && p.in_stock && p.price > 0
+                    )
+                  );
+                  return { ...r, prices, available: true, small: 'По прошлым ценам' };
+                })
+                .filter((r) => Object.keys(r.prices).length > 0);
+              if (localRaw.length > 0) {
+                rows = rankTrustedReplacements(
+                  localRaw,
+                  {
+                    category: targetProd?.category,
+                    referencePrice: refPrice,
+                    weight_g: replacing.weight_g,
+                    unit: replacing.unit,
+                  },
+                  trustProfile
+                )
+                  .slice(0, 30)
+                  .map((r) => ({ ...r.row, trustTier: r.tier, trustLabel: r.label }));
+              }
+            }
           }
         } else {
           rows = await searchServerCatalog(q);
@@ -341,12 +372,9 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
   const checked = storesInVariant.filter((s) => !noData?.includes(s));
   const replacementEmpty = !storesInVariant.length
     ? 'Выберите вариант корзины для поиска замены.'
-    : [
-        checked.length && `${names(checked)} — подходящей замены с подтверждённой ценой нет.`,
-        noData?.length && `${names(noData)} — нет свежих данных о наличии по вашему адресу.`,
-      ]
-        .filter(Boolean)
-        .join(' ');
+    : noData?.length && !checked.length
+      ? `${names(noData)} давно не обновлял каталог по вашему адресу — выберите замену из каталога магазина или сократите запрос.`
+      : `В ${storesInVariant.length === 1 ? where(storesInVariant[0].store_code, storesInVariant[0].store_name).replace(/^в[о]?\s+/i, '') : names(storesInVariant)} по запросу «${query.trim()}» ничего не нашлось. Попробуйте короче (например, одно слово).`;
 
   const visibleResults = replacing
     ? searchResults.filter((row) =>
@@ -357,14 +385,21 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
   const applyReplacement = async (
     row: SearchResultItem,
     store: string,
-    targetItem: BasketItemView | null = replacing
+    targetItem: BasketItemView | null = replacing,
+    confirmKey?: number
   ) => {
     if (!targetItem || applying.current) return;
     const request = searchRequestRef.current;
+    const keyId = confirmKey ?? targetItem.product_id;
     applying.current = true;
-    setConfirming(true);
+    setConfirmingId(keyId);
+    setReplaceError(null);
     try {
-      const accepted = ws.isDemo ? row : await confirmReplacement(row, store, targetItem.product_id);
+      const isKnownLocalProduct = row.product.id > 0 && productsById.has(row.product.id);
+      const accepted =
+        ws.isDemo || isKnownLocalProduct
+          ? row
+          : await confirmReplacement(row, store, targetItem.product_id);
       if (request !== searchRequestRef.current && targetItem === replacing) return;
       onAddFromSearch(accepted, store, targetItem.product_id);
       if (targetItem === replacing) {
@@ -376,11 +411,18 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
     } catch (error) {
       if (request !== searchRequestRef.current && targetItem === replacing) return;
       const stale = (error as { status?: number }).status === 409;
-      if (stale) setSearchResults((rows) => rows.filter((r) => r.product.id !== row.product.id));
-      setSearchError(stale ? 'Магазин больше не подтверждает эту замену' : 'Не удалось проверить наличие');
+      const msg = stale
+        ? 'Магазин не подтвердил наличие этого товара — выберите другую замену'
+        : 'Не удалось проверить наличие — попробуйте ещё раз';
+      if (targetItem === replacing) {
+        if (stale) setSearchResults((rows) => rows.filter((r) => r.product.id !== row.product.id));
+        setSearchError(msg);
+      } else {
+        setReplaceError({ id: targetItem.product_id, text: msg });
+      }
     } finally {
       applying.current = false;
-      setConfirming(false);
+      setConfirmingId(null);
     }
   };
 
@@ -635,7 +677,11 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
         <section className="basket-group unavailable">
           <header>
             <h2>
-              <span>Нет в этом варианте</span>
+              <span>
+                {chosen.stores.length === 1
+                  ? `Нет ${where(chosen.stores[0].store_code, chosen.stores[0].store_name)}`
+                  : 'Нет в этих магазинах'}
+              </span>
               <span className="group-count">{missing.length} шт</span>
             </h2>
           </header>
@@ -643,12 +689,31 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
             {missing.map((item) => {
               const suggestion =
                 activeMode === 'single' ? singleEstimate?.suggestions.get(item.product_id) : undefined;
+              const isBusy = confirmingId === item.product_id;
+              const itemErr = replaceError?.id === item.product_id ? replaceError.text : null;
+              const isMultiQty = item.qty > stepForUnit(item.unit) + 1e-9;
               return (
                 <div key={item.product_id} className="missing-item">
-                  {renderItem(item)}
+                  <div className={`missing-orig-wrap${isMultiQty ? ' has-quick-remove' : ''}`}>
+                    {renderItem(item)}
+                    {isMultiQty && (
+                      <button
+                        type="button"
+                        className="missing-remove-btn"
+                        aria-label={`Убрать «${item.name}» из корзины`}
+                        title="Убрать товар из корзины"
+                        onClick={() => onUpdateQty(item.product_id, 0)}
+                      >
+                        <Icon name="trash" />
+                      </button>
+                    )}
+                  </div>
                   {suggestion ? (
                     <div className="trust-suggest">
                       <div className="trust-suggest-top">
+                        <span className="trust-suggest-kicker">
+                          ↳ Замена {where(suggestion.storeCode, storeNameByCode.get(suggestion.storeCode))}
+                        </span>
                         <span className={`trust-badge tier-${suggestion.tier}`}>
                           {suggestion.label}
                         </span>
@@ -656,19 +721,30 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
                           <MoneyWhole value={suggestion.lineTotal} />
                         </span>
                       </div>
-                      <div className="trust-suggest-name">
-                        {suggestion.item.product.title || suggestion.item.product.name}
+                      <div className="trust-suggest-row">
+                        <ProductPic
+                          photo={suggestion.item.product.photo ?? null}
+                          title={suggestion.item.product.title || suggestion.item.product.name}
+                        />
+                        <div className="trust-suggest-name">
+                          {suggestion.item.product.title || suggestion.item.product.name}
+                        </div>
                       </div>
+                      {itemErr && (
+                        <div className="trust-suggest-err" role="status">
+                          {itemErr}
+                        </div>
+                      )}
                       <div className="missing-actions">
                         <button
                           type="button"
                           className="bt sm lime"
-                          disabled={confirming}
+                          disabled={isBusy}
                           onClick={() =>
-                            void applyReplacement(suggestion.item, suggestion.storeCode, item)
+                            void applyReplacement(suggestion.item, suggestion.storeCode, item, item.product_id)
                           }
                         >
-                          Заменить
+                          {isBusy ? 'Выбираем…' : 'Выбрать'}
                         </button>
                         <button
                           type="button"
@@ -676,13 +752,6 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
                           onClick={() => findReplacement(item)}
                         >
                           Другая
-                        </button>
-                        <button
-                          type="button"
-                          className="bt sm ghost"
-                          onClick={() => onUpdateQty(item.product_id, 0)}
-                        >
-                          Убрать
                         </button>
                       </div>
                     </div>
@@ -694,13 +763,6 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
                         onClick={() => findReplacement(item)}
                       >
                         Подобрать замену
-                      </button>
-                      <button
-                        type="button"
-                        className="bt sm ghost"
-                        onClick={() => onUpdateQty(item.product_id, 0)}
-                      >
-                        Убрать
                       </button>
                     </div>
                   )}
@@ -973,13 +1035,28 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
                 )}
                 {visibleResults.length === 0 ? (
                   <div className="spa-search-empty">
-                    {searchError
-                      ? null
-                      : searching
-                        ? 'Ищем в каталоге…'
-                        : replacing
-                          ? replacementEmpty
-                          : 'Ничего не нашлось'}
+                    {searchError ? null : searching ? (
+                      'Ищем в каталоге…'
+                    ) : replacing ? (
+                      <div className="spa-search-empty-stack">
+                        <span>{replacementEmpty}</span>
+                        {storesInVariant.length === 1 && (
+                          <button
+                            type="button"
+                            className="bt sm"
+                            onClick={() => {
+                              const st = storesInVariant[0];
+                              closeSearch();
+                              setCatalog(st.store_code);
+                            }}
+                          >
+                            Открыть каталог {storesInVariant[0].store_name}
+                          </button>
+                        )}
+                      </div>
+                    ) : (
+                      'Ничего не нашлось'
+                    )}
                   </div>
                 ) : (
                   <ul>
@@ -999,6 +1076,7 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
                         (res.product.previouslyBought || purchasedProducts(ws.history).has(res.product.id)
                           ? 'Вы покупали'
                           : '');
+                      const isRowBusy = confirmingId === res.product.id;
                       return (
                         <li key={res.product.id} className="spa-search-row">
                           <SearchPic item={res} />
@@ -1016,6 +1094,8 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
                               {bestOffer
                                 ? [
                                     trustTag,
+                                    qty > 0 ? 'Уже в корзине' : '',
+                                    res.small === 'По прошлым ценам' ? 'По прошлым ценам' : '',
                                     storeNameByCode.get(bestOffer.store_code) || bestOffer.store_code,
                                   ]
                                     .filter(Boolean)
@@ -1027,10 +1107,12 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
                             <button
                               type="button"
                               className="bt sm lime"
-                              disabled={confirming || !bestOffer}
-                              onClick={() => bestOffer && void applyReplacement(res, bestOffer.store_code)}
+                              disabled={isRowBusy || !bestOffer}
+                              onClick={() =>
+                                bestOffer && void applyReplacement(res, bestOffer.store_code, replacing, res.product.id)
+                              }
                             >
-                              Заменить
+                              {isRowBusy ? '…' : 'Выбрать'}
                             </button>
                           ) : qty > 0 ? (
                             <div className="qty">

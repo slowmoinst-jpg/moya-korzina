@@ -282,12 +282,16 @@ export function estimateSingleStoreWithReplacements(
   exactCount: number,
   missingItems: BasketItemView[],
   ws: WorkspaceSnapshot,
-  profile: TrustProfile
+  profile: TrustProfile,
+  excludeProductIds?: Iterable<number>
 ): SingleStoreEstimate {
   const totalItems = exactCount + missingItems.length;
   const byId = new Map(ws.products.map((p) => [p.id, p]));
   const suggestions = new Map<number, SuggestedReplacement>();
-  const usedIds = new Set<number>();
+  const usedIds = new Set<number>(excludeProductIds);
+  for (const miss of missingItems) {
+    usedIds.add(miss.product_id);
+  }
 
   let addedTotal = 0;
   let boughtCount = 0;

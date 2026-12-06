@@ -5651,7 +5651,7 @@ public class MainActivity extends Activity {
         if (lastCollect == null) peekLive = SystemClock.uptimeMillis();     // запуск: касаний ещё не было
         lastCollect = payload;
         int budget = payload.optInt("budget_ms", 0);
-        collectDeadline = budget > 0 ? SystemClock.uptimeMillis() + Math.min(5000, budget) : 0;
+        collectDeadline = budget > 0 ? SystemClock.uptimeMillis() + Math.min(45000, budget) : 0;
         JSONObject answer = new JSONObject();
         JSONArray starting = new JSONArray();
         JSONObject skip = new JSONObject();
@@ -6828,6 +6828,8 @@ public class MainActivity extends Activity {
                 itemIn.put("sku", sku);
                 itemIn.put("target", Math.max(1, line.optInt("clicks", 1)));
                 itemIn.put("url", line.optString("url", ""));
+                String unit = line.optString("unit", "");
+                if (!unit.isEmpty()) itemIn.put("unit", unit);
                 itemIn.put("again", line == again);     // давний отказ: его новый отказ адаптеру не новость (1.41)
             } catch (Exception ignored) { }
             linesInput.put(itemIn);
@@ -7198,6 +7200,13 @@ public class MainActivity extends Activity {
             if ("wall".equals(stage)) {
                 memory().edit().putLong("apiblock." + r.code, System.currentTimeMillis() + ASK_WAIT_MS).apply();
             }
+            if ("deadline".equals(stage)) {
+                r.apiWhy = why;
+                String note = "Сеть не успела подтвердить корзину";
+                if (!why.isEmpty()) note += ". " + why;
+                endBackground(r, "failed", fitWhy(note));
+                return;
+            }
             apiGaveUp(r, why + r.healNote + peekNote(r.slot));
             return;
         }
@@ -7374,7 +7383,7 @@ public class MainActivity extends Activity {
     private boolean collectionBudgetExpired(CartRun r) {
         if (r.slot == null || r.deadline == 0 || writing(r)
                 || SystemClock.uptimeMillis() < r.deadline) return false;
-        String note = "Сеть не успела подтвердить корзину за 5 секунд";
+        String note = "Сеть не успела подтвердить корзину";
         if (!r.apiWhy.isEmpty()) note += ". Последний сбой запроса: " + r.apiWhy;
         endBackground(r, "failed", fitWhy(note));
         return true;

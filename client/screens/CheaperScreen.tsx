@@ -25,6 +25,7 @@ interface CheaperScreenProps {
   onToggleApplyBonuses?: (next: boolean) => void;
   onPickPlace: (index: number) => void;
   onAddTopupProduct?: (productId: number, productName: string) => void;
+  onOpenBasketReplacements?: (mode: 'best' | 'single') => void;
   onBack?: () => void;
   onOpenSettings?: () => void;
   onRefreshLive?: () => void;
@@ -48,6 +49,7 @@ export const CheaperScreen: React.FC<CheaperScreenProps> = ({
   onToggleApplyBonuses,
   onPickPlace,
   onAddTopupProduct,
+  onOpenBasketReplacements,
   onBack,
   onOpenSettings,
   onRefreshLive,
@@ -320,15 +322,42 @@ export const CheaperScreen: React.FC<CheaperScreenProps> = ({
     onNotify(`Список для ${part.name} скопирован (${goods(part.count)}). Переходите к оформлению.`);
   };
 
+  const bestPlace = board.places[0] ?? null;
+  const firstSinglePlaceN = useMemo(() => {
+    if (!bestPlace || bestPlace.codes.length <= 1) return null;
+    const found = [...board.places, ...board.morePlaces].find(
+      (p) => p.codes.length === 1 && p.minOrderShortfall === 0
+    );
+    return found ? found.n : null;
+  }, [bestPlace, board.places, board.morePlaces]);
+
+  const moreDeliverable = useMemo(
+    () => board.morePlaces.filter((p) => p.minOrderShortfall === 0),
+    [board.morePlaces]
+  );
+  const moreBelowMin = useMemo(
+    () => board.morePlaces.filter((p) => p.minOrderShortfall > 0),
+    [board.morePlaces]
+  );
+
   const renderPlaceRow = (p: BoardPlace) => {
     const isBest = p.best;
     const isOn = p.on;
     const stores = board.allVariants[p.n]?.stores ?? [];
+    const fewerThanBest = Boolean(bestPlace && p.lack > bestPlace.lack);
+    const hasShortfall = p.minOrderShortfall > 0;
+    const roleTag =
+      p.best && p.codes.length > 1
+        ? 'Больше товаров'
+        : p.n === firstSinglePlaceN
+          ? 'Один заказ'
+          : null;
+
     return (
       <li
         key={placeKey(p)}
         data-place={placeKey(p)}
-        className={`pl${isBest ? ' best' : ''}${isOn ? ' on' : ''}`}
+        className={`pl${isBest ? ' best' : ''}${isOn ? ' on' : ''}${hasShortfall ? ' below-min' : ''}`}
       >
         <button
           type="button"
@@ -347,7 +376,10 @@ export const CheaperScreen: React.FC<CheaperScreenProps> = ({
               ))}
             </span>
             <div className="who">
-              <div className="nm">{p.title}</div>
+              <div className="nm">
+                {p.title}
+                {roleTag && <span className="pl-role-tag">{roleTag}</span>}
+              </div>
               <div className={`ok${p.full ? '' : ' lack'}`}>
                 <Icon name={p.full ? 'check' : 'alert'} />
                 <span>
@@ -362,13 +394,19 @@ export const CheaperScreen: React.FC<CheaperScreenProps> = ({
             <div className="sum">
               <MoneyWhole value={p.total} big />
             </div>
-            <div className="df">
+            <div className={`df${hasShortfall ? ' df-warn' : ''}`}>
               {p.best ? (
-                board.baseline > p.total + 5 ? (
+                hasShortfall ? (
+                  <>добивка +<MoneyWhole value={p.minOrderShortfall} /></>
+                ) : board.baseline > p.total + 5 ? (
                   <>−<MoneyWhole value={board.baseline - p.total} /></>
                 ) : (
                   'выгоднее всех'
                 )
+              ) : hasShortfall ? (
+                <>добивка +<MoneyWhole value={p.minOrderShortfall} /></>
+              ) : fewerThanBest ? (
+                `нет ${p.lack} из ${p.of}`
               ) : p.diff > 0 ? (
                 <>+<MoneyWhole value={p.diff} /></>
               ) : p.diff < 0 ? (
@@ -486,9 +524,23 @@ export const CheaperScreen: React.FC<CheaperScreenProps> = ({
                   <Icon name="down" className={`i${showMore ? ' rot' : ''}`} />
                 </button>
                 {showMore && (
-                  <ol className="board more-list">
-                    {board.morePlaces.map(renderPlaceRow)}
-                  </ol>
+                  <div className="more-groups">
+                    {moreDeliverable.length > 0 && (
+                      <ol className="board more-list">
+                        {moreDeliverable.map(renderPlaceRow)}
+                      </ol>
+                    )}
+                    {moreBelowMin.length > 0 && (
+                      <>
+                        <div className="more-group-title">
+                          Нужно добавить до минимальной суммы ({moreBelowMin.length})
+                        </div>
+                        <ol className="board more-list">
+                          {moreBelowMin.map(renderPlaceRow)}
+                        </ol>
+                      </>
+                    )}
+                  </div>
                 )}
               </div>
             )}
@@ -619,8 +671,22 @@ export const CheaperScreen: React.FC<CheaperScreenProps> = ({
                 })}
 
                 {chosen.missing_products.length > 0 && (
-                  <div className="note warn">
-                    Нет в наличии: {chosen.missing_products.join(', ')}
+                  <div className="note warn cheaper-missing-card">
+                    <div className="cheaper-missing-text">
+                      <strong>Нет {goods(chosen.missing_products.length)}:</strong>{' '}
+                      {chosen.missing_products.join(', ')}
+                    </div>
+                    {onOpenBasketReplacements && (
+                      <button
+                        type="button"
+                        className="bt sm"
+                        onClick={() =>
+                          onOpenBasketReplacements(chosen.stores.length === 1 ? 'single' : 'best')
+                        }
+                      >
+                        Подобрать замены в корзине
+                      </button>
+                    )}
                   </div>
                 )}
 

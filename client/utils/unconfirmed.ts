@@ -13,12 +13,22 @@ export interface UnconfirmedStoreInfo {
   action?: 'login' | 'address' | 'store';
 }
 
+const INTERIM_TAP_WHY = /положу касаниями|ищу в сети после знакомых/i;
+
+export function isInterimTapReport(quote: StoreCartQuote | undefined): boolean {
+  if (!quote) return false;
+  if (quote.status === 'ready' || quote.status === 'collecting') return false;
+  return INTERIM_TAP_WHY.test(quote.note || '');
+}
+
 export function reportFromCollection(
   quote: StoreCartQuote | undefined,
   stamp: string,
   previous: StoreCartQuote | undefined
 ): boolean {
-  if (!stamp || !quote || quote.stamp !== stamp || quote.status === 'collecting') return false;
+  if (!stamp || !quote || quote.stamp !== stamp || quote.status === 'collecting' || isInterimTapReport(quote)) {
+    return false;
+  }
   // A confirmed cart can be reused. An old failure is not evidence of a new attempt.
   return quote.status === 'ready' || !previous || previous.stamp !== stamp ||
     previous.updated_at !== quote.updated_at || previous.status !== quote.status ||
@@ -59,7 +69,7 @@ export function getUnconfirmedStores(
       continue;
     }
     const q = storeQuotes?.[st.code];
-    if (q?.status === 'collecting' || q?.status === 'ready') continue;
+    if (q?.status === 'collecting' || q?.status === 'ready' || isInterimTapReport(q)) continue;
 
     if (conn.again || q?.reason === 'login') {
       out.push({

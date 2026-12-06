@@ -73,6 +73,7 @@ export interface BoardPlace {
   on: boolean;
   rank: number;
   diff: number;
+  minOrderShortfall: number;
 }
 
 export interface ClientBoard {

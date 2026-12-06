@@ -35,7 +35,7 @@ def _observations(codes, cutoff, sku=None):
                 " WHERE o.chain=? AND o.point=? AND cp.active=1 AND o.seen_at>=?"
                 + (" AND cp.sku=?" if sku else ""), (code, branch, cutoff, *((sku,) if sku else ())))
             observations.update({(code, r["sku"]): dict(r) for r in rows})
-    # Снимок без координат годится, если он пришёл из личной корзины после выбора адреса.
+    # Снимок точки приоритетнее общего (point_key IS NULL), как в freshness.price_for и _bulk_latest_prices.
     rows = db.query(
         "SELECT s.code AS chain, sp.sku, sp.raw_name, p.name, p.id AS pid, p.master_id AS mid,"
         " p.brand, p.weight_g, p.unit, p.category, v.price, v.in_stock, v.fetched_at, v.source"
@@ -43,11 +43,12 @@ def _observations(codes, cutoff, sku=None):
         " JOIN stores s ON s.id=sp.store_id JOIN product_mapping m ON m.store_product_id=sp.id"
         " JOIN products p ON p.id=m.product_id"
         f" WHERE s.code IN ({marks}) AND p.active=1 AND m.confirmed=1"
-        " AND v.fetched_at>=? AND (v.point_key=? OR (v.point_key IS NULL AND v.source='cart'))"
+        " AND v.fetched_at>=? AND (v.point_key=? OR v.point_key IS NULL)"
         " AND COALESCE(v.source,'')!='fallback' AND COALESCE(v.mode,'delivery')='delivery'"
         + (" AND sp.sku=?" if sku else "") +
-        " ORDER BY v.fetched_at, CASE WHEN v.source='cart' THEN 1 ELSE 0 END, v.id",
-        (*codes, max(cutoff, moved), point, *((sku,) if sku else ())))
+        " ORDER BY CASE WHEN v.point_key=? THEN 1 ELSE 0 END, v.fetched_at,"
+        " CASE WHEN v.source='cart' THEN 1 ELSE 0 END, v.id",
+        (*codes, max(cutoff, moved), point, *((sku,) if sku else ()), point))
     for row in rows:
         key = row["chain"], row["sku"]
         previous = observations.get(key, {})
@@ -56,6 +57,33 @@ def _observations(codes, cutoff, sku=None):
         observed = {**previous, **dict(row)}
         observed["name"] = previous.get("name") or row["raw_name"] or row["name"]
         observations[key] = observed
+    # Если по какой-то сети нет свежих наблюдений за окно max_age_hours (например, сеть временно
+    # ограничила обход витрины, а в корзине уже есть её товары по прошлым снимкам), добираем
+    # последние известные не-справочные цены этой сети с пометкой stale=True, чтобы пользователь
+    # не упирался в пустой экран при подборе замены.
+    fresh_chains = {code for code, _ in observations}
+    stale_codes = [c for c in codes if c not in fresh_chains]
+    if stale_codes:
+        s_marks = ",".join("?" for _ in stale_codes)
+        stale_rows = db.query(
+            "SELECT s.code AS chain, sp.sku, sp.raw_name, p.name, p.id AS pid, p.master_id AS mid,"
+            " p.brand, p.weight_g, p.unit, p.category, v.price, v.in_stock, v.fetched_at, v.source"
+            " FROM store_prices v JOIN store_products sp ON sp.id=v.store_product_id"
+            " JOIN stores s ON s.id=sp.store_id JOIN product_mapping m ON m.store_product_id=sp.id"
+            " JOIN products p ON p.id=m.product_id"
+            f" WHERE s.code IN ({s_marks}) AND p.active=1 AND m.confirmed=1"
+            " AND (v.point_key=? OR v.point_key IS NULL)"
+            " AND COALESCE(v.source,'')!='fallback' AND COALESCE(v.mode,'delivery')='delivery'"
+            + (" AND sp.sku=?" if sku else "") +
+            " ORDER BY CASE WHEN v.point_key=? THEN 1 ELSE 0 END, v.fetched_at,"
+            " CASE WHEN v.source='cart' THEN 1 ELSE 0 END, v.id",
+            (*stale_codes, point, *((sku,) if sku else ()), point))
+        for row in stale_rows:
+            key = row["chain"], row["sku"]
+            observed = dict(row)
+            observed["name"] = row["raw_name"] or row["name"]
+            observed["stale"] = True
+            observations[key] = observed
     missing = {}
     for code in codes:
         run = cartrun.get(code)
@@ -150,7 +178,8 @@ def search(query, codes, unit, exclude, bought_ids, bought_masters, *, sku=None,
     results = {}
     for r in _observations(codes, cutoff, sku):
         code = r["chain"]
-        if observed_stores is not None:
+        is_stale = bool(r.get("stale"))
+        if observed_stores is not None and not is_stale:
             observed_stores.add(code)
         if not r["in_stock"] or not r["price"] or r["price"] <= 0 or placeholder_sku(r["sku"], code):
             continue
@@ -170,7 +199,7 @@ def search(query, codes, unit, exclude, bought_ids, bought_masters, *, sku=None,
             "product": {"id": pid, "name": r["name"], "brand": r["brand"], "unit": product_unit,
                         "category": r["category"], "weight_g": r["weight_g"], "active": True,
                         "photo": r.get("image"), "previouslyBought": pid in bought_ids or mid in bought_masters},
-            "prices": {}, "small": "", "available": True})
+            "prices": {}, "small": "По прошлым ценам" if is_stale else "", "available": True})
         if not row["product"]["photo"] and r.get("image"):
             row["product"]["photo"] = r["image"]
         offers = row["prices"]

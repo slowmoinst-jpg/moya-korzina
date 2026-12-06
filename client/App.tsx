@@ -33,6 +33,7 @@ import {
   groupOrdersByMonth,
 } from './engine';
 import { reportFromCollection } from './utils/unconfirmed';
+import { computeCollectionBudgetMs } from './utils/collectionBudget';
 import { BasketScreen } from './screens/BasketScreen';
 import { CheaperScreen } from './screens/CheaperScreen';
 import {
@@ -107,8 +108,6 @@ function pushScreenToHistory(screen: SpaScreen): void {
     // ignore history errors in sandboxed frames
   }
 }
-
-const COLLECTION_BUDGET_MS = 5000;
 
 interface CollectionWindow {
   localStamp: string;
@@ -501,11 +500,12 @@ export const App: React.FC = () => {
 
       const started = force ? 0 : editedAtRef.current;
       editedAtRef.current = 0;
+      const budgetMs = computeCollectionBudgetMs(items.length, started > 0);
       const checking: CollectionWindow = {
         localStamp: basketStamp,
         previousQuotes: ws.storeQuotes,
         startMissed: false,
-        deadline: (started || performance.now()) + COLLECTION_BUDGET_MS,
+        deadline: (started || performance.now()) + budgetMs,
         starting: [],
         pending: [],
         failed: [],
@@ -1100,7 +1100,7 @@ export const App: React.FC = () => {
     ? collection.syncing
       ? 'Корзина пока не синхронизирована с сервером'
       : collection.pending.length
-        ? 'Часть сетей не ответила за 5 секунд'
+        ? 'Часть сетей не успела ответить'
         : collection.failed.length
           ? 'Часть сетей не подтвердила корзину'
           : ''
@@ -1125,6 +1125,10 @@ export const App: React.FC = () => {
           onToggleApplyBonuses={handleToggleApplyBonuses}
           onPickPlace={(idx) => setPickedPlace(idx)}
           onAddTopupProduct={handleAddTopupProduct}
+          onOpenBasketReplacements={(nextMode) => {
+            setBasketMode(nextMode);
+            navigate('basket');
+          }}
           onBack={() => navigate('basket')}
           onOpenSettings={() => navigate('settings')}
           onRefreshLive={handleRefreshLive}
@@ -1326,6 +1330,10 @@ export const App: React.FC = () => {
                 onToggleApplyBonuses={handleToggleApplyBonuses}
                 onPickPlace={(idx) => setPickedPlace(idx)}
                 onAddTopupProduct={handleAddTopupProduct}
+                onOpenBasketReplacements={(nextMode) => {
+                  setBasketMode(nextMode);
+                  navigate('basket');
+                }}
                 onRefreshLive={handleRefreshLive}
                 onConnectStore={(code) => {
                   if (KorzinaBridge.available()) {

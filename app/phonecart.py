@@ -2157,13 +2157,22 @@ def _to_row(report: dict) -> None:
             for item in items
             if not item.get("ok")
         )
+        interim_only = (
+            bool(items)
+            and not any(item.get("ok") for item in items)
+            and all(
+                any(k in str(item.get("why") or "").lower()
+                    for k in ("положу касаниями", "ищу в сети после знакомых"))
+                for item in items
+            )
+        )
         reply = {
             "store": report["store"],
             "landed": [item["name"] for item in items if item.get("ok")],
             "missing": [{"name": item["name"], "why": item.get("why") or "не легло"}
                         for item in items if not item.get("ok")],
             "total": total,
-            "note": note,
+            "note": "добираем товары кнопками сайта" if interim_only else note,
             "extra": report.get("extra") or [],
         }
         if store_detected:
@@ -2172,6 +2181,8 @@ def _to_row(report: dict) -> None:
         elif login_detected:
             reply["state"] = cartrun.LOGIN
             reply["login"] = "again"
+        elif interim_only:
+            reply["state"] = cartrun.GOING
         if report.get("basket"):
             reply["basket"] = report["basket"]
         if report.get("stamp"):
