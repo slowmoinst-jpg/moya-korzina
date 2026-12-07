@@ -1,0 +1,530 @@
+import React, { useEffect, useMemo, useRef } from 'react';
+import {
+  num,
+  rub,
+  stepForUnit,
+  where,
+  wholeText,
+} from '../../src/shared/format';
+import { purchasedProducts } from '../../src/shared/searchRank';
+import type { Variant } from '../../src/types';
+import type { BasketItemView } from '../engine';
+import type {
+  HabitItem,
+  SearchResultItem,
+  WorkspaceSnapshot,
+} from '../types';
+import { pluralGoods } from '../utils/unifiedBasket';
+import { Icon, MoneyExact, MoneyWhole, ProductPic } from './Icons';
+import { SearchPic } from './SearchPic';
+
+interface SearchOverlaySheetProps {
+  open: boolean;
+  ws: WorkspaceSnapshot;
+  query: string;
+  searching: boolean;
+  searchError: string;
+  results: SearchResultItem[];
+  habits: HabitItem[];
+  replacing: BasketItemView | null;
+  targetStoreCode: string | null;
+  targetStoreName: string | null;
+  scopeStoreCodes: string[];
+  replacementEmpty: string;
+  inBasketMap: Map<number, number>;
+  confirmingId: number | null;
+  storeNameByCode: Map<string, string>;
+  onQueryChange: (next: string) => void;
+  onRetry: () => void;
+  onClose: () => void;
+  onAddProduct: (item: SearchResultItem, storeCode?: string) => void;
+  onAddHabit: (habit: HabitItem) => void;
+  onStepQty: (productId: number, currentQty: number, unit: 'pcs' | 'kg', delta: number) => void;
+  onChooseReplacement: (row: SearchResultItem, storeCode: string) => void;
+  onOpenStoreCatalog?: (storeCode: string) => void;
+}
+
+export const SearchOverlaySheet: React.FC<SearchOverlaySheetProps> = ({
+  open,
+  ws,
+  query,
+  searching,
+  searchError,
+  results,
+  habits,
+  replacing,
+  targetStoreCode,
+  targetStoreName,
+  scopeStoreCodes,
+  replacementEmpty,
+  inBasketMap,
+  confirmingId,
+  storeNameByCode,
+  onQueryChange,
+  onRetry,
+  onClose,
+  onAddProduct,
+  onAddHabit,
+  onStepQty,
+  onChooseReplacement,
+  onOpenStoreCatalog,
+}) => {
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const t = window.setTimeout(() => {
+      inputRef.current?.focus();
+    }, 30);
+    return () => window.clearTimeout(t);
+  }, [open, replacing?.product_id, targetStoreCode]);
+
+  const boughtIds = useMemo(() => purchasedProducts(ws.history), [ws.history]);
+
+  // Quick-add suggestions when query < 2 chars in regular add mode
+  const quickSuggestions = useMemo(() => {
+    if (replacing || query.trim().length >= 2) return [];
+    const list: SearchResultItem[] = [];
+    const seen = new Set<number>();
+
+    // First include habits not yet in basket
+    for (const h of habits) {
+      if (inBasketMap.has(h.pid) || seen.has(h.pid)) continue;
+      const prod = ws.products.find((p) => p.id === h.pid);
+      if (!prod) continue;
+      const prices = ws.prices[String(prod.id)] || {};
+      if (targetStoreCode && !prices[targetStoreCode]?.in_stock) continue;
+      seen.add(prod.id);
+      list.push({
+        product: prod,
+        prices,
+        chainsCount: Object.values(prices).filter((p) => p.in_stock && p.price > 0).length,
+        small: h.why,
+      });
+      if (list.length >= 8) break;
+    }
+
+    // Fill from catalog available in target store (or all stores)
+    if (list.length < 8) {
+      const fillFrom = (strictStore: boolean) => {
+        for (const prod of ws.products) {
+          if (prod.active === false || inBasketMap.has(prod.id) || seen.has(prod.id)) continue;
+          const prices = ws.prices[String(prod.id)] || {};
+          const hasOffer =
+            strictStore && targetStoreCode
+              ? Boolean(prices[targetStoreCode]?.in_stock && prices[targetStoreCode].price > 0)
+              : Object.values(prices).some((p) => p.in_stock && p.price > 0);
+          if (!hasOffer) continue;
+          seen.add(prod.id);
+          list.push({
+            product: prod,
+            prices,
+            chainsCount: Object.values(prices).filter((p) => p.in_stock && p.price > 0).length,
+            small: prod.weight_g ? `${Math.round(prod.weight_g)} г` : prod.unit === 'kg' ? 'на вес' : 'шт',
+          });
+          if (list.length >= 8) break;
+        }
+      };
+      fillFrom(true);
+      if (list.length < 4 && targetStoreCode) {
+        fillFrom(false);
+      }
+    }
+
+    return list;
+  }, [replacing, query, habits, ws.products, ws.prices, inBasketMap, targetStoreCode]);
+
+  if (!open) return null;
+
+  const trimmed = query.trim();
+  const title = replacing ? 'Подобрать аналог' : 'Добавить в корзину';
+  const subtitle = replacing
+    ? `Вместо «${replacing.name}»${targetStoreName ? ` · ${where(targetStoreCode, targetStoreName)}` : ''}`
+    : targetStoreName
+      ? `Подберём наличие ${where(targetStoreCode, targetStoreName)} и по всем сетям`
+      : 'Найдём товар и сразу сравним цены по сетям';
+
+  return (
+    <div className="ub-sheet-backdrop" onClick={onClose}>
+      <div
+        className="ub-sheet ub-search-sheet"
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="ub-sheet-handle" />
+        <div className="ub-sheet-head">
+          <div className="ub-sheet-head-txt">
+            <div className="ub-sheet-title">{title}</div>
+            <div className="ub-sheet-sub">{subtitle}</div>
+          </div>
+          <button
+            type="button"
+            className="ub-icon-btn"
+            aria-label="Закрыть поиск"
+            onClick={onClose}
+          >
+            <Icon name="x" className="i ub-i-sm" />
+          </button>
+        </div>
+
+        <div className="ub-search-box">
+          <Icon name="search" className="i ub-search-ic" />
+          <input
+            ref={inputRef}
+            type="search"
+            className="ub-search-inp"
+            value={query}
+            onChange={(e) => onQueryChange(e.target.value)}
+            placeholder={replacing ? 'Введите название аналога…' : 'Например: кефир, сыр, яблоки…'}
+            aria-label={title}
+          />
+          {query && (
+            <button
+              type="button"
+              className="ub-search-clr"
+              aria-label="Очистить запрос"
+              onClick={() => onQueryChange('')}
+            >
+              <Icon name="x" className="i ub-i-xs" />
+            </button>
+          )}
+        </div>
+
+        <div className="ub-search-results">
+          {searchError && (
+            <div className="ub-search-empty" role="status">
+              <span>{searchError}</span>
+              <button type="button" className="bt sm" onClick={onRetry}>
+                Повторить
+              </button>
+            </div>
+          )}
+
+          {trimmed.length >= 2 ? (
+            searching && results.length === 0 ? (
+              <div className="ub-search-empty">Ищем в каталоге…</div>
+            ) : results.length === 0 ? (
+              <div className="ub-search-empty">
+                <span>{replacing ? replacementEmpty : `По запросу «${trimmed}» ничего не нашлось`}</span>
+                {replacing && targetStoreCode && targetStoreName && onOpenStoreCatalog && (
+                  <button
+                    type="button"
+                    className="bt sm"
+                    onClick={() => {
+                      const code = targetStoreCode;
+                      onClose();
+                      onOpenStoreCatalog(code);
+                    }}
+                  >
+                    Открыть каталог {targetStoreName}
+                  </button>
+                )}
+              </div>
+            ) : (
+              results.map((res) => {
+                const qty = inBasketMap.get(res.product.id) || 0;
+                const offers = Object.values(res.prices)
+                  .filter(
+                    (p) =>
+                      p.in_stock &&
+                      p.price > 0 &&
+                      (!replacing || scopeStoreCodes.includes(p.store_code))
+                  )
+                  .sort((a, b) => a.price - b.price);
+                const preferredStoreOffer =
+                  !replacing && targetStoreCode && res.prices[targetStoreCode]?.in_stock
+                    ? res.prices[targetStoreCode]
+                    : undefined;
+                const bestOffer = preferredStoreOffer || offers[0];
+                const trustTag =
+                  res.trustLabel ||
+                  (res.product.previouslyBought || boughtIds.has(res.product.id)
+                    ? 'Вы покупали'
+                    : '');
+                const isRowBusy = confirmingId === res.product.id;
+
+                return (
+                  <div key={res.product.id} className="ub-search-res-row">
+                    <SearchPic item={res} />
+                    <div className="ub-search-res-body">
+                      <div className="ub-search-res-name">
+                        {res.product.title || res.product.name}
+                      </div>
+                      <div className="ub-search-res-sub">
+                        {bestOffer && (
+                          <span className="ub-row-price num">
+                            {!replacing && !preferredStoreOffer && offers.length > 1 ? 'от ' : ''}
+                            <MoneyWhole value={bestOffer.price} />
+                          </span>
+                        )}
+                        {trustTag && <span className="ub-trust-tag">{trustTag}</span>}
+                        {!trustTag && res.small && <span>{res.small}</span>}
+                        {replacing && bestOffer && (
+                          <span>
+                            {storeNameByCode.get(bestOffer.store_code) || bestOffer.store_code}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    {replacing ? (
+                      <button
+                        type="button"
+                        className="ub-btn-dark sm"
+                        disabled={isRowBusy || !bestOffer}
+                        onClick={() => bestOffer && onChooseReplacement(res, bestOffer.store_code)}
+                      >
+                        {isRowBusy ? '…' : 'Выбрать'}
+                      </button>
+                    ) : qty > 0 ? (
+                      <div className="ub-mini-step">
+                        <button
+                          type="button"
+                          aria-label={qty <= stepForUnit(res.product.unit) ? 'Убрать товар' : 'Уменьшить'}
+                          onClick={() => onStepQty(res.product.id, qty, res.product.unit, -1)}
+                        >
+                          <Icon
+                            name={qty <= stepForUnit(res.product.unit) ? 'trash' : 'minus'}
+                            className="i ub-i-xs"
+                          />
+                        </button>
+                        <span className="num">{num(qty)}</span>
+                        <button
+                          type="button"
+                          aria-label="Увеличить"
+                          onClick={() => onStepQty(res.product.id, qty, res.product.unit, 1)}
+                        >
+                          <Icon name="plus" className="i ub-i-xs" />
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        className="ub-search-add-plus"
+                        aria-label={`Добавить ${res.product.title || res.product.name}`}
+                        onClick={() => onAddProduct(res, targetStoreCode || undefined)}
+                      >
+                        <Icon name="plus" className="i ub-i-xs" />
+                      </button>
+                    )}
+                  </div>
+                );
+              })
+            )
+          ) : (
+            <>
+              {quickSuggestions.length > 0 ? (
+                <>
+                  <div className="ub-search-section-lbl">
+                    {targetStoreName ? `Есть ${where(targetStoreCode, targetStoreName)}` : 'Часто покупаете'}
+                  </div>
+                  {quickSuggestions.map((res) => {
+                    const offer =
+                      (targetStoreCode && res.prices[targetStoreCode]?.in_stock
+                        ? res.prices[targetStoreCode]
+                        : Object.values(res.prices)
+                            .filter((p) => p.in_stock && p.price > 0)
+                            .sort((a, b) => a.price - b.price)[0]) || null;
+                    return (
+                      <button
+                        key={res.product.id}
+                        type="button"
+                        className="ub-search-res-row is-clickable"
+                        onClick={() => {
+                          const habit = habits.find((h) => h.pid === res.product.id);
+                          if (habit && !targetStoreCode) {
+                            onAddHabit(habit);
+                          } else {
+                            onAddProduct(res, targetStoreCode || undefined);
+                          }
+                          onClose();
+                        }}
+                      >
+                        <ProductPic photo={res.product.photo} title={res.product.name} />
+                        <div className="ub-search-res-body">
+                          <div className="ub-search-res-name">
+                            {res.product.title || res.product.name}
+                          </div>
+                          <div className="ub-search-res-sub">
+                            {offer && (
+                              <span className="ub-row-price num">
+                                <MoneyWhole value={offer.price} />
+                              </span>
+                            )}
+                            {res.small && <span>{res.small}</span>}
+                          </div>
+                        </div>
+                        <span className="ub-search-add-plus" aria-hidden="true">
+                          <Icon name="plus" className="i ub-i-xs" />
+                        </span>
+                      </button>
+                    );
+                  })}
+                </>
+              ) : (
+                <div className="ub-search-empty">Введите минимум 2 буквы названия товара</div>
+              )}
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+interface ReceiptBottomSheetProps {
+  open: boolean;
+  variant: Variant | null;
+  when: string;
+  address: string | null;
+  hasAnyBonuses: boolean;
+  applyBonuses: boolean;
+  onToggleApplyBonuses?: (next: boolean) => void;
+  onRefreshLive?: () => void;
+  onClose: () => void;
+}
+
+export const ReceiptBottomSheet: React.FC<ReceiptBottomSheetProps> = ({
+  open,
+  variant,
+  when,
+  address,
+  hasAnyBonuses,
+  applyBonuses,
+  onToggleApplyBonuses,
+  onRefreshLive,
+  onClose,
+}) => {
+  if (!open || !variant) return null;
+
+  const totalDelivery = variant.stores.reduce((s, b) => s + (b.delivery || 0), 0);
+  const totalService = variant.stores.reduce((s, b) => s + (b.service_fee || 0), 0);
+  const totalPromo = variant.stores.reduce((s, b) => s + (b.promo_discount || 0), 0);
+  const totalBonus = variant.stores.reduce((s, b) => s + (b.bonus_applied || 0), 0);
+  const totalBonusAvail = variant.stores.reduce((s, b) => s + (b.bonus_available || 0), 0);
+  const totalCashback = variant.stores.reduce((s, b) => s + (b.discount || 0), 0);
+  const liveCount = variant.stores.filter((b) => b.live_verified).length;
+
+  return (
+    <div className="ub-sheet-backdrop" onClick={onClose}>
+      <div
+        className="ub-sheet"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Расчёт заказа"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="ub-sheet-handle" />
+        <div className="ub-sheet-head">
+          <div className="ub-sheet-head-txt">
+            <div className="ub-sheet-title">Расчёт · {variant.title}</div>
+            <div className="ub-sheet-sub">
+              {liveCount > 0 ? '✓ Живые цены из корзин' : 'Пересчитано'} · {when}
+              {address ? ` · ${address}` : ''}
+            </div>
+          </div>
+          <button
+            type="button"
+            className="ub-icon-btn"
+            aria-label="Закрыть расчёт"
+            onClick={onClose}
+          >
+            <Icon name="x" className="i ub-i-sm" />
+          </button>
+        </div>
+
+        <div className="ub-receipt">
+          {variant.stores.map((sb) => (
+            <div key={sb.store_code} className="ub-rc-row">
+              <span>
+                {sb.store_name} ({pluralGoods(sb.lines.length)})
+              </span>
+              <span className="num">
+                <MoneyExact value={sb.subtotal} />
+              </span>
+            </div>
+          ))}
+
+          <div className="ub-rc-row">
+            <span>Доставка</span>
+            <span className="num">
+              {totalDelivery > 0 ? <MoneyExact value={totalDelivery} /> : 'Бесплатно'}
+            </span>
+          </div>
+
+          {totalService > 0 && (
+            <div className="ub-rc-row">
+              <span>Сервисный сбор</span>
+              <span className="num">
+                <MoneyExact value={totalService} />
+              </span>
+            </div>
+          )}
+
+          {totalPromo > 0 && (
+            <div className="ub-rc-row is-ok">
+              <span>Скидки и акции сетей</span>
+              <span className="num">{rub(-totalPromo)}</span>
+            </div>
+          )}
+
+          {totalBonus > 0 ? (
+            <div className="ub-rc-row is-ok">
+              <span>Бонусы магазинов</span>
+              <span className="num">{rub(-totalBonus)}</span>
+            </div>
+          ) : totalBonusAvail > 0 && !applyBonuses ? (
+            <div className="ub-rc-row">
+              <span>Бонусы магазинов (выкл.)</span>
+              <span className="num">до {rub(totalBonusAvail)}</span>
+            </div>
+          ) : null}
+
+          {totalCashback > 0 && (
+            <div className="ub-rc-row is-ok">
+              <span>Кэшбэк по картам</span>
+              <span className="num">{rub(-totalCashback)}</span>
+            </div>
+          )}
+
+          <div className="ub-rc-total">
+            <span>Итого с выгодой</span>
+            <span className="num">
+              <MoneyWhole value={variant.total} big />
+            </span>
+          </div>
+        </div>
+
+        {hasAnyBonuses && onToggleApplyBonuses && (
+          <button
+            type="button"
+            className={`ub-bonus-inline${applyBonuses ? ' is-on' : ''}`}
+            role="switch"
+            aria-checked={applyBonuses}
+            onClick={() => onToggleApplyBonuses(!applyBonuses)}
+          >
+            <span>Списывать бонусы магазинов</span>
+            <span className={`spa-switch${applyBonuses ? ' on' : ''}`} aria-hidden="true">
+              <i />
+            </span>
+          </button>
+        )}
+
+        {onRefreshLive && (
+          <button
+            type="button"
+            className="ub-btn-ghost full"
+            onClick={() => {
+              onRefreshLive();
+              onClose();
+            }}
+          >
+            Обновить цены и наличие
+          </button>
+        )}
+      </div>
+    </div>
+  );
+};

@@ -1,140 +1,176 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  buildStoreSearchUrl,
   goods,
-  where,
-  whom,
+  NNBSP,
   num,
+  qtyLabel,
   stepForUnit,
   STORE_HOME_URLS,
   unitLabel,
+  where,
+  whom,
+  wholeText,
 } from '../../src/shared/format';
-import { searchServerCatalog, searchReplacements, confirmReplacement } from '../api';
 import { purchasedProducts, rankProducts } from '../../src/shared/searchRank';
-import { KorzinaBridge } from '../device';
-import { loadBasketLayout } from '../storage';
+import {
+  confirmReplacement,
+  searchReplacements,
+  searchServerCatalog,
+} from '../api';
+import {
+  CoverageRing,
+  formatExactOrWhole,
+  MissingIcon,
+  VariantPickerDropdown,
+} from '../components/BasketInfographics';
+import {
+  ReceiptBottomSheet,
+  SearchOverlaySheet,
+} from '../components/BasketSheets';
+import { ChainMark, Icon, MoneyWhole, ProductPic } from '../components/Icons';
 import { StoreProductPicker } from '../components/StoreProductPicker';
-import { SearchPic } from '../components/SearchPic';
-import { ChainMark, Icon, MoneyExact, MoneyWhole, ProductPic } from '../components/Icons';
-import type { BasketItemView } from '../engine';
-import { localSearchProducts } from '../engine';
+import { KorzinaBridge } from '../device';
+import {
+  buildStorePartMeta,
+  localSearchProducts,
+  type BasketItemView,
+  type StorePartMeta,
+} from '../engine';
 import type {
   ClientBoard,
   HabitItem,
   SearchResultItem,
   WorkspaceSnapshot,
 } from '../types';
-import { getUnconfirmedStores, reportTime } from '../utils/unconfirmed';
 import {
   buildTrustProfile,
   estimateSingleStoreWithReplacements,
   rankTrustedReplacements,
 } from '../utils/trust';
+import { getUnconfirmedStores, reportTime } from '../utils/unconfirmed';
+import {
+  buildVariantOptions,
+  getStoreThresholdInfo,
+  getStoreTopupSuggestions,
+  pluralGoods,
+  pluralGoodsGenitive,
+  pluralOrders,
+} from '../utils/unifiedBasket';
 
 interface BasketScreenProps {
   ws: WorkspaceSnapshot;
+  basketId: number | null;
+  basketStamp?: string | null;
   basketName: string;
   items: BasketItemView[];
   habits: HabitItem[];
   board: ClientBoard;
   viewMode: 'grid' | 'list';
   isDesktop: boolean;
+  applyBonuses?: boolean;
   collectionNotice: string;
   reportStores: string[];
   pendingPyat?: boolean;
   activeCollecting?: string[];
   onChangeView: (mode: 'grid' | 'list') => void;
   onUpdateQty: (productId: number, nextQty: number) => void;
-  mode: 'best' | 'single' | null;
-  onMode: (mode: 'best' | 'single' | null) => void;
+  onPickPlace: (placeIndex: number) => void;
+  onToggleApplyBonuses?: (next: boolean) => void;
   onAddFromSearch: (item: SearchResultItem, store?: string, replaceId?: number) => void;
   onAddHabit: (habit: HabitItem) => void;
+  onAddTopupProduct?: (productId: number, productName: string) => void;
   onClearBasket?: () => void;
-  onOpenCheaper: (placeIndex: number) => void;
+  onRefreshLive?: () => void;
   onOpenOrders: () => void;
   onOpenBaskets: () => void;
   onOpenPrices: () => void;
   onOpenSettings: () => void;
   onConnectStore?: (storeCode: string) => void;
+  onNotify: (msg: string) => void;
 }
 
 export const BasketScreen: React.FC<BasketScreenProps> = ({
   ws,
+  basketId,
+  basketStamp,
   basketName,
-  mode,
-  onMode,
   items,
   habits,
   board,
   viewMode,
   isDesktop,
+  applyBonuses = true,
   activeCollecting = [],
   collectionNotice,
   reportStores,
   pendingPyat = false,
   onChangeView,
   onUpdateQty,
+  onPickPlace,
+  onToggleApplyBonuses,
   onAddFromSearch,
   onAddHabit,
+  onAddTopupProduct,
   onClearBasket,
-  onOpenCheaper,
+  onRefreshLive,
   onOpenOrders,
   onOpenBaskets,
   onOpenPrices,
   onOpenSettings,
   onConnectStore,
+  onNotify,
 }) => {
-  const [warnOpen, setWarnOpen] = useState(false);
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [receiptOpen, setReceiptOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [searchTargetStore, setSearchTargetStore] = useState<string | null>(null);
+  const [warnOpen, setWarnOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
-  const [layout] = useState(loadBasketLayout);
+  const [confirmClear, setConfirmClear] = useState(false);
   const [catalog, setCatalog] = useState<string | null>(null);
+  const [collapsedStores, setCollapsedStores] = useState<Record<string, boolean>>({});
+  const [openTileKey, setOpenTileKey] = useState<string | null>(null);
+  const [orderedCodes, setOrderedCodes] = useState<Record<string, boolean>>({});
+
+  // Search & replacement state
   const [query, setQuery] = useState('');
   const [replacing, setReplacing] = useState<BasketItemView | null>(null);
-  const searchInput = useRef<HTMLInputElement>(null);
-  const menuRef = useRef<HTMLDivElement>(null);
   const [searchResults, setSearchResults] = useState<SearchResultItem[]>([]);
   const [searching, setSearching] = useState(false);
-  const [confirmClear, setConfirmClear] = useState(false);
   const [observedStores, setObservedStores] = useState<string[] | null>(null);
   const [searchError, setSearchError] = useState('');
   const [confirmingId, setConfirmingId] = useState<number | null>(null);
   const [replaceError, setReplaceError] = useState<{ id: number; text: string } | null>(null);
   const [retry, setRetry] = useState(0);
+
+  const menuRef = useRef<HTMLDivElement>(null);
+  const tileTimerRef = useRef<number | null>(null);
   const searchRequestRef = useRef(0);
   const applying = useRef(false);
   const workspace = useRef(ws);
   workspace.current = ws;
 
-  const unconfirmed = useMemo(
-    () =>
-      getUnconfirmedStores(
-        ws.stores,
-        ws.connections,
-        ws.storeQuotes || {},
-        reportStores,
-        items.length,
-        pendingPyat
-      ),
-    [ws.stores, ws.connections, ws.storeQuotes, reportStores, items.length, pendingPyat]
-  );
+  useEffect(() => {
+    setOrderedCodes({});
+  }, [basketId, basketStamp]);
 
-  const actionable = useMemo(() => unconfirmed.filter((s) => s.action), [unconfirmed]);
-  const passiveUnconfirmed = useMemo(() => unconfirmed.filter((s) => !s.action), [unconfirmed]);
+  useEffect(() => {
+    return () => {
+      if (tileTimerRef.current) window.clearTimeout(tileTimerRef.current);
+    };
+  }, []);
 
-  const trustProfile = useMemo(
-    () => buildTrustProfile(ws.history, ws.products),
-    [ws.history, ws.products]
-  );
-
-  const productsById = useMemo(
-    () => new Map(ws.products.map((p) => [p.id, p])),
-    [ws.products]
-  );
-
-  const storeNameByCode = useMemo(
-    () => new Map(ws.stores.map((s) => [s.code, s.name])),
-    [ws.stores]
-  );
+  // Auto-collapse tile qty overlay after 3s (DESIGN.md)
+  const activateTileOverlay = (key: string | null) => {
+    setOpenTileKey(key);
+    if (tileTimerRef.current) window.clearTimeout(tileTimerRef.current);
+    if (key) {
+      tileTimerRef.current = window.setTimeout(() => {
+        setOpenTileKey((cur) => (cur === key ? null : cur));
+      }, 3200);
+    }
+  };
 
   // Close overflow menu on outside click
   useEffect(() => {
@@ -149,21 +185,125 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
     return () => window.removeEventListener('mousedown', onDown);
   }, [menuOpen]);
 
-  const showSearchBox = items.length === 0 || searchOpen || Boolean(replacing) || query.trim().length > 0;
+  // Close active sheets/dropdown on Escape
+  useEffect(() => {
+    if (!pickerOpen && !receiptOpen && !searchOpen && !menuOpen) return;
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key !== 'Escape') return;
+      if (searchOpen) {
+        setReplacing(null);
+        setSearchTargetStore(null);
+        setQuery('');
+        setSearchOpen(false);
+      } else if (receiptOpen) {
+        setReceiptOpen(false);
+      } else if (pickerOpen) {
+        setPickerOpen(false);
+      } else if (menuOpen) {
+        setMenuOpen(false);
+        setConfirmClear(false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [pickerOpen, receiptOpen, searchOpen, menuOpen]);
 
-  const openSearch = () => {
-    setSearchOpen(true);
-    setMenuOpen(false);
-    window.setTimeout(() => {
-      searchInput.current?.focus();
-    }, 20);
-  };
+  const storesByCode = useMemo(
+    () => new Map(ws.stores.map((s) => [s.code, s])),
+    [ws.stores]
+  );
+  const storeNameByCode = useMemo(
+    () => new Map(ws.stores.map((s) => [s.code, s.name])),
+    [ws.stores]
+  );
+  const productsById = useMemo(
+    () => new Map(ws.products.map((p) => [p.id, p])),
+    [ws.products]
+  );
+  const byId = useMemo(
+    () => new Map(items.map((item) => [item.product_id, item])),
+    [items]
+  );
+  const inBasketMap = useMemo(
+    () => new Map(items.map((it) => [it.product_id, it.qty])),
+    [items]
+  );
+  const inBasketIds = useMemo(
+    () => new Set(items.map((it) => it.product_id)),
+    [items]
+  );
 
-  const closeSearch = () => {
-    setReplacing(null);
-    handleSearchChange('');
-    setSearchOpen(false);
-  };
+  const trustProfile = useMemo(
+    () => buildTrustProfile(ws.history, ws.products),
+    [ws.history, ws.products]
+  );
+
+  const unconfirmed = useMemo(
+    () =>
+      getUnconfirmedStores(
+        ws.stores,
+        ws.connections,
+        ws.storeQuotes || {},
+        reportStores,
+        items.length,
+        pendingPyat
+      ),
+    [ws.stores, ws.connections, ws.storeQuotes, reportStores, items.length, pendingPyat]
+  );
+  const actionable = useMemo(() => unconfirmed.filter((s) => s.action), [unconfirmed]);
+  const passiveUnconfirmed = useMemo(() => unconfirmed.filter((s) => !s.action), [unconfirmed]);
+
+  // Build unified variant list for top bar + dropdown
+  const variantOptions = useMemo(
+    () => buildVariantOptions(board, items.length, storesByCode),
+    [board, items.length, storesByCode]
+  );
+
+  const chosen = board.chosenVariant || board.allVariants[0] || null;
+  const selectedOption =
+    variantOptions.find((o) => o.isSelected) || variantOptions[0] || null;
+
+  const parts: StorePartMeta[] = useMemo(
+    () => (chosen ? chosen.stores.map((sb) => buildStorePartMeta(ws, sb, productsById)) : []),
+    [ws, chosen, productsById]
+  );
+  const partByCode = useMemo(
+    () => new Map(parts.map((p) => [p.code, p])),
+    [parts]
+  );
+
+  const assignedIds = useMemo(
+    () => new Set(chosen?.stores.flatMap((store) => store.lines.map((line) => line.product_id)) || []),
+    [chosen]
+  );
+  const missingItems = useMemo(
+    () => (chosen ? items.filter((item) => !assignedIds.has(item.product_id)) : []),
+    [chosen, items, assignedIds]
+  );
+
+  // Compute trusted replacements when chosen variant has missing items (especially 1-store variants)
+  const chosenReplacementEstimate = useMemo(() => {
+    if (!chosen || missingItems.length === 0 || !chosen.stores.length) return null;
+    const primaryStore = chosen.stores[0];
+    return estimateSingleStoreWithReplacements(
+      primaryStore.store_code,
+      primaryStore.store_name,
+      chosen.total,
+      items.length - missingItems.length,
+      missingItems,
+      ws,
+      trustProfile,
+      items.map((it) => it.product_id)
+    );
+  }, [chosen, missingItems, items, ws, trustProfile]);
+
+  const hasAnyBonuses = useMemo(
+    () =>
+      Object.values(ws.storePerks || {}).some((p) => (p.bonus_balance || 0) > 0) ||
+      Object.values(ws.storeQuotes || {}).some((q) => (q.bonus_balance || 0) > 0) ||
+      parts.some((p) => p.breakdown.bonus_available > 0 || p.breakdown.bonus_applied > 0),
+    [ws.storePerks, ws.storeQuotes, parts]
+  );
 
   const minPriceInfo = (pid: number): { price: number; storeName: string } | null => {
     const pMap = ws.prices[String(pid)];
@@ -186,10 +326,21 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
     setQuery(next);
   };
 
-  const inBasketMap = new Map(items.map((it) => [it.product_id, it.qty]));
+  const openAddSearch = (storeCode: string | null) => {
+    setReplacing(null);
+    setSearchTargetStore(storeCode);
+    setPickerOpen(false);
+    setReceiptOpen(false);
+    setMenuOpen(false);
+    handleSearchChange('');
+    setSearchOpen(true);
+  };
 
-  const findReplacement = (item: BasketItemView) => {
+  const openReplacementSearch = (item: BasketItemView, storeCode?: string) => {
     setReplacing(item);
+    setSearchTargetStore(storeCode || chosen?.stores[0]?.store_code || null);
+    setPickerOpen(false);
+    setReceiptOpen(false);
     setSearchOpen(true);
     setRetry((v) => v + 1);
     const grade = /(?:^|[\s,])([сc][012ов])(?=[\s,.]|$)/iu.exec(item.name);
@@ -197,12 +348,15 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
     const term =
       /яйц/iu.test(item.name) && grade
         ? ['Яйца', grade[1].replace(/c/iu, 'С'), count?.[0]].filter(Boolean).join(' ')
-        : item.name;
+        : item.name.split(/\s+/).slice(0, 2).join(' ');
     handleSearchChange(term);
-    window.setTimeout(() => {
-      searchInput.current?.focus();
-      searchInput.current?.closest('.spa-search-box')?.scrollIntoView({ block: 'start' });
-    }, 30);
+  };
+
+  const closeSearch = () => {
+    setReplacing(null);
+    setSearchTargetStore(null);
+    handleSearchChange('');
+    setSearchOpen(false);
   };
 
   const stepItem = (productId: number, currentQty: number, unit: 'pcs' | 'kg', delta: number) => {
@@ -210,64 +364,31 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
     const raw = Math.round((currentQty + delta * step) * 1000) / 1000;
     const nextQty = raw <= 0.0001 ? 0 : raw;
     onUpdateQty(productId, nextQty);
+    if (nextQty === 0) {
+      activateTileOverlay(null);
+    } else if (openTileKey) {
+      activateTileOverlay(openTileKey);
+    }
   };
 
-  const preferred = board.allVariants[0];
-  const single =
-    preferred && preferred.stores.length > 1
-      ? board.allVariants.find((v) => v.stores.length === 1)
-      : undefined;
+  const storesInVariant = chosen?.stores || [];
+  const scopeCodes = useMemo(() => {
+    if (!replacing) return [];
+    if (searchTargetStore) return [searchTargetStore];
+    return storesInVariant.map((s) => s.store_code);
+  }, [replacing, searchTargetStore, storesInVariant]);
+  const scopeKey = scopeCodes.slice().sort().join(',');
 
-  const itemIds = (variant: NonNullable<typeof preferred>) =>
-    variant.stores
-      .flatMap((store) => store.lines.map((line) => line.product_id))
-      .sort((a, b) => a - b)
-      .join(',');
-
-  const sameItems = Boolean(preferred && single && itemIds(preferred) === itemIds(single));
-  const preferredFull = Boolean(preferred && preferred.missing_products.length === 0);
-  const singleFull = Boolean(single && single.missing_products.length === 0);
-
-  // Honest full-basket estimation for Single Store when some items are missing
-  const singleEstimate = useMemo(() => {
-    if (!single || single.missing_products.length === 0 || !single.stores[0]) return null;
-    const singleStore = single.stores[0];
-    const singleAssigned = new Set(singleStore.lines.map((l) => l.product_id));
-    const singleMissing = items.filter((it) => !singleAssigned.has(it.product_id));
-    return estimateSingleStoreWithReplacements(
-      singleStore.store_code,
-      singleStore.store_name,
-      single.total,
-      singleStore.lines.length,
-      singleMissing,
-      ws,
-      trustProfile,
-      items.map((it) => it.product_id)
-    );
-  }, [single, items, ws, trustProfile]);
-
-  const bestLabel = preferredFull
-    ? singleFull
-      ? 'Дешевле всего'
-      : `Все ${items.length}/${items.length}`
-    : single && preferred && preferred.total > single.total
-      ? preferred.missing_products.length < single.missing_products.length
-        ? 'Больше товаров'
-        : 'Лучший вариант'
-      : 'Лучший вариант';
-
-  const activeMode = mode === 'single' && !single ? 'best' : mode;
-  const chosen = activeMode === 'best' ? preferred : activeMode === 'single' ? single : undefined;
-  const scope = replacing ? chosen?.stores.map((s) => s.store_code).sort().join(',') || '' : '';
-
+  // Live catalog / replacement search effect
   useEffect(() => {
+    if (!searchOpen) return;
     const request = ++searchRequestRef.current;
     setObservedStores(null);
     const q = query.trim();
     const snapshot = workspace.current;
     setSearchError('');
     setSearchResults([]);
-    if (q.length < 2 || (replacing && !scope)) {
+    if (q.length < 2 || (replacing && !scopeKey)) {
       setSearching(false);
       return;
     }
@@ -277,7 +398,7 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
       try {
         let rows: SearchResultItem[];
         if (replacing) {
-          const stores = scope.split(',');
+          const stores = scopeKey.split(',');
           const targetProd = productsById.get(replacing.product_id);
           const refPrice = minPriceInfo(replacing.product_id)?.price ?? null;
           if (snapshot.isDemo) {
@@ -310,7 +431,6 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
             if (current && request === searchRequestRef.current) {
               setObservedStores(found.observedStores ?? null);
             }
-            // If server has no fresh crawl for these stores, supplement with local known offers so user isn't stuck
             if (rows.length === 0) {
               const localRaw = localSearchProducts(snapshot, q, Infinity)
                 .filter((r) => r.product.id !== replacing.product_id && r.product.unit === replacing.unit)
@@ -340,8 +460,8 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
             }
           }
         } else {
-          rows = await searchServerCatalog(q);
-          if (snapshot.isDemo) {
+          rows = await searchServerCatalog(q, searchTargetStore || undefined);
+          if (snapshot.isDemo || rows.length === 0) {
             const seen = new Set(rows.map((r) => r.product.id));
             const local = localSearchProducts(snapshot, q).filter((r) => !seen.has(r.product.id));
             rows = rankProducts([...rows, ...local], purchasedProducts(snapshot.history)).slice(0, 30);
@@ -351,7 +471,7 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
       } catch {
         if (!current || request !== searchRequestRef.current) return;
         if (replacing) {
-          setSearchError(`Не удалось проверить наличие. Магазины варианта: ${names(storesInVariant)}.`);
+          setSearchError('Не удалось проверить наличие. Попробуйте ещё раз.');
         } else {
           setSearchResults(localSearchProducts(snapshot, q));
         }
@@ -364,23 +484,21 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
       searchRequestRef.current++;
       window.clearTimeout(timer);
     };
-  }, [query, scope, replacing, ws.phone, ws.address, retry, trustProfile, productsById]);
+  }, [searchOpen, query, scopeKey, replacing, searchTargetStore, ws.phone, ws.address, retry, trustProfile, productsById]);
 
-  const storesInVariant = chosen?.stores || [];
-  const names = (stores: typeof storesInVariant) => stores.map((s) => `«${s.store_name}»`).join(', ');
-  const noData = observedStores && storesInVariant.filter((s) => !observedStores.includes(s.store_code));
-  const checked = storesInVariant.filter((s) => !noData?.includes(s));
-  const replacementEmpty = !storesInVariant.length
-    ? 'Выберите вариант корзины для поиска замены.'
-    : noData?.length && !checked.length
-      ? `${names(noData)} давно не обновлял каталог по вашему адресу — выберите замену из каталога магазина или сократите запрос.`
-      : `В ${storesInVariant.length === 1 ? where(storesInVariant[0].store_code, storesInVariant[0].store_name).replace(/^в[о]?\s+/i, '') : names(storesInVariant)} по запросу «${query.trim()}» ничего не нашлось. Попробуйте короче (например, одно слово).`;
-
-  const visibleResults = replacing
+  const visibleSearchResults = replacing
     ? searchResults.filter((row) =>
-        Object.keys(row.prices).some((code) => scope.split(',').includes(code))
+        Object.keys(row.prices).some((code) => scopeCodes.includes(code))
       )
     : searchResults;
+
+  const noDataStores =
+    observedStores && storesInVariant.filter((s) => !observedStores.includes(s.store_code));
+  const replacementEmpty = !storesInVariant.length
+    ? 'Выберите вариант заказа для подбора аналога.'
+    : noDataStores?.length === storesInVariant.length
+      ? 'Каталог магазина давно не обновлялся по адресу — попробуйте короче или откройте каталог.'
+      : `По запросу «${query.trim()}» аналогов не нашлось — попробуйте короче (например, одно слово).`;
 
   const applyReplacement = async (
     row: SearchResultItem,
@@ -402,17 +520,15 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
           : await confirmReplacement(row, store, targetItem.product_id);
       if (request !== searchRequestRef.current && targetItem === replacing) return;
       onAddFromSearch(accepted, store, targetItem.product_id);
+      onNotify(`Замена выбрана: ${accepted.product.title || accepted.product.name}`);
       if (targetItem === replacing) {
-        setReplacing(null);
-        handleSearchChange('');
-        setSearchOpen(false);
-        searchInput.current?.blur();
+        closeSearch();
       }
     } catch (error) {
       if (request !== searchRequestRef.current && targetItem === replacing) return;
       const stale = (error as { status?: number }).status === 409;
       const msg = stale
-        ? 'Магазин не подтвердил наличие этого товара — выберите другую замену'
+        ? 'Магазин не подтвердил наличие этого товара — выберите другой аналог'
         : 'Не удалось проверить наличие — попробуйте ещё раз';
       if (targetItem === replacing) {
         if (stale) setSearchResults((rows) => rows.filter((r) => r.product.id !== row.product.id));
@@ -426,508 +542,623 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
     }
   };
 
-  const byId = new Map(items.map((item) => [item.product_id, item]));
-  const assigned = new Set(chosen?.stores.flatMap((store) => store.lines.map((line) => line.product_id)));
-  const missing = items.filter((item) => !assigned.has(item.product_id));
+  // Real order execution (Android WebView KorzinaBridge OR Web cart_link / clipboard)
+  const handleOrderPart = (part: StorePartMeta) => {
+    if (KorzinaBridge.available()) {
+      if (part.needsLogin) {
+        KorzinaBridge.login(part.code);
+        onNotify(`Открываем вход ${part.where}…`);
+        return;
+      }
+      if (orderedCodes[part.code]) {
+        KorzinaBridge.openStore(part.code);
+        return;
+      }
 
-  const chosenVariantIdx = chosen ? board.allVariants.indexOf(chosen) : 0;
-  const ctaVariant = chosen || preferred;
-  const ctaTotal =
-    activeMode === 'single' && singleEstimate?.isComplete
-      ? singleEstimate.estimatedTotal
-      : ctaVariant?.total;
+      const storesMap: Record<
+        string,
+        Array<{ product_id: number; name: string; qty: number; unit: string }>
+      > = {};
+      for (const p of parts) {
+        storesMap[p.code] = p.breakdown.lines.map((ln) => ({
+          product_id: ln.product_id,
+          name: ln.product_name,
+          qty: ln.qty,
+          unit: ln.unit,
+        }));
+      }
 
-  // Compact honest decision bar (no redundant header row, honest full-basket single-store pricing)
-  const panel = !query.trim() && preferred && (
-    <section className="basket-plans compact" aria-label="Где дешевле">
-      <div className="plan-options">
-        <button
-          type="button"
-          className="best"
-          aria-pressed={activeMode === 'best'}
-          onClick={() => onMode(activeMode === 'best' ? null : 'best')}
-        >
-          <span className="plan-top-line">
-            <strong>{bestLabel}</strong>
-            <span className="plan-marks">
-              {preferred.stores.map((s) => (
-                <ChainMark key={s.store_code} code={s.store_code} />
-              ))}
-            </span>
-          </span>
-          <b><MoneyWhole value={preferred.total} /></b>
-          <small>
-            {preferred.stores.length === 1
-              ? preferred.stores[0].store_name
-              : `${preferred.stores.length} магазина`}{' '}
-            · {items.length - preferred.missing_products.length} из {items.length}
-          </small>
-        </button>
+      const accepted = KorzinaBridge.ordered({
+        stamp: basketStamp || '',
+        basket: basketId,
+        stores: storesMap,
+      });
 
-        {single && (
-          <button
-            type="button"
-            className={singleFull ? '' : 'plan-partial'}
-            aria-pressed={activeMode === 'single'}
-            onClick={() => onMode(activeMode === 'single' ? null : 'single')}
-          >
-            <span className="plan-top-line">
-              <strong>Один заказ</strong>
-              <span className="plan-marks">
-                <ChainMark code={single.stores[0].store_code} />
-              </span>
-            </span>
-            {singleFull ? (
-              <>
-                <b><MoneyWhole value={single.total} /></b>
-                <small>
-                  {single.stores[0].store_name}
-                  {sameItems && single.total > preferred.total ? (
-                    <> · +<MoneyWhole value={single.total - preferred.total} /></>
-                  ) : (
-                    ` · ${items.length} из ${items.length}`
+      const quote = ws.storeQuotes?.[part.code];
+      const alreadyReadySingle =
+        parts.length === 1 &&
+        quote?.status === 'ready' &&
+        (!basketStamp || !quote.stamp || quote.stamp === basketStamp);
+
+      if (!accepted || alreadyReadySingle) {
+        KorzinaBridge.openStore(part.code);
+      }
+
+      setOrderedCodes((prev) => ({ ...prev, [part.code]: true }));
+      onNotify(
+        accepted
+          ? parts.length > 1
+            ? `Заказ передан: собираем долю в ${part.name} и убираем лишнее в других сетях`
+            : `Заказ передан в ${part.name}, лишнее в других сетях убираем`
+          : `Открываем ${part.name}…`
+      );
+      return;
+    }
+
+    if (part.needsLogin) {
+      if (onConnectStore) onConnectStore(part.code);
+      else onOpenSettings();
+      return;
+    }
+
+    const cartLink = ws.storeQuotes?.[part.code]?.cart_link || null;
+    setOrderedCodes((prev) => ({ ...prev, [part.code]: true }));
+
+    if (navigator.clipboard?.writeText) {
+      const summary = part.breakdown.lines
+        .map((l) => `${l.product_name} — ${qtyLabel(l.qty, l.unit)}`)
+        .join('\n');
+      void navigator.clipboard.writeText(summary).catch(() => {});
+    }
+
+    if (cartLink) {
+      const a = document.createElement('a');
+      a.href = cartLink;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      a.click();
+      onNotify(`Открываем корзину ${part.where} (${goods(part.count)})`);
+      return;
+    }
+
+    onNotify(`Список для ${part.name} скопирован (${goods(part.count)})`);
+  };
+
+  const handlePrimaryCta = () => {
+    if (!parts.length) return;
+    if (parts.length === 1) {
+      handleOrderPart(parts[0]);
+      return;
+    }
+    // For multi-store orders, open the first non-ordered store (or first store)
+    const nextPart = parts.find((p) => !orderedCodes[p.code]) || parts[0];
+    handleOrderPart(nextPart);
+  };
+
+  const toggleStoreCollapse = (code: string) => {
+    setCollapsedStores((prev) => ({ ...prev, [code]: !prev[code] }));
+  };
+
+  const renderMissingSection = (storeCode: string | null, storeName: string | null) => {
+    if (!missingItems.length) return null;
+    const whereStore =
+      storeCode && storeName ? where(storeCode, storeName) : 'в этих магазинах';
+
+    return (
+      <div className="ub-store-missing">
+        <div className="ub-store-missing-cap">
+          <MissingIcon />
+          <span>Нет {whereStore}</span>
+        </div>
+
+        {missingItems.map((item) => {
+          const isLastUnit = item.qty <= stepForUnit(item.unit) + 1e-9;
+          const suggestion = chosenReplacementEstimate?.suggestions.get(item.product_id);
+          const isBusy = confirmingId === item.product_id;
+          const itemErr = replaceError?.id === item.product_id ? replaceError.text : null;
+
+          return (
+            <div key={item.product_id} className="ub-miss-inline">
+              <div className="ub-miss-orig-row">
+                <div className="ub-split-thumb ub-miss-orig-thumb">
+                  <ProductPic photo={item.photo} title={item.name} />
+                </div>
+                <div className="ub-split-row-body">
+                  <div className="ub-miss-wanted-name">{item.name}</div>
+                  <div className="ub-split-row-sub">
+                    <span>нужно {qtyLabel(item.qty, item.unit)}</span>
+                  </div>
+                </div>
+                <div className="ub-mini-step">
+                  <button
+                    type="button"
+                    aria-label={isLastUnit ? `Убрать ${item.name}` : `Уменьшить ${item.name}`}
+                    onClick={() => stepItem(item.product_id, item.qty, item.unit, -1)}
+                  >
+                    <Icon name={isLastUnit ? 'trash' : 'minus'} className="i ub-i-xs" />
+                  </button>
+                  <span className="num">{num(item.qty)}</span>
+                  <button
+                    type="button"
+                    aria-label={`Увеличить ${item.name}`}
+                    onClick={() => stepItem(item.product_id, item.qty, item.unit, 1)}
+                  >
+                    <Icon name="plus" className="i ub-i-xs" />
+                  </button>
+                </div>
+              </div>
+
+              {suggestion ? (
+                <div className="ub-miss-sug-box">
+                  <div className="ub-miss-sug">
+                    <div className="ub-sug-thumb">
+                      <ProductPic
+                        photo={suggestion.item.product.photo ?? null}
+                        title={suggestion.item.product.title || suggestion.item.product.name}
+                      />
+                    </div>
+                    <div className="ub-sug-info">
+                      <div className="ub-sug-trust">
+                        {suggestion.label} · есть{' '}
+                        {where(suggestion.storeCode, storeNameByCode.get(suggestion.storeCode))}
+                      </div>
+                      <div className="ub-sug-name">
+                        {suggestion.item.product.title || suggestion.item.product.name}
+                      </div>
+                      <div className="ub-sug-price num">
+                        <MoneyWhole value={suggestion.lineTotal} />
+                        {item.qty > 1 && (
+                          <span className="ub-sug-unit">
+                            {' '}
+                            ({wholeText(suggestion.unitPrice)} × {num(item.qty)})
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                  {itemErr && (
+                    <div className="ub-miss-err" role="status">
+                      {itemErr}
+                    </div>
                   )}
-                </small>
-              </>
-            ) : singleEstimate?.isComplete ? (
-              <>
-                <b>~<MoneyWhole value={singleEstimate.estimatedTotal} /></b>
-                <small>{singleEstimate.summaryLine}</small>
-              </>
-            ) : (
-              <>
-                <b className="plan-partial-title">
-                  {items.length - single.missing_products.length} из {items.length}
-                </b>
-                <small>
-                  {single.stores[0].store_name} · {single.missing_products.length} на замену →
-                </small>
-              </>
-            )}
-          </button>
-        )}
+                  <div className="ub-miss-actions">
+                    <button
+                      type="button"
+                      className="ub-btn-dark"
+                      disabled={isBusy}
+                      onClick={() =>
+                        void applyReplacement(
+                          suggestion.item,
+                          suggestion.storeCode,
+                          item,
+                          item.product_id
+                        )
+                      }
+                    >
+                      {isBusy ? 'Выбираем…' : 'Выбрать'}
+                    </button>
+                    <button
+                      type="button"
+                      className="ub-btn-ghost ub-btn-search"
+                      onClick={() => openReplacementSearch(item, storeCode || undefined)}
+                    >
+                      <Icon name="search" className="i ub-i-xs" />
+                      <span>Подобрать аналог</span>
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="ub-miss-actions">
+                  <button
+                    type="button"
+                    className="ub-btn-ghost ub-btn-search full"
+                    onClick={() => openReplacementSearch(item, storeCode || undefined)}
+                  >
+                    <Icon name="search" className="i ub-i-xs" />
+                    <span>Подобрать аналог</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          );
+        })}
       </div>
+    );
+  };
 
-      {ctaVariant && (
-        <button
-          className="plan-checkout-bar"
-          type="button"
-          onClick={() => onOpenCheaper(Math.max(0, chosenVariantIdx))}
-        >
-          <span>
-            {chosen
-              ? `К оформлению · ${chosen.stores.length === 1 ? chosen.stores[0].store_name : `${chosen.stores.length} заказа`}`
-              : 'Сравнить и оформить'}
-          </span>
-          <span className="plan-checkout-sum">
-            {ctaTotal !== undefined && (
-              <>
-                {activeMode === 'single' && singleEstimate?.isComplete ? '~' : ''}
-                <MoneyWhole value={ctaTotal} />
-              </>
-            )}
-            <Icon name="next" />
-          </span>
-        </button>
-      )}
-    </section>
-  );
-
-  const renderItem = (item: BasketItemView, price?: number, lineTotal = false) => {
-    const displayPrice = price === undefined ? undefined : lineTotal ? price : price * item.qty;
-    const isLastUnit = item.qty <= stepForUnit(item.unit) + 1e-9;
-
+  const renderStoreItems = (
+    storeItems: Array<{ item: BasketItemView; linePrice?: number }>,
+    storeCode: string | null
+  ) => {
     if (viewMode === 'grid') {
       return (
-        <div key={item.product_id} className="it">
-          <div className="it-top">
-            <ProductPic photo={item.photo} title={item.name} />
-            {displayPrice !== undefined && (
-              <div className="pr">
-                <MoneyWhole value={displayPrice} />
+        <div className="ub-grid">
+          {storeItems.map(({ item, linePrice }) => {
+            const tileKey = `${storeCode || 'all'}:${item.product_id}`;
+            const isOverlay = openTileKey === tileKey;
+            const isLastUnit = item.qty <= stepForUnit(item.unit) + 1e-9;
+
+            return (
+              <div
+                key={item.product_id}
+                className={`ub-tile${isOverlay ? ' is-active' : ''}`}
+                onClick={() => activateTileOverlay(isOverlay ? null : tileKey)}
+              >
+                <div className="ub-tile-pic">
+                  <ProductPic photo={item.photo} title={item.name} />
+                  {isOverlay ? (
+                    <div
+                      className="ub-qty-overlay"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <button
+                        type="button"
+                        aria-label={isLastUnit ? `Убрать ${item.name}` : `Уменьшить ${item.name}`}
+                        onClick={() => stepItem(item.product_id, item.qty, item.unit, -1)}
+                      >
+                        <Icon name={isLastUnit ? 'trash' : 'minus'} className="i ub-i-xs" />
+                      </button>
+                      <span className="num">{num(item.qty)}</span>
+                      <button
+                        type="button"
+                        aria-label={`Увеличить ${item.name}`}
+                        onClick={() => stepItem(item.product_id, item.qty, item.unit, 1)}
+                      >
+                        <Icon name="plus" className="i ub-i-xs" />
+                      </button>
+                    </div>
+                  ) : (
+                    <span className="ub-qty-badge num">{qtyLabel(item.qty, item.unit)}</span>
+                  )}
+                </div>
+                {linePrice !== undefined && (
+                  <div className="ub-tile-price num">
+                    <MoneyWhole value={linePrice} />
+                  </div>
+                )}
+                <div className="ub-tile-name">{item.name}</div>
               </div>
-            )}
-          </div>
-          <div className="nm">{item.name}</div>
-          <div className="qty">
-            <button
-              type="button"
-              className={isLastUnit ? 'del' : ''}
-              aria-label={isLastUnit ? 'Убрать' : 'Уменьшить'}
-              onClick={() => stepItem(item.product_id, item.qty, item.unit, -1)}
-            >
-              <Icon name={isLastUnit ? 'trash' : 'minus'} />
-            </button>
-            <span className="n">
-              {num(item.qty)}
-              {item.unit === 'kg' ? ' кг' : ''}
+            );
+          })}
+
+          <button
+            type="button"
+            className="ub-add-tile-dashed"
+            onClick={() => openAddSearch(storeCode)}
+          >
+            <span className="ub-add-tile-circle" aria-hidden="true">
+              <Icon name="plus" className="i ub-i-sm" />
             </span>
-            <button
-              type="button"
-              aria-label="Добавить"
-              onClick={() => stepItem(item.product_id, item.qty, item.unit, 1)}
-            >
-              <Icon name="plus" />
-            </button>
-          </div>
+            <span className="ub-add-tile-lbl">Добавить в корзину</span>
+          </button>
         </div>
       );
     }
 
     return (
-      <div key={item.product_id} className="it">
-        <ProductPic photo={item.photo} title={item.name} />
-        <div className="nm">{item.name}</div>
-        <div className="sub">
-          {displayPrice !== undefined ? (
-            <span className="pr-val"><MoneyWhole value={displayPrice} /></span>
-          ) : (
-            <span>{chosen && !assigned.has(item.product_id) ? 'Цена не подтверждена' : unitLabel(item.unit)}</span>
-          )}
-        </div>
-        <div className="qty">
-          <button
-            type="button"
-            className={isLastUnit ? 'del' : ''}
-            aria-label={isLastUnit ? 'Убрать из корзины' : 'Уменьшить'}
-            onClick={() => stepItem(item.product_id, item.qty, item.unit, -1)}
-          >
-            <Icon name={isLastUnit ? 'trash' : 'minus'} />
-          </button>
-          <span className="n">
-            {num(item.qty)}
-            {item.unit === 'kg' ? ' кг' : ''}
+      <div className="ub-split-rows">
+        {storeItems.map(({ item, linePrice }) => {
+          const isLastUnit = item.qty <= stepForUnit(item.unit) + 1e-9;
+          const weightText = item.weight_g
+            ? item.weight_g >= 1000
+              ? `${num(item.weight_g / 1000, 1)} кг`
+              : `${Math.round(item.weight_g)} г`
+            : unitLabel(item.unit);
+
+          return (
+            <div key={item.product_id} className="ub-split-row">
+              <div className="ub-split-thumb">
+                <ProductPic photo={item.photo} title={item.name} />
+              </div>
+              <div className="ub-split-row-body">
+                <div className="ub-split-row-name">{item.name}</div>
+                <div className="ub-split-row-sub">
+                  {linePrice !== undefined && (
+                    <>
+                      <span className="ub-row-price num">
+                        <MoneyWhole value={linePrice} />
+                      </span>
+                      <span>·</span>
+                    </>
+                  )}
+                  <span>{weightText}</span>
+                </div>
+              </div>
+              <div className="ub-mini-step">
+                <button
+                  type="button"
+                  aria-label={isLastUnit ? `Убрать ${item.name}` : `Уменьшить ${item.name}`}
+                  onClick={() => stepItem(item.product_id, item.qty, item.unit, -1)}
+                >
+                  <Icon name={isLastUnit ? 'trash' : 'minus'} className="i ub-i-xs" />
+                </button>
+                <span className="num">
+                  {num(item.qty)}
+                  {item.unit === 'kg' ? ' кг' : ''}
+                </span>
+                <button
+                  type="button"
+                  aria-label={`Увеличить ${item.name}`}
+                  onClick={() => stepItem(item.product_id, item.qty, item.unit, 1)}
+                >
+                  <Icon name="plus" className="i ub-i-xs" />
+                </button>
+              </div>
+            </div>
+          );
+        })}
+
+        <button
+          type="button"
+          className="ub-add-row-dashed"
+          onClick={() => openAddSearch(storeCode)}
+        >
+          <span className="ub-add-thumb" aria-hidden="true">
+            <Icon name="plus" className="i ub-i-sm" />
           </span>
-          <button
-            type="button"
-            aria-label="Добавить ещё"
-            onClick={() => stepItem(item.product_id, item.qty, item.unit, 1)}
-          >
-            <Icon name="plus" />
-          </button>
-        </div>
+          <span className="ub-add-row-body">
+            <span className="ub-add-row-title">Добавить в корзину</span>
+            <span className="ub-add-row-sub">Найти товар для покупки</span>
+          </span>
+          <Icon name="search" className="i ub-i-xs ub-add-ic" />
+        </button>
       </div>
     );
   };
 
-  const itemClass = 'items ' + viewMode;
+  const savingsVsBaseline =
+    chosen && board.baseline > chosen.total + 5
+      ? Math.round(board.baseline - chosen.total)
+      : 0;
 
-  const grouped = chosen && (
-    <>
-      {chosen.stores.map((store) => {
-        const minGap = store.below_min_order
-          ? Math.max(
-              0,
-              (ws.stores.find((s) => s.code === store.store_code)?.min_order || 0) - store.subtotal
-            )
-          : 0;
-        return (
-          <section key={store.store_code} className="basket-group">
-            <header>
-              <h2>
-                <ChainMark code={store.store_code} />
-                <span>{store.store_name}</span>
-                <span className="group-count">{store.lines.length} шт</span>
-              </h2>
-              <div className="group-hd-right">
-                <button
-                  type="button"
-                  className="store-add-inline"
-                  onClick={() => setCatalog(store.store_code)}
-                  aria-label={`Добавить товар в ${whom(store.store_code, store.store_name)}`}
-                >
-                  <Icon name="plus" />
-                  <span>Товар</span>
-                </button>
-                <span className="group-total">
-                  <MoneyWhole value={store.total} />
-                </span>
-              </div>
-            </header>
-            <div className={itemClass}>
-              {store.lines.map((line) => {
-                const item = byId.get(line.product_id);
-                return item && renderItem(item, line.price, true);
-              })}
-            </div>
-            <div className="group-delivery">
-              <span>
-                Доставка <MoneyWhole value={store.delivery} />
-                {store.below_min_order && (
-                  <span>
-                    {' '}· До минимума <MoneyWhole value={minGap} />
-                  </span>
-                )}
-              </span>
-              {store.below_min_order && (
-                <button
-                  type="button"
-                  className="group-topup-link"
-                  onClick={() => setCatalog(store.store_code)}
-                >
-                  + Добить
-                </button>
-              )}
-            </div>
-          </section>
-        );
-      })}
-
-      {missing.length > 0 && (
-        <section className="basket-group unavailable">
-          <header>
-            <h2>
-              <span>
-                {chosen.stores.length === 1
-                  ? `Нет ${where(chosen.stores[0].store_code, chosen.stores[0].store_name)}`
-                  : 'Нет в этих магазинах'}
-              </span>
-              <span className="group-count">{missing.length} шт</span>
-            </h2>
-          </header>
-          <div className={itemClass}>
-            {missing.map((item) => {
-              const suggestion =
-                activeMode === 'single' ? singleEstimate?.suggestions.get(item.product_id) : undefined;
-              const isBusy = confirmingId === item.product_id;
-              const itemErr = replaceError?.id === item.product_id ? replaceError.text : null;
-              const isMultiQty = item.qty > stepForUnit(item.unit) + 1e-9;
-              return (
-                <div key={item.product_id} className="missing-item">
-                  <div className={`missing-orig-wrap${isMultiQty ? ' has-quick-remove' : ''}`}>
-                    {renderItem(item)}
-                    {isMultiQty && (
-                      <button
-                        type="button"
-                        className="missing-remove-btn"
-                        aria-label={`Убрать «${item.name}» из корзины`}
-                        title="Убрать товар из корзины"
-                        onClick={() => onUpdateQty(item.product_id, 0)}
-                      >
-                        <Icon name="trash" />
-                      </button>
-                    )}
-                  </div>
-                  {suggestion ? (
-                    <div className="trust-suggest">
-                      <div className="trust-suggest-top">
-                        <span className="trust-suggest-kicker">
-                          ↳ Замена {where(suggestion.storeCode, storeNameByCode.get(suggestion.storeCode))}
-                        </span>
-                        <span className={`trust-badge tier-${suggestion.tier}`}>
-                          {suggestion.label}
-                        </span>
-                        <span className="trust-suggest-price">
-                          <MoneyWhole value={suggestion.lineTotal} />
-                        </span>
-                      </div>
-                      <div className="trust-suggest-row">
-                        <ProductPic
-                          photo={suggestion.item.product.photo ?? null}
-                          title={suggestion.item.product.title || suggestion.item.product.name}
-                        />
-                        <div className="trust-suggest-name">
-                          {suggestion.item.product.title || suggestion.item.product.name}
-                        </div>
-                      </div>
-                      {itemErr && (
-                        <div className="trust-suggest-err" role="status">
-                          {itemErr}
-                        </div>
-                      )}
-                      <div className="missing-actions">
-                        <button
-                          type="button"
-                          className="bt sm lime"
-                          disabled={isBusy}
-                          onClick={() =>
-                            void applyReplacement(suggestion.item, suggestion.storeCode, item, item.product_id)
-                          }
-                        >
-                          {isBusy ? 'Выбираем…' : 'Выбрать'}
-                        </button>
-                        <button
-                          type="button"
-                          className="bt sm ghost"
-                          onClick={() => findReplacement(item)}
-                        >
-                          Другая
-                        </button>
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="missing-actions">
-                      <button
-                        type="button"
-                        className="find-replacement"
-                        onClick={() => findReplacement(item)}
-                      >
-                        Подобрать замену
-                      </button>
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        </section>
-      )}
-    </>
-  );
+  const primaryCtaLabel = useMemo(() => {
+    if (!parts.length) return 'Выбрать товары';
+    if (parts.length === 1) {
+      const p = parts[0];
+      if (orderedCodes[p.code]) return `✓ Открыть ${p.name}`;
+      if (p.needsLogin) return `Подключить ${p.whom}`;
+      return `Заказать ${p.where} →`;
+    }
+    return `Оформить ${pluralOrders(parts.length)} →`;
+  }, [parts, orderedCodes]);
 
   const warnBadgeCount = unconfirmed.length;
 
   return (
-    <div className="spa-screen spa-basket-screen">
-      {layout.panel === 'top' && panel}
-      <div className="ph-body">
-        <header className="spa-basket-top compact">
-          <div className="top">
+    <div className="spa-screen ub-screen">
+      {/* Compact Sticky Top Bar */}
+      <header className="ub-compact-header">
+        {items.length > 0 && selectedOption ? (
+          <button
+            type="button"
+            className={`ub-variant-trigger${pickerOpen ? ' is-open' : ''}`}
+            aria-expanded={pickerOpen}
+            aria-label={`Выбрать вариант заказа: ${selectedOption.title}`}
+            onClick={() => {
+              setSearchOpen(false);
+              setReceiptOpen(false);
+              setMenuOpen(false);
+              setPickerOpen((v) => !v);
+            }}
+          >
+            <span className="ub-mark-stack">
+              {selectedOption.codes.map((c) => (
+                <ChainMark key={c} code={c} />
+              ))}
+            </span>
+            <span className="ub-vt-mid">
+              <span className="ub-vt-title">
+                {!isDesktop && selectedOption.storeCount > 1
+                  ? pluralOrders(selectedOption.storeCount)
+                  : selectedOption.shortBarTitle}
+              </span>
+              <span className="ub-vt-meta">
+                <span>
+                  {selectedOption.have}/{selectedOption.of}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span className="ub-vt-del">
+                  <svg
+                    className="ub-vt-truck"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2.1"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M1 3h15v13H1z" />
+                    <path d="M16 8h4l3 3v5h-7V8z" />
+                    <circle cx="5.5" cy="18.5" r="2.2" />
+                    <circle cx="18.5" cy="18.5" r="2.2" />
+                  </svg>
+                  {selectedOption.delivery > 0 ? wholeText(selectedOption.delivery) : `0${NNBSP}₽`}
+                </span>
+              </span>
+            </span>
+            <span className="ub-vt-price num">
+              <MoneyWhole value={selectedOption.total} />
+            </span>
+            <span className={`ub-vt-chev${pickerOpen ? ' is-rotated' : ''}`} aria-hidden="true">
+              <Icon name="down" className="i ub-i-xs" />
+            </span>
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="ub-basket-title-btn"
+            onClick={onOpenBaskets}
+            title={basketName}
+          >
+            <h1>Корзина</h1>
+            <Icon name="down" className="i ub-i-xs" />
+            {items.length > 0 && <span className="ub-title-cnt">{items.length}</span>}
+          </button>
+        )}
+
+        <div className="ub-compact-tools">
+          <button
+            type="button"
+            className="ub-tool-btn"
+            aria-label="Найти и добавить товар"
+            title="Добавить товар"
+            onClick={() => openAddSearch(null)}
+          >
+            <Icon name="search" className="i ub-i-sm" />
+          </button>
+
+          {items.length > 0 &&
+            (isDesktop ? (
+              <div className="ub-view-seg" role="group" aria-label="Вид списка">
+                <button
+                  type="button"
+                  className={viewMode === 'list' ? 'on' : ''}
+                  aria-label="Списком"
+                  aria-pressed={viewMode === 'list'}
+                  onClick={() => onChangeView('list')}
+                >
+                  <Icon name="list" className="i ub-i-xs" />
+                </button>
+                <button
+                  type="button"
+                  className={viewMode === 'grid' ? 'on' : ''}
+                  aria-label="Плиткой"
+                  aria-pressed={viewMode === 'grid'}
+                  onClick={() => onChangeView('grid')}
+                >
+                  <Icon name="grid" className="i ub-i-xs" />
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                className="ub-tool-btn"
+                aria-label={viewMode === 'list' ? 'Плиткой' : 'Списком'}
+                title={viewMode === 'list' ? 'Показать плиткой' : 'Показать списком'}
+                onClick={() => onChangeView(viewMode === 'list' ? 'grid' : 'list')}
+              >
+                <Icon name={viewMode === 'list' ? 'grid' : 'list'} className="i ub-i-sm" />
+              </button>
+            ))}
+
+          {collectionNotice && items.length > 0 && (
             <button
               type="button"
-              className="spa-basket-title-btn"
-              onClick={onOpenBaskets}
-              title={basketName}
-              aria-label={`Мои корзины. Текущая корзина: ${basketName}`}
+              className={`ub-tool-btn ub-warn-btn${warnOpen ? ' on' : ''}`}
+              aria-expanded={warnOpen}
+              aria-label={collectionNotice}
+              title={collectionNotice}
+              onClick={() => setWarnOpen((v) => !v)}
             >
-              <h1>Корзина</h1>
-              <Icon name="down" />
-              {items.length > 0 && <span className="spa-title-sub">{items.length}</span>}
+              <Icon name="alert" className="i ub-i-xs" />
+              {warnBadgeCount > 0 && <span className="num">{warnBadgeCount}</span>}
             </button>
+          )}
 
-            <div className="top-actions">
-              {items.length > 0 && (
+          <div className="spa-more-wrap" ref={menuRef}>
+            <button
+              type="button"
+              className="ub-tool-btn"
+              aria-label="Ещё действия"
+              aria-expanded={menuOpen}
+              title="Ещё"
+              onClick={() => {
+                setMenuOpen((v) => !v);
+                setConfirmClear(false);
+              }}
+            >
+              <Icon name="more" className="i ub-i-sm" />
+            </button>
+            {menuOpen && (
+              <div className="spa-more-menu" role="menu">
                 <button
                   type="button"
-                  className={`ibtn${showSearchBox ? ' on' : ''}`}
-                  onClick={() => (showSearchBox ? closeSearch() : openSearch())}
-                  aria-label={showSearchBox ? 'Скрыть поиск' : 'Найти товар'}
-                  aria-expanded={showSearchBox}
-                  title="Найти товар"
-                >
-                  <Icon name="search" />
-                </button>
-              )}
-
-              {items.length > 0 && (
-                <button
-                  type="button"
-                  className="ibtn"
-                  onClick={() => onChangeView(viewMode === 'list' ? 'grid' : 'list')}
-                  aria-label={viewMode === 'list' ? 'Показать плиткой' : 'Показать списком'}
-                  title={viewMode === 'list' ? 'Плитка' : 'Список'}
-                >
-                  <Icon name={viewMode === 'list' ? 'grid' : 'list'} />
-                </button>
-              )}
-
-              {collectionNotice && items.length > 0 && (
-                <button
-                  type="button"
-                  className={`ibtn warn-pill${warnOpen ? ' on' : ''}`}
-                  aria-expanded={warnOpen}
-                  aria-label={collectionNotice}
-                  title={collectionNotice}
-                  onClick={() => setWarnOpen((open) => !open)}
-                >
-                  <Icon name="alert" />
-                  {warnBadgeCount > 0 && <span>{warnBadgeCount}</span>}
-                </button>
-              )}
-
-              <div className="spa-more-wrap" ref={menuRef}>
-                <button
-                  type="button"
-                  className="ibtn"
-                  aria-label="Ещё действия"
-                  aria-expanded={menuOpen}
-                  title="Ещё"
+                  role="menuitem"
                   onClick={() => {
-                    setMenuOpen((v) => !v);
-                    setConfirmClear(false);
+                    setMenuOpen(false);
+                    onOpenBaskets();
                   }}
                 >
-                  <Icon name="more" />
+                  <Icon name="bag" />
+                  <span>Мои корзины ({goods(items.length)})</span>
                 </button>
-                {menuOpen && (
-                  <div className="spa-more-menu" role="menu">
+                {onRefreshLive && items.length > 0 && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      onRefreshLive();
+                    }}
+                  >
+                    <Icon name="check" />
+                    <span>Обновить цены</span>
+                  </button>
+                )}
+                {!isDesktop && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      onOpenPrices();
+                    }}
+                  >
+                    <Icon name="tag" />
+                    <span>Цены по магазинам</span>
+                  </button>
+                )}
+                {isDesktop && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      onOpenOrders();
+                    }}
+                  >
+                    <Icon name="clock" />
+                    <span>История заказов</span>
+                  </button>
+                )}
+                {items.length > 0 && onClearBasket && (
+                  confirmClear ? (
                     <button
                       type="button"
                       role="menuitem"
+                      className="danger"
                       onClick={() => {
+                        setConfirmClear(false);
                         setMenuOpen(false);
-                        onOpenBaskets();
+                        onClearBasket();
                       }}
                     >
-                      <Icon name="bag" />
-                      <span>Мои корзины ({goods(items.length)})</span>
+                      <Icon name="trash" />
+                      <span>Точно очистить корзину?</span>
                     </button>
-                    {!isDesktop && (
-                      <button
-                        type="button"
-                        role="menuitem"
-                        onClick={() => {
-                          setMenuOpen(false);
-                          onOpenPrices();
-                        }}
-                      >
-                        <Icon name="tag" />
-                        <span>Цены по магазинам</span>
-                      </button>
-                    )}
-                    {isDesktop && (
-                      <button
-                        type="button"
-                        role="menuitem"
-                        onClick={() => {
-                          setMenuOpen(false);
-                          onOpenOrders();
-                        }}
-                      >
-                        <Icon name="clock" />
-                        <span>История заказов</span>
-                      </button>
-                    )}
-                    {items.length > 0 && onClearBasket && (
-                      confirmClear ? (
-                        <button
-                          type="button"
-                          role="menuitem"
-                          className="danger"
-                          onClick={() => {
-                            setConfirmClear(false);
-                            setMenuOpen(false);
-                            onClearBasket();
-                          }}
-                        >
-                          <Icon name="trash" />
-                          <span>Точно очистить корзину?</span>
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          role="menuitem"
-                          className="danger"
-                          onClick={() => setConfirmClear(true)}
-                        >
-                          <Icon name="trash" />
-                          <span>Очистить корзину</span>
-                        </button>
-                      )
-                    )}
-                  </div>
+                  ) : (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="danger"
+                      onClick={() => setConfirmClear(true)}
+                    >
+                      <Icon name="trash" />
+                      <span>Очистить корзину</span>
+                    </button>
+                  )
                 )}
               </div>
-            </div>
+            )}
           </div>
-        </header>
+        </div>
+      </header>
 
+      {/* Main Scrollable Workspace */}
+      <div className={`ph-body ub-body${items.length > 0 && chosen ? ' has-sticky-cta' : ''}`}>
         {!ws.address && (
-          <button
-            type="button"
-            className="spa-addr-prompt"
-            onClick={onOpenSettings}
-          >
+          <button type="button" className="spa-addr-prompt" onClick={onOpenSettings}>
             <Icon name="pin" />
             <span>Укажите адрес доставки — цены и наличие зависят от него</span>
             <Icon name="next" />
@@ -955,8 +1186,15 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
                       <ChainMark code={store.storeCode} />
                       <span className="spa-warn-txt">
                         <strong>{store.storeName}</strong>
-                        <span>{[reportStores.includes(store.storeCode) && reportTime(ws.storeQuotes?.[store.storeCode]?.updated_at), store.label].filter(Boolean).join(' · ')}</span>
-                        {store.action === 'store' && KorzinaBridge.available() && <span>В магазине нажмите «Собрать».</span>}
+                        <span>
+                          {[
+                            reportStores.includes(store.storeCode) &&
+                              reportTime(ws.storeQuotes?.[store.storeCode]?.updated_at),
+                            store.label,
+                          ]
+                            .filter(Boolean)
+                            .join(' · ')}
+                        </span>
                       </span>
                     </span>
                     <button
@@ -972,7 +1210,11 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
                         }
                       }}
                     >
-                      {store.action === 'address' ? 'Выбрать адрес' : store.action === 'store' ? 'Открыть магазин' : 'Войти'}
+                      {store.action === 'address'
+                        ? 'Выбрать адрес'
+                        : store.action === 'store'
+                          ? 'Открыть магазин'
+                          : 'Войти'}
                     </button>
                   </div>
                 ))}
@@ -982,170 +1224,17 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
                       <div key={store.storeCode} className="spa-warn-passive-row">
                         <ChainMark code={store.storeCode} />
                         <span>
-                          <strong>{store.storeName}</strong> · {[reportTime(ws.storeQuotes?.[store.storeCode]?.updated_at), store.label].filter(Boolean).join(' · ')}
+                          <strong>{store.storeName}</strong> ·{' '}
+                          {[
+                            reportTime(ws.storeQuotes?.[store.storeCode]?.updated_at),
+                            store.label,
+                          ]
+                            .filter(Boolean)
+                            .join(' · ')}
                         </span>
                       </div>
                     ))}
                   </div>
-                )}
-              </div>
-            )}
-          </div>
-        )}
-
-        {showSearchBox && (
-          <div className="spa-search-box">
-            {replacing && (
-              <div className="replacement-for">
-                Замена для «{replacing.name}»
-                <small>{chosen?.stores.map((s) => s.store_name).join(' · ')}</small>
-              </div>
-            )}
-            <div className="spa-search-input">
-              <Icon name="search" />
-              <input
-                type="search"
-                ref={searchInput}
-                value={query}
-                onChange={(e) => handleSearchChange(e.target.value)}
-                placeholder="Найти и добавить товар…"
-                aria-label="Поиск товара"
-              />
-              {(query || replacing || items.length > 0) && (
-                <button
-                  type="button"
-                  className="spa-search-clear"
-                  onClick={closeSearch}
-                  aria-label={replacing ? 'Отменить замену' : 'Закрыть поиск'}
-                >
-                  <Icon name="x" />
-                </button>
-              )}
-            </div>
-
-            {query.trim().length >= 2 && (
-              <div className="card spa-search-results">
-                {searchError && (
-                  <div className="spa-search-empty" role="status">
-                    {searchError}{' '}
-                    <button type="button" className="bt sm" onClick={() => setRetry((v) => v + 1)}>
-                      Повторить
-                    </button>
-                  </div>
-                )}
-                {visibleResults.length === 0 ? (
-                  <div className="spa-search-empty">
-                    {searchError ? null : searching ? (
-                      'Ищем в каталоге…'
-                    ) : replacing ? (
-                      <div className="spa-search-empty-stack">
-                        <span>{replacementEmpty}</span>
-                        {storesInVariant.length === 1 && (
-                          <button
-                            type="button"
-                            className="bt sm"
-                            onClick={() => {
-                              const st = storesInVariant[0];
-                              closeSearch();
-                              setCatalog(st.store_code);
-                            }}
-                          >
-                            Открыть каталог {storesInVariant[0].store_name}
-                          </button>
-                        )}
-                      </div>
-                    ) : (
-                      'Ничего не нашлось'
-                    )}
-                  </div>
-                ) : (
-                  <ul>
-                    {visibleResults.map((res) => {
-                      const qty = inBasketMap.get(res.product.id) || 0;
-                      const offers = Object.values(res.prices)
-                        .filter(
-                          (p) =>
-                            p.in_stock &&
-                            p.price > 0 &&
-                            (!replacing || scope.split(',').includes(p.store_code))
-                        )
-                        .sort((a, b) => a.price - b.price);
-                      const bestOffer = replacing ? offers[0] : undefined;
-                      const trustTag =
-                        res.trustLabel ||
-                        (res.product.previouslyBought || purchasedProducts(ws.history).has(res.product.id)
-                          ? 'Вы покупали'
-                          : '');
-                      const isRowBusy = confirmingId === res.product.id;
-                      return (
-                        <li key={res.product.id} className="spa-search-row">
-                          <SearchPic item={res} />
-                          <div className="spa-search-info">
-                            {offers.length > 0 && (
-                              <div className="search-price">
-                                {!replacing && offers.some((p) => p.price !== offers[0].price) && (
-                                  <span>от </span>
-                                )}
-                                <MoneyExact value={offers[0].price} />
-                              </div>
-                            )}
-                            <div className="nm">{res.product.title || res.product.name}</div>
-                            <small>
-                              {bestOffer
-                                ? [
-                                    trustTag,
-                                    qty > 0 ? 'Уже в корзине' : '',
-                                    res.small === 'По прошлым ценам' ? 'По прошлым ценам' : '',
-                                    storeNameByCode.get(bestOffer.store_code) || bestOffer.store_code,
-                                  ]
-                                    .filter(Boolean)
-                                    .join(' · ')
-                                : res.small}
-                            </small>
-                          </div>
-                          {replacing ? (
-                            <button
-                              type="button"
-                              className="bt sm lime"
-                              disabled={isRowBusy || !bestOffer}
-                              onClick={() =>
-                                bestOffer && void applyReplacement(res, bestOffer.store_code, replacing, res.product.id)
-                              }
-                            >
-                              {isRowBusy ? '…' : 'Выбрать'}
-                            </button>
-                          ) : qty > 0 ? (
-                            <div className="qty">
-                              <button
-                                type="button"
-                                aria-label="Уменьшить"
-                                onClick={() => stepItem(res.product.id, qty, res.product.unit, -1)}
-                              >
-                                <Icon name={qty <= stepForUnit(res.product.unit) ? 'trash' : 'minus'} />
-                              </button>
-                              <span className="n">{num(qty)}</span>
-                              <button
-                                type="button"
-                                aria-label="Увеличить"
-                                onClick={() => stepItem(res.product.id, qty, res.product.unit, 1)}
-                              >
-                                <Icon name="plus" />
-                              </button>
-                            </div>
-                          ) : (
-                            <button
-                              type="button"
-                              className="search-add"
-                              aria-label={'Добавить ' + (res.product.title || res.product.name)}
-                              onClick={() => onAddFromSearch(res)}
-                            >
-                              <Icon name="plus" />
-                            </button>
-                          )}
-                        </li>
-                      );
-                    })}
-                  </ul>
                 )}
               </div>
             )}
@@ -1166,27 +1255,230 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
           </div>
         )}
 
-        {chosen ? (
-          grouped
-        ) : items.length > 0 ? (
-          <div className={`items ${viewMode === 'list' ? 'list' : 'grid'}`}>
-            {items.map((item) => renderItem(item, minPriceInfo(item.product_id)?.price))}
+        {/* Unified Store Cards (same structure for 1, 2, or 3+ stores) */}
+        {chosen && chosen.stores.length > 0 ? (
+          <div className="ub-stores-stack">
+            {chosen.stores.map((sb, gIdx) => {
+              const storeMeta = storesByCode.get(sb.store_code);
+              const part = partByCode.get(sb.store_code);
+              const isSingleStore = chosen.stores.length === 1;
+              const isCollapsed = !isSingleStore && Boolean(collapsedStores[sb.store_code]);
+              const storeMissingCount = isSingleStore ? missingItems.length : 0;
+              const totalStorePositions = sb.lines.length + storeMissingCount;
+              const threshold = getStoreThresholdInfo(sb, storeMeta);
+              const topups =
+                threshold && onAddTopupProduct
+                  ? getStoreTopupSuggestions(sb.store_code, threshold.shortfall, ws, inBasketIds, 3)
+                  : [];
+
+              const storeItems = sb.lines
+                .map((ln) => {
+                  const item = byId.get(ln.product_id);
+                  return item ? { item, linePrice: ln.price } : null;
+                })
+                .filter((x): x is { item: BasketItemView; linePrice: number } => Boolean(x));
+
+              const cartLink = ws.storeQuotes?.[sb.store_code]?.cart_link || null;
+              const done = Boolean(orderedCodes[sb.store_code]);
+
+              return (
+                <section key={sb.store_code} className="ub-store-block">
+                  {/* Clean Store Header (no delivery/cashback/discount clutter!) */}
+                  <div className="ub-store-head">
+                    <div className="ub-store-head-top">
+                      <div className="ub-store-head-l">
+                        <ChainMark code={sb.store_code} name={sb.store_name} />
+                        <div className="ub-store-title-col">
+                          <div className="ub-store-name-row">
+                            <h2 className="ub-store-name">{sb.store_name}</h2>
+                            {!isSingleStore && (
+                              <span className="ub-store-idx">
+                                {gIdx + 1}/{chosen.stores.length}
+                              </span>
+                            )}
+                          </div>
+                          <div className="ub-store-sub-inline">
+                            {storeMissingCount > 0 ? (
+                              <span className="ub-status-pill is-warn-txt">
+                                <MissingIcon />
+                                <span>нет {pluralGoodsGenitive(storeMissingCount)}</span>
+                              </span>
+                            ) : (
+                              <span className="ub-status-pill is-ok-txt">
+                                <Icon name="check" className="i ub-i-xs" />
+                                <span>собрано {pluralGoods(sb.lines.length)}</span>
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="ub-store-head-r">
+                        <CoverageRing
+                          have={sb.lines.length}
+                          total={totalStorePositions}
+                          size={44}
+                        />
+                        <div className="ub-store-price num">
+                          <MoneyWhole value={sb.total} />
+                        </div>
+                        {!isSingleStore && (
+                          <button
+                            type="button"
+                            className="ub-store-fold"
+                            aria-label={isCollapsed ? 'Развернуть состав' : 'Свернуть состав'}
+                            aria-expanded={!isCollapsed}
+                            onClick={() => toggleStoreCollapse(sb.store_code)}
+                          >
+                            <Icon name={isCollapsed ? 'down' : 'next'} className="i ub-i-xs" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Inline threshold progress bar (only when below min order or free delivery) */}
+                    {!isCollapsed && threshold && (
+                      <div className={`ub-inline-threshold${threshold.type === 'min' ? ' is-min' : ''}`}>
+                        <div className="ub-th-row">
+                          <span>
+                            {threshold.type === 'min'
+                              ? 'До минимального заказа '
+                              : 'До бесплатной доставки '}
+                            <strong className="num">
+                              {formatExactOrWhole(threshold.shortfall)}
+                            </strong>
+                          </span>
+                          <span className="ub-th-pct num">{threshold.pct}%</span>
+                        </div>
+                        <div className="ub-progress">
+                          <div
+                            className="ub-progress-fill"
+                            style={{ width: `${threshold.pct}%` }}
+                          />
+                        </div>
+                        {topups.length > 0 && onAddTopupProduct && (
+                          <div className="ub-topups">
+                            {topups.map((t) => (
+                              <button
+                                key={t.id}
+                                type="button"
+                                className="ub-topup-btn"
+                                onClick={() => onAddTopupProduct(t.id, t.name)}
+                              >
+                                <span>+</span>
+                                <span>{t.name}</span>
+                                <span className="ub-topup-p num">{wholeText(t.price)}</span>
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Store Items Body */}
+                  {!isCollapsed && (
+                    <div className="ub-store-body">
+                      {isSingleStore &&
+                        missingItems.length > 0 &&
+                        renderMissingSection(sb.store_code, sb.store_name)}
+
+                      {renderStoreItems(storeItems, sb.store_code)}
+
+                      {!isSingleStore && part && (
+                        <div className="ub-store-foot">
+                          <button
+                            type="button"
+                            className="ub-store-order-btn"
+                            onClick={() => handleOrderPart(part)}
+                          >
+                            <span>
+                              {done
+                                ? `✓ Открыть ${part.name}`
+                                : part.needsLogin
+                                  ? `Подключить ${part.whom}`
+                                  : `Открыть ${part.where}`}
+                            </span>
+                            <span className="num">
+                              <MoneyWhole value={part.total} /> →
+                            </span>
+                          </button>
+                          {!KorzinaBridge.available() && !part.needsLogin && (
+                            <a
+                              href={cartLink || buildStoreSearchUrl(part.code, part.breakdown.lines)}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="ub-ext-link"
+                              aria-label={`Открыть сайт ${part.name}`}
+                              title={`Открыть сайт ${part.name}`}
+                            >
+                              <Icon name="out" className="i ub-i-xs" />
+                            </a>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </section>
+              );
+            })}
+
+            {/* Multi-store missing items card (only when items are unavailable across all chosen stores) */}
+            {chosen.stores.length > 1 && missingItems.length > 0 && (
+              <section className="ub-store-block ub-missing-card">
+                {renderMissingSection(null, null)}
+              </section>
+            )}
           </div>
-        ) : (
-          <div className="empty-slim">
-            <div className="empty-slim-txt">
-              <strong>Корзина пока пустая</strong>
-              <span>Добавьте товары ниже — сразу покажем, где дешевле</span>
+        ) : items.length > 0 ? (
+          /* Fallback when items exist but no store prices have arrived yet */
+          <section className="ub-store-block">
+            <div className="ub-store-head">
+              <div className="ub-store-head-top">
+                <div className="ub-store-head-l">
+                  <div className="ub-store-title-col">
+                    <h2 className="ub-store-name">{basketName}</h2>
+                    <div className="ub-store-sub-inline">{pluralGoods(items.length)} · ждём цены сетей</div>
+                  </div>
+                </div>
+              </div>
             </div>
-            <button type="button" className="bt sm" onClick={onOpenOrders}>
-              <Icon name="clock" />
-              <span>История</span>
-            </button>
+            <div className="ub-store-body">
+              {renderStoreItems(
+                items.map((item) => {
+                  const info = minPriceInfo(item.product_id);
+                  return { item, linePrice: info ? info.price * item.qty : undefined };
+                }),
+                null
+              )}
+            </div>
+          </section>
+        ) : (
+          <div className="ub-empty-card">
+            <div className="ub-empty-txt">
+              <strong>Корзина пока пустая</strong>
+              <span>Добавьте товары — сразу покажем лучший вариант заказа по всем сетям</span>
+            </div>
+            <div className="ub-empty-actions">
+              <button
+                type="button"
+                className="ub-cta-lime"
+                onClick={() => openAddSearch(null)}
+              >
+                <Icon name="search" className="i ub-i-sm" />
+                <span>Найти товары</span>
+              </button>
+              <button type="button" className="ub-btn-ghost" onClick={onOpenOrders}>
+                <Icon name="clock" className="i ub-i-sm" />
+                <span>История заказов</span>
+              </button>
+            </div>
           </div>
         )}
 
+        {/* Habitual Quick-Add Strip */}
         {habits.length > 0 && (
-          <section className="sec">
+          <section className="sec ub-habits-sec">
             <div className="sh">
               <h2>{items.length === 0 ? 'Быстро добавить' : 'Из привычного'}</h2>
             </div>
@@ -1209,7 +1501,9 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
                     <div className="hc-foot">
                       <span className="hc-price">
                         {info ? (
-                          <>от <MoneyWhole value={info.price} /></>
+                          <>
+                            от <MoneyWhole value={info.price} />
+                          </>
                         ) : (
                           unitLabel(h.unit)
                         )}
@@ -1226,7 +1520,96 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
         )}
       </div>
 
-      {layout.panel === 'bottom' && panel}
+      {/* Pinned Bottom Checkout Bar */}
+      {items.length > 0 && chosen && (
+        <div className="ub-bottom-bar">
+          <button
+            type="button"
+            className="ub-total-trigger"
+            onClick={() => {
+              setPickerOpen(false);
+              setSearchOpen(false);
+              setMenuOpen(false);
+              setReceiptOpen(true);
+            }}
+          >
+            <span className="ub-total-sum num">
+              <MoneyWhole value={chosen.total} />
+            </span>
+            <span className="ub-total-sub">
+              <span>Расчёт</span>
+              {savingsVsBaseline > 0 && <span>· −{wholeText(savingsVsBaseline)}</span>}
+              <Icon name="down" className="i ub-i-xs" />
+            </span>
+          </button>
+
+          <button
+            type="button"
+            className="ub-cta-lime"
+            onClick={handlePrimaryCta}
+          >
+            {primaryCtaLabel}
+          </button>
+        </div>
+      )}
+
+      {/* Infographic Variant Picker Dropdown */}
+      <VariantPickerDropdown
+        open={pickerOpen}
+        options={variantOptions}
+        hasAnyBonuses={hasAnyBonuses}
+        applyBonuses={applyBonuses}
+        onToggleApplyBonuses={onToggleApplyBonuses}
+        onSelect={onPickPlace}
+        onClose={() => setPickerOpen(false)}
+      />
+
+      {/* Search & Analog Picker Bottom Sheet */}
+      <SearchOverlaySheet
+        open={searchOpen}
+        ws={ws}
+        query={query}
+        searching={searching}
+        searchError={searchError}
+        results={visibleSearchResults}
+        habits={habits}
+        replacing={replacing}
+        targetStoreCode={searchTargetStore}
+        targetStoreName={searchTargetStore ? storeNameByCode.get(searchTargetStore) || searchTargetStore : null}
+        scopeStoreCodes={scopeCodes}
+        replacementEmpty={replacementEmpty}
+        inBasketMap={inBasketMap}
+        confirmingId={confirmingId}
+        storeNameByCode={storeNameByCode}
+        onQueryChange={handleSearchChange}
+        onRetry={() => setRetry((v) => v + 1)}
+        onClose={closeSearch}
+        onAddProduct={(item, storeCode) => {
+          onAddFromSearch(item, storeCode);
+          onNotify(`Добавлено: ${item.product.title || item.product.name}`);
+        }}
+        onAddHabit={onAddHabit}
+        onStepQty={stepItem}
+        onChooseReplacement={(row, storeCode) => {
+          void applyReplacement(row, storeCode, replacing, row.product.id);
+        }}
+        onOpenStoreCatalog={(code) => setCatalog(code)}
+      />
+
+      {/* Receipt Breakdown Bottom Sheet */}
+      <ReceiptBottomSheet
+        open={receiptOpen}
+        variant={chosen}
+        when={board.when}
+        address={ws.address}
+        hasAnyBonuses={hasAnyBonuses}
+        applyBonuses={applyBonuses}
+        onToggleApplyBonuses={onToggleApplyBonuses}
+        onRefreshLive={onRefreshLive}
+        onClose={() => setReceiptOpen(false)}
+      />
+
+      {/* Full Store Catalog Dialog (fallback for browsing specific chain catalog) */}
       {catalog && (
         <StoreProductPicker
           ws={ws}

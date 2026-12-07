@@ -79,7 +79,6 @@ function readScreenFromLocation(): SpaScreen {
     window.location.protocol === 'file:'
       ? window.location.hash.replace(/^#/, '')
       : window.location.pathname;
-  if (raw.includes('/cheaper')) return 'cheaper';
   if (raw.includes('/orders')) return 'orders';
   if (raw.includes('/baskets')) return 'baskets';
   if (raw.includes('/prices')) return 'prices';
@@ -131,7 +130,6 @@ export const App: React.FC = () => {
   });
   const [booting, setBooting] = useState<boolean>(() => !loadCachedAuth());
   const [screen, setScreen] = useState<SpaScreen>(() => readScreenFromLocation());
-  const [basketMode, setBasketMode] = useState<'best' | 'single' | null>(null);
   const [pickedPlace, setPickedPlace] = useState<number | null>(null);
   const [pendingAuthStore, setPendingAuthStore] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<'grid' | 'list'>(() => loadBasketViewMode());
@@ -591,7 +589,6 @@ export const App: React.FC = () => {
       setWs(res.snapshot);
       saveCachedSnapshot(res.snapshot);
       setPickedPlace(null);
-      setBasketMode(null);
       navigate('basket');
       return;
     } catch (err) {
@@ -619,7 +616,6 @@ export const App: React.FC = () => {
       saveCachedSnapshot(localWs);
       setSyncDirty(normalized, true);
       setPickedPlace(null);
-      setBasketMode(null);
       navigate('basket');
       notify('Работаем локально на устройстве — синхронизация выполнится при подключении к серверу');
     }
@@ -634,7 +630,6 @@ export const App: React.FC = () => {
       setWs(res.snapshot);
       saveCachedSnapshot(res.snapshot);
       setPickedPlace(null);
-      setBasketMode(null);
       navigate('basket');
       return;
     } catch (err) {
@@ -656,7 +651,6 @@ export const App: React.FC = () => {
       setWs(localWs);
       saveCachedSnapshot(localWs);
       setPickedPlace(null);
-      setBasketMode(null);
       navigate('basket');
     }
   };
@@ -672,7 +666,6 @@ export const App: React.FC = () => {
     setAuth({ authenticated: false, phone: null, phoneLabel: '', isDemo: false, pinRequired: Boolean(auth?.pinRequired) });
     setWs(null);
     setPickedPlace(null);
-      setBasketMode(null);
     navigate('basket');
   };
 
@@ -786,7 +779,6 @@ export const App: React.FC = () => {
       basketItems: { ...prev.basketItems, [String(activeBasketId)]: [] },
     }));
     setPickedPlace(null);
-      setBasketMode(null);
     notify('Корзина очищена');
   }, [activeBasketId, commitWorkspace, notify]);
 
@@ -827,7 +819,6 @@ export const App: React.FC = () => {
         };
       });
       setPickedPlace(null);
-      setBasketMode(null);
       notify(`Заказ из ${order.store_name} добавлен как новая корзина`);
       navigate('basket');
     },
@@ -838,7 +829,6 @@ export const App: React.FC = () => {
     (id: number) => {
       commitWorkspace((prev) => ({ ...prev, lastBasketId: id }));
       setPickedPlace(null);
-      setBasketMode(null);
       navigate('basket');
     },
     [commitWorkspace, navigate]
@@ -863,7 +853,6 @@ export const App: React.FC = () => {
         };
       });
       setPickedPlace(null);
-      setBasketMode(null);
       navigate('basket');
     },
     [commitWorkspace, navigate]
@@ -883,7 +872,6 @@ export const App: React.FC = () => {
         };
       });
       setPickedPlace(null);
-      setBasketMode(null);
     },
     [commitWorkspace]
   );
@@ -1060,6 +1048,12 @@ export const App: React.FC = () => {
     saveBasketViewMode(mode);
   }, []);
 
+  const screenFallback = (
+    <div className="spa-boot">
+      <span>Загружаем…</span>
+    </div>
+  );
+
   if (booting) {
     return (
       <div className="spa-boot">
@@ -1070,12 +1064,6 @@ export const App: React.FC = () => {
       </div>
     );
   }
-
-  const screenFallback = (
-    <div className="spa-boot">
-      <span>Загружаем…</span>
-    </div>
-  );
 
   if (!auth?.authenticated || !ws) {
     return (
@@ -1125,8 +1113,7 @@ export const App: React.FC = () => {
           onToggleApplyBonuses={handleToggleApplyBonuses}
           onPickPlace={(idx) => setPickedPlace(idx)}
           onAddTopupProduct={handleAddTopupProduct}
-          onOpenBasketReplacements={(nextMode) => {
-            setBasketMode(nextMode);
+          onOpenBasketReplacements={() => {
             navigate('basket');
           }}
           onBack={() => navigate('basket')}
@@ -1217,27 +1204,28 @@ export const App: React.FC = () => {
     return (
       <BasketScreen
         ws={ws}
-        mode={basketMode}
-        onMode={setBasketMode}
+        basketId={activeBasketId}
+        basketStamp={effectiveBasketStamp}
         basketName={activeBasket?.name || 'Корзина'}
         items={items}
         habits={habits}
         board={board}
         viewMode={viewMode}
         isDesktop={isDesktop}
+        applyBonuses={applyBonuses}
         activeCollecting={collectingChains}
         collectionNotice={collectionNotice}
         pendingPyat={Boolean(collection?.localStamp === basketStamp && collection?.expired && !collection.syncing && collection.pending.includes('pyaterochka'))}
         reportStores={collection?.starting.filter((code) => !collection.pending.includes(code) && ws.storeQuotes?.[code]?.stamp === collection.stamp) || []}
         onChangeView={handleChangeView}
         onUpdateQty={handleUpdateQty}
+        onPickPlace={(idx) => setPickedPlace(idx)}
+        onToggleApplyBonuses={handleToggleApplyBonuses}
         onAddFromSearch={handleAddFromSearch}
         onAddHabit={handleAddHabit}
+        onAddTopupProduct={handleAddTopupProduct}
         onClearBasket={handleClearBasket}
-        onOpenCheaper={(placeIdx) => {
-          setPickedPlace(placeIdx);
-          navigate('cheaper');
-        }}
+        onRefreshLive={handleRefreshLive}
         onOpenOrders={() => navigate('orders')}
         onOpenBaskets={() => navigate('baskets')}
         onOpenPrices={() => navigate('prices')}
@@ -1251,6 +1239,7 @@ export const App: React.FC = () => {
           setPendingAuthStore(code);
           navigate('settings');
         }}
+        onNotify={notify}
       />
     );
   })();
@@ -1330,8 +1319,7 @@ export const App: React.FC = () => {
                 onToggleApplyBonuses={handleToggleApplyBonuses}
                 onPickPlace={(idx) => setPickedPlace(idx)}
                 onAddTopupProduct={handleAddTopupProduct}
-                onOpenBasketReplacements={(nextMode) => {
-                  setBasketMode(nextMode);
+                onOpenBasketReplacements={() => {
                   navigate('basket');
                 }}
                 onRefreshLive={handleRefreshLive}
