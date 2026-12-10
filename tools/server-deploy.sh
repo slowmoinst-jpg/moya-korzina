@@ -15,6 +15,15 @@ PORT=${PORT:-80}
 # Наружный номер можно сменить переменной, внутренний задан в config.yaml -> api.port
 # и должен совпадать с правой половиной.
 API_PORT=${API_PORT:-8765}
+# Лимит только планировщика: пересборка каталога, фото и дозор цен не должны
+# вытеснять остальные приложения общего VPS. Нулевой лимит Docker отключает,
+# поэтому проверяем настройку до остановки действующих контейнеров.
+JOBS_MEMORY_MB=${KORZINA_JOBS_MEMORY_MB:-2300}
+if [[ ! "$JOBS_MEMORY_MB" =~ ^[1-9][0-9]{2,5}$ ]]; then
+    echo "KORZINA_JOBS_MEMORY_MB: требуется целое число МиБ (100–999999)" >&2
+    exit 1
+fi
+JOBS_MEMORY="${JOBS_MEMORY_MB}m"
 # Caddy на хосте ходит на 127.0.0.1:$PORT, контейнер видит его с адреса хоста в
 # сети docker (172.17.0.1, тот же, что у моста к домашнему выходу ниже); только
 # этому адресу waitress верит X-Forwarded-For и X-Forwarded-Proto
@@ -79,6 +88,7 @@ docker run -d --name "$NAME" --restart unless-stopped \
 echo "== планировщик каталога и приёмная дверь =="
 docker rm -f "$NAME-jobs" >/dev/null 2>&1 || true
 docker run -d --name "$NAME-jobs" --restart unless-stopped \
+    --memory "$JOBS_MEMORY" --memory-swap "$JOBS_MEMORY" \
     -p "$API_PORT:8765" -v "$VOLUME:/app/data" "${ENV_ARG[@]}" "$IMAGE" \
     python -m app.catalog.worker >/dev/null
 

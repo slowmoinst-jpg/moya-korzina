@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from functools import lru_cache
 
@@ -839,7 +840,7 @@ def brand_vocabulary(rows: list[Row]) -> frozenset[str]:
     return frozenset(out)
 
 
-def cluster(products: list[dict]) -> list[list[tuple[Row, str, float]]]:
+def cluster(products: Iterable[dict]) -> list[list[tuple[Row, str, float]]]:
     """Разбить строки каталогов на группы «один товар».
 
     Кандидаты — товары с общим словом среди первых двух смысловых слов названия

@@ -37,6 +37,36 @@ from app.catalog.model import CrawlBlocked, Crawler
 
 log = logging.getLogger(__name__)
 
+_MATCH_BATCH = 1000
+
+
+def _log_match_memory(say: Callable[[str], None], phase: str) -> None:
+    """Linux RSS и максимум RSS процесса; измерение не должно прерывать работу."""
+    try:
+        usage = {}
+        with open("/proc/self/status", encoding="utf-8") as status:
+            for line in status:
+                if line.startswith(("VmRSS:", "VmHWM:")):
+                    key, value, _unit = line.split()
+                    usage[key] = int(value)
+        if "VmRSS:" in usage and "VmHWM:" in usage:
+            say(f"память ({phase}): RSS {usage['VmRSS:'] / 1024:.1f} МиБ,"
+                f" пик {usage['VmHWM:'] / 1024:.1f} МиБ")
+    except (OSError, ValueError, UnicodeError):
+        pass                         # в т. ч. локальные тесты на Windows
+
+
+def _executemany_batched(conn, sql: str, rows) -> None:
+    """Не удерживать весь набор промежуточных записей в Python."""
+    batch = []
+    for row in rows:
+        batch.append(row)
+        if len(batch) >= _MATCH_BATCH:
+            conn.executemany(sql, batch)
+            batch.clear()
+    if batch:
+        conn.executemany(sql, batch)
+
 
 def _save_batch(chain: str, batch: list, started: str, say: Callable[[str], None]) -> tuple[int, int, int]:
     """Записать пачку строк, подождав, если база занята чужой записью.
@@ -278,13 +308,45 @@ def match_all(progress: Callable[[str], None] | None = None) -> dict:
     """
     say = progress or (lambda msg: log.info("сопоставление: %s", msg))
     store.init()
+    _log_match_memory(say, "начало")
+    result = _rebuild_items(say)
+    # Словарь заполняем после записи групп и ВЫХОДА из _rebuild_items: иначе
+    # все Row, словари связей и каноны оставались в памяти на втором тяжёлом этапе.
+    _log_match_memory(say, "пересборка завершена, данные освобождены")
+    try:
+        result["variants"] = fill_name_variants(progress=say)
+    except Exception:  # noqa: BLE001 — пересборка уже записана
+        log.exception("словарь альтернативных названий не наполнился")
+        result["variants"] = {}
+    finally:
+        _log_match_memory(say, "словарь названий")
+    return result
+
+
+def _rebuild_items(say: Callable[[str], None]) -> dict:
     started = store.now()
     t0 = time.time()
-    products = store.all_products(active_only=True)
-    say(f"строк каталогов: {len(products)}")
-    groups = matching.cluster(products)
+    product_count = 0
 
-    with store.connect() as conn:
+    def matching_products():
+        nonlocal product_count
+        # prepare() читает только эти поля. Не держим полный SELECT * в памяти
+        # одновременно с подготовленными объектами Row.
+        with contextlib.closing(store.connect()) as source:
+            for r in source.execute(
+                "SELECT id, chain, name, brand, weight_g, unit, barcode, category"
+                " FROM chain_products WHERE active=1 ORDER BY chain, id"
+            ):
+                product_count += 1
+                yield dict(r)
+        say(f"строк каталогов: {product_count}")
+        _log_match_memory(say, "подготовка строк")
+
+    with contextlib.closing(matching_products()) as products:
+        groups = matching.cluster(products)
+    item_count = len(groups)
+    _log_match_memory(say, "кластеризация")
+    with contextlib.closing(store.connect()) as conn, conn:
         live: dict[int, int] = {}
         dropped: dict[int, int] = {}
         # Что у строки СЕЙЧАС: номер, способ и оценка связи. По этому набору решаем, надо
@@ -300,9 +362,11 @@ def match_all(progress: Callable[[str], None] | None = None) -> dict:
         # «Занят живой строкой» — только по строкам групп. Строка, снятая с витрины в
         # этот обход, номер не занимает: иначе номер, уведённый сброшенным голосом,
         # прошёл бы мимо сверки _same_item (ревью 18.10.2026).
-        in_groups = [row.id for group in groups for row, _, _ in group]
-        claimed = {live[i] for i in in_groups if i in live}
-        late_numbers = sorted({dropped[i] for i in in_groups if i in dropped} - claimed)
+        claimed = {live[row.id] for group in groups for row, _, _ in group if row.id in live}
+        late_numbers = sorted(
+            {dropped[row.id] for group in groups for row, _, _ in group if row.id in dropped}
+            - claimed
+        )
         before = _last_records(conn, late_numbers)
         canon_of: dict[int, dict] = {}
 
@@ -316,8 +380,10 @@ def match_all(progress: Callable[[str], None] | None = None) -> dict:
 
         keep, moved = _keep_numbers(groups, live, dropped, allow=allow)
         late_set = {old for old in moved if old not in claimed}
+        del allow, live, dropped, claimed, late_numbers
+        _log_match_memory(say, "сохранение номеров")
         run = conn.execute("INSERT INTO match_runs (started_at, products) VALUES (?, ?)",
-                           (started, len(products)))
+                           (started, product_count))
         run_id = int(run.lastrowid)
         alive = {n for n in keep if n is not None}
         # ПОСЛЕДНИЙ НОМЕР КАЖДОЙ СТРОКИ — В ЕЁ ПАМЯТЬ, но только если он сейчас меняется:
@@ -331,8 +397,8 @@ def match_all(progress: Callable[[str], None] | None = None) -> dict:
         # товары, обновляем только изменившиеся, удаляем только исчезнувшие, а неизменённое
         # пропускаем: та же работа, но транзакция длится секунды, и запись в каталог
         # (карточки с телефона, отчёты о корзине) не ждёт её.
-        existing = {int(r[0]) for r in conn.execute("SELECT id FROM catalog_items")}
-        stale = [item_id for item_id in existing if item_id not in alive]
+        stale = [int(r[0]) for r in conn.execute("SELECT id FROM catalog_items")
+                 if int(r[0]) not in alive]
         # ПРЕЖДЕ ЧЕМ УДАЛИТЬ ТОВАР — ЗАПОМНИТЬ ЕГО НОМЕР В СТРОКАХ, КОТОРЫЕ НА НЕГО ССЫЛАЮТСЯ.
         # Внешний ключ обнулит их item_id (ON DELETE SET NULL), и «спящий номер» держится
         # только на prev_item_id: без него товар человека потерял бы привязку (ревью 18.10.2026).
@@ -356,35 +422,31 @@ def match_all(progress: Callable[[str], None] | None = None) -> dict:
                      " brand TEXT, weight_g REAL, unit TEXT, category TEXT, barcode TEXT, fnorm TEXT)")
         multi = kept = 0
         numbers: list[int] = []
-        canons: list[dict] = []
-        staged: list[tuple] = []
-        links_to_write: list[tuple] = []
-        for gi, (group, number) in enumerate(zip(groups, keep)):
-            canon = canon_of.get(gi) or matching.canonical(group)
-            canons.append(canon)
-            values = (canon["name"], canon["norm"], canon["brand"], canon["weight_g"], canon["unit"],
-                      canon["category"], canon["barcode"], canon["fnorm"])
-            if number is None:
-                cur = conn.execute(
-                    "INSERT INTO catalog_items (name, norm, brand, weight_g, unit, category, barcode,"
-                    " fnorm, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
-                    (*values, started, started))
-                item_id = int(cur.lastrowid)
-            else:
-                item_id = number
-                kept += 1
-                staged.append((item_id, *values))
-            numbers.append(item_id)
-            chains = {row.chain for row, _, _ in group}
-            multi += int(len(chains) > 1)
-            for row, method, score in group:
-                was = links.get(row.id, (None, None, None))
-                if was == (item_id, method, score):
-                    continue        # строка уже связана так же — писать нечего
-                links_to_write.append((row.id, item_id, method, score, was[0]))
-        if staged:
-            conn.executemany("INSERT INTO staged_items (id, name, norm, brand, weight_g, unit,"
-                             " category, barcode, fnorm) VALUES (?,?,?,?,?,?,?,?,?)", staged)
+        def staged_rows():
+            nonlocal kept, multi
+            for gi, (group, number) in enumerate(zip(groups, keep)):
+                canon = canon_of.pop(gi, None) or matching.canonical(group)
+                values = (canon["name"], canon["norm"], canon["brand"], canon["weight_g"],
+                          canon["unit"], canon["category"], canon["barcode"], canon["fnorm"])
+                if number is None:
+                    cur = conn.execute(
+                        "INSERT INTO catalog_items (name, norm, brand, weight_g, unit, category,"
+                        " barcode, fnorm, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                        (*values, started, started))
+                    item_id = int(cur.lastrowid)
+                else:
+                    item_id = number
+                    kept += 1
+                numbers.append(item_id)
+                multi += int(len({row.chain for row, _, _ in group}) > 1)
+                if number is not None:
+                    yield item_id, *values
+
+        _executemany_batched(
+            conn, "INSERT INTO staged_items (id, name, norm, brand, weight_g, unit,"
+                  " category, barcode, fnorm) VALUES (?,?,?,?,?,?,?,?,?)", staged_rows())
+        _log_match_memory(say, "каноны подготовлены")
+        if kept:
             conn.execute(
                 "INSERT INTO catalog_items (id, name, norm, brand, weight_g, unit, category, barcode,"
                 " fnorm, created_at, updated_at)"
@@ -403,30 +465,28 @@ def match_all(progress: Callable[[str], None] | None = None) -> dict:
                 " OR catalog_items.category IS NOT s.category"
                 " OR catalog_items.barcode IS NOT s.barcode"
                 " OR catalog_items.fnorm IS NOT s.fnorm)", (started,))
-        if links_to_write:
-            with_prev = [
-                (prev, item_id, method, score, row_id)
-                for row_id, item_id, method, score, prev in links_to_write
-                if prev is not None and prev != item_id
-            ]
-            without_prev = [
-                (item_id, method, score, row_id)
-                for row_id, item_id, method, score, prev in links_to_write
-                if prev is None or prev == item_id
-            ]
-            if with_prev:
-                # Номер строки меняется — прежний остаётся в её памяти (спящий номер).
-                conn.executemany(
-                    "UPDATE chain_products SET prev_item_id=?, item_id=?, link_method=?,"
-                    " link_score=? WHERE id=?",
-                    with_prev,
-                )
-            if without_prev:
-                conn.executemany(
-                    "UPDATE chain_products SET item_id=?, link_method=?, link_score=?"
-                    " WHERE id=?",
-                    without_prev,
-                )
+        # Ссылки пишем только после того, как все их целевые номера существуют.
+        # Два прежних прохода (с предыдущим номером и без него) без общих списков:
+        # вычисляем изменения из снимка links и выдаём их пачками.
+        def changed_links(save_prev):
+            for group, item_id in zip(groups, numbers):
+                for row, method, score in group:
+                    was = links.get(row.id, (None, None, None))
+                    if was == (item_id, method, score):
+                        continue
+                    prev = was[0]
+                    has_prev = prev is not None and prev != item_id
+                    if has_prev != save_prev:
+                        continue
+                    values = (item_id, method, score, row.id)
+                    yield (prev, *values) if save_prev else values
+
+        _executemany_batched(conn, "UPDATE chain_products SET prev_item_id=?, item_id=?,"
+                                   " link_method=?, link_score=? WHERE id=?", changed_links(True))
+        _executemany_batched(conn, "UPDATE chain_products SET item_id=?, link_method=?,"
+                                   " link_score=? WHERE id=?", changed_links(False))
+        del changed_links, links
+        _log_match_memory(say, "связи записаны")
         # Номер, который снова жив, старой переадресацией никуда больше не ведёт.
         alive = [n for n in keep if n is not None]
         for i in range(0, len(alive), 500):
@@ -435,7 +495,7 @@ def match_all(progress: Callable[[str], None] | None = None) -> dict:
                          chunk)
         redirected = 0
         for old, gi in moved.items():
-            if old in late_set and not _same_item(before.get(old), canons[gi]):
+            if old in late_set and not _same_item(before.get(old), matching.canonical(groups[gi])):
                 continue        # строку переименовали в другой товар: к чужому номер не ведёт
             target = numbers[gi]
             # Прежние переадресации на слившийся номер ведут теперь сразу к живому.
@@ -445,24 +505,14 @@ def match_all(progress: Callable[[str], None] | None = None) -> dict:
                          " since=excluded.since", (old, target, started))
             redirected += 1
         conn.execute("UPDATE match_runs SET finished_at=?, items=?, multi=?, note=? WHERE id=?",
-                     (store.now(), len(groups), multi,
+                     (store.now(), item_count, multi,
                       f"{time.time() - t0:.1f} с; номеров сохранено {kept}, переадресовано {redirected}",
                       run_id))
         conn.commit()
-    say(f"единых товаров: {len(groups)}, известных нескольким сетям: {multi},"
+    say(f"единых товаров: {item_count}, известных нескольким сетям: {multi},"
         f" прежних номеров сохранено: {kept}")
-    # Словарь альтернативных названий — сразу после пересборки, а не в ней: он ложится
-    # на уже проставленные номера и сама пересборка его не стирает (name_variants не
-    # ссылается на catalog_items), поэтому словарь копится между пересборками.
-    # Не наполнился — сопоставление всё равно состоялось: пересборка уже записана, и
-    # словарь (подсказка поиску) не должен ронять ночной обход.
-    try:
-        variants = fill_name_variants(progress=say)
-    except Exception:  # noqa: BLE001
-        log.exception("словарь альтернативных названий не наполнился")
-        variants = {}
-    return {"products": len(products), "items": len(groups), "multi": multi,
-            "kept": kept, "moved": redirected, "variants": variants}
+    return {"products": product_count, "items": item_count, "multi": multi,
+            "kept": kept, "moved": redirected}
 
 
 # ---------- словарь альтернативных названий ----------
