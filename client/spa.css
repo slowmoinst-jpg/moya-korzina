@@ -3017,6 +3017,7 @@ a.cta {
   border-radius: 14px;
   color: var(--warn);
   overflow: hidden;
+  flex-shrink: 0;
 }
 
 .basket-plans { flex:none; padding:8px 12px; background:var(--card); border-block:1px solid var(--line); }
@@ -4004,6 +4005,10 @@ a.cta {
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+
+.ub-body > * {
+  flex-shrink: 0;
 }
 
 .spa-desk-shell .ub-body {
@@ -5330,6 +5335,13 @@ a.cta {
 
 .ub-search-inp::placeholder {
   color: var(--ink2);
+}
+
+.ub-search-inp::-webkit-search-cancel-button,
+.ub-search-inp::-webkit-search-decoration {
+  -webkit-appearance: none;
+  appearance: none;
+  display: none;
 }
 
 .ub-search-clr {

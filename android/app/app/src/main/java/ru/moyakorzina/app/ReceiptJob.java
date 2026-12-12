@@ -4,6 +4,7 @@ import android.app.job.JobParameters;
 import android.app.job.JobService;
 import android.os.Handler;
 import android.util.Base64;
+import android.util.Log;
 import android.webkit.*;
 import org.json.JSONObject;
 import java.io.ByteArrayOutputStream;
@@ -12,6 +13,9 @@ import java.nio.charset.StandardCharsets;
 import java.util.UUID;
 
 public final class ReceiptJob extends JobService {
+    private static final String TAG = "ReceiptJob";
+    private static volatile boolean activeJob = false;
+    static boolean isRunning() { return activeJob; }
     private final Handler handler = new Handler();
     private JobParameters job;
     private WebView web;
@@ -43,6 +47,7 @@ public final class ReceiptJob extends JobService {
         owner = ReceiptSync.prefs(this).getString("owner", "");
         if (owner.isEmpty()) return false;
         job = params;
+        activeJob = true;
         ReceiptSync.phase(this, owner, "running");
         started = android.os.SystemClock.elapsedRealtime();
         lastStep = 0; sampleMillis = 0; priorPosition = 0; samples = 0; advancedCursor = false;
@@ -68,14 +73,26 @@ public final class ReceiptJob extends JobService {
                     return false;
                 }
                 @Override public void onReceivedHttpError(WebView v, WebResourceRequest r, WebResourceResponse res) {
+                    if (r == null || !r.isForMainFrame()) return;
                     int status = res.getStatusCode();
                     if (job == params && ReceiptSync.official(r.getUrl().toString())
                             && (status == 401 || status == 403)) {
+                        Log.w(TAG, "FNS main-frame HTTP error " + status);
                         if (status == 401) expired(); else finish(false, "denied");
                     }
                 }
                 @Override public void onPageStarted(WebView v, String url, android.graphics.Bitmap icon) {
-                    if (job == params && (port != null || !ReceiptSync.official(url))) finish(false);
+                    if (job == params && !ReceiptSync.official(url)) finish(false);
+                    else if (job == params && port != null) {
+                        Log.w(TAG, "FNS page reloaded while reading, scheduling retry");
+                        finish(true, "waiting");
+                    }
+                }
+                @Override public boolean onRenderProcessGone(WebView v, RenderProcessGoneDetail detail) {
+                    Log.w(TAG, "FNS background WebView renderer gone, scheduling retry");
+                    if (job == params) finish(true, "waiting");
+                    else close();
+                    return true;
                 }
             });
             web.loadUrl(ReceiptSync.ORIGIN + "/");
@@ -220,11 +237,14 @@ public final class ReceiptJob extends JobService {
 
     @Override public boolean onStopJob(JobParameters params) {
         if (job != null && params.getJobId() == job.getJobId()) {
+            Log.w(TAG, "FNS job stopped by scheduler, queuing clean short retry");
             ReceiptSync.phase(this, owner, "waiting");
             report("waiting", true);
+            int nextId = params.getJobId() == ReceiptSync.FIRST ? ReceiptSync.NEXT : ReceiptSync.FIRST;
+            ReceiptSync.enqueueRetry(this, nextId, ReceiptSync.nextRetryDelayMs(this));
             close();
         }
-        return true;
+        return false;
     }
 
     private void finish(boolean retry) {
@@ -234,14 +254,23 @@ public final class ReceiptJob extends JobService {
     private void finish(boolean retry, String phase) {
         JobParameters current = job;
         if (current == null) return;
-        ReceiptSync.phase(this, owner, phase);
-        report(phase, true);
+        String storedOwner = owner;
+        String finalPhase = retry && ("retry".equals(phase) || "partial".equals(phase)) ? "waiting" : phase;
+        ReceiptSync.phase(this, storedOwner, finalPhase);
+        report(finalPhase, true);
         close();
-        jobFinished(current, retry);
+        if (retry && ReceiptSync.bound(this, storedOwner)) {
+            int nextId = current.getJobId() == ReceiptSync.FIRST ? ReceiptSync.NEXT : ReceiptSync.FIRST;
+            long delay = ReceiptSync.nextRetryDelayMs(this);
+            Log.i(TAG, "Scheduling FNS background retry in " + delay + "ms (reason=" + phase + ")");
+            ReceiptSync.enqueueRetry(this, nextId, delay);
+        }
+        jobFinished(current, false);
     }
 
     private void close() {
         job = null;
+        activeJob = false;
         handler.removeCallbacksAndMessages(null);
         if (port != null) { port.close(); port = null; }
         WebView view = web;

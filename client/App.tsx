@@ -12,7 +12,9 @@ import {
   loginDemo,
   logoutSession,
   pushSyncSnapshot,
+  repeatOtherReceipt,
   snapshotSyncBody,
+  type ReceiptSummary,
 } from './api';
 import { KorzinaBridge } from './device';
 import {
@@ -796,6 +798,11 @@ export const App: React.FC = () => {
     (order: OrderEntry) => {
       const lines = order.lines.filter((line) => line.repeatable && line.product_id !== null);
       if (!lines.length) return;
+      const qtyByProduct = new Map<number, number>();
+      for (const ln of lines) {
+        const pid = ln.product_id!;
+        qtyByProduct.set(pid, (qtyByProduct.get(pid) || 0) + (ln.qty || 1));
+      }
       commitWorkspace((prev) => {
         const id = prev.nextBasketId;
         const basket = {
@@ -804,10 +811,10 @@ export const App: React.FC = () => {
           created_at: new Date().toISOString().slice(0, 10),
           source: 'history' as const,
         };
-        const newItems = lines.map((ln) => ({
+        const newItems = Array.from(qtyByProduct.entries()).map(([product_id, qty]) => ({
           basket_id: id,
-          product_id: ln.product_id!,
-          qty: ln.qty,
+          product_id,
+          qty,
         }));
         return {
           ...prev,
@@ -823,6 +830,28 @@ export const App: React.FC = () => {
       navigate('basket');
     },
     [commitWorkspace, notify, navigate]
+  );
+
+  const handleRepeatOtherReceipt = useCallback(
+    async (receipt: ReceiptSummary) => {
+      try {
+        const res = await repeatOtherReceipt(receipt.key);
+        const nextSnap: WorkspaceSnapshot = {
+          ...res.snapshot,
+          lastBasketId: res.basketId,
+          repeated: { key: receipt.key, basket: res.basketId },
+        };
+        setWs(nextSnap);
+        saveCachedSnapshot(nextSnap);
+        setSyncDirty(nextSnap.phone, false);
+        setPickedPlace(null);
+        notify(`Чек из ${receipt.store} добавлен в корзину (${res.count} поз.)`);
+        navigate('basket');
+      } catch (err) {
+        notify(err instanceof Error ? err.message : 'Не удалось повторить чек');
+      }
+    },
+    [notify, navigate]
   );
 
   const handleSelectBasket = useCallback(
@@ -1141,6 +1170,7 @@ export const App: React.FC = () => {
           otherReceipts={ws.otherReceipts}
           repeatedKey={ws.repeated?.key ?? null}
           onRepeatOrder={handleRepeatOrder}
+          onRepeatOtherReceipt={handleRepeatOtherReceipt}
           onBack={() => navigate('basket')}
           onOpenSettings={() => navigate('settings')}
         />

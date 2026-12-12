@@ -464,7 +464,7 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
           if (snapshot.isDemo || rows.length === 0) {
             const seen = new Set(rows.map((r) => r.product.id));
             const local = localSearchProducts(snapshot, q).filter((r) => !seen.has(r.product.id));
-            rows = rankProducts([...rows, ...local], purchasedProducts(snapshot.history)).slice(0, 30);
+            rows = rankProducts([...rows, ...local], purchasedProducts(snapshot.history), undefined, q).slice(0, 30);
           }
         }
         if (current && request === searchRequestRef.current) setSearchResults(rows);
@@ -1049,7 +1049,16 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
               aria-expanded={warnOpen}
               aria-label={collectionNotice}
               title={collectionNotice}
-              onClick={() => setWarnOpen((v) => !v)}
+              onClick={() => {
+                setWarnOpen((v) => {
+                  const next = !v;
+                  if (next) {
+                    const scroller = document.querySelector('.ub-body');
+                    if (scroller) scroller.scrollTop = 0;
+                  }
+                  return next;
+                });
+              }}
             >
               <Icon name="alert" className="i ub-i-xs" />
               {warnBadgeCount > 0 && <span className="num">{warnBadgeCount}</span>}
@@ -1195,6 +1204,9 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
                             .filter(Boolean)
                             .join(' · ')}
                         </span>
+                        {store.action === 'store' && KorzinaBridge.available() && (
+                          <span>В магазине нажмите «Собрать».</span>
+                        )}
                       </span>
                     </span>
                     <button

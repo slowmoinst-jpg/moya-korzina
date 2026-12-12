@@ -459,3 +459,89 @@ def test_store_choice_survives_old_client_and_stale_login_state(spa_client):
     body["connections"]["dixy"]["disconnectSeen"] = fresh["connections"]["dixy"]["connectedAt"]
     assert client.post("/api/sync", json=body, headers=headers).status_code == 200
     assert not client.get("/api/sync", headers=headers).get_json()["snapshot"]["connections"]["dixy"]["connected"]
+
+
+def test_search_ranks_staples_above_derivatives_and_filters_connected_stores(spa_client, tmp_path, monkeypatch):
+    from app.catalog import refresh, store
+    from app.catalog.model import ChainProduct
+    from app import store_accounts
+
+    client, _ = spa_client
+    monkeypatch.setattr(store, "path", lambda: str(tmp_path / "relevance.db"))
+    store.init()
+    store.upsert_products("magnit", [
+        ChainProduct("101", "Молоко ультрапастеризованное 3,2% 1л", price=95, in_stock=True),
+        ChainProduct("102", "Молоко сгущенное цельное 7г", price=7, in_stock=True),
+        ChainProduct("103", "Хлопья овсяные Клубника с молоком 40г", price=25, in_stock=True),
+        ChainProduct("104", "Напиток кофейный Сгущенное молоко 3в1", price=21, in_stock=True),
+        ChainProduct("201", "Куриное яйцо С2 10шт", price=80, in_stock=True),
+        ChainProduct("202", "Яйца декоративные, 6 шт.", price=35, in_stock=True),
+        ChainProduct("203", "Шоколадное яйцо с сюрпризом 20г", price=40, in_stock=True),
+    ])
+    store.upsert_products("lenta", [
+        ChainProduct("301", "Молоко ЛЕНТА 2,5% 930мл", price=69, in_stock=True),
+    ])
+    refresh.match_all()
+
+    phone = "79995550199"
+    auth = client.post("/api/auth/login", json={"phone": phone}).get_json()
+    headers = {"Authorization": "Bearer " + auth["token"]}
+    users.open_workspace(phone)
+    try:
+        store_accounts.mark_connected("magnit", device=True)
+    finally:
+        users.deactivate()
+
+    milk = client.get("/api/search", query_string={"q": "Молоко"}, headers=headers).get_json()["results"]
+    milk_names = [r["product"]["name"] for r in milk]
+    assert milk_names[0] == "Молоко ультрапастеризованное 3,2% 1л"
+    assert "Молоко ЛЕНТА 2,5% 930мл" not in milk_names
+
+    eggs = client.get("/api/search", query_string={"q": "Яйца"}, headers=headers).get_json()["results"]
+    egg_names = [r["product"]["name"] for r in eggs]
+    assert egg_names[0] == "Куриное яйцо С2 10шт"
+
+
+def test_repeat_other_store_receipt_builds_grocery_basket(spa_client):
+    from app.importers.bundle import import_bundle
+
+    client, _ = spa_client
+    phone = "79995550198"
+    auth = client.post("/api/auth/login", json={"phone": phone}).get_json()
+    headers = {"Authorization": "Bearer " + auth["token"]}
+    bundle = json.dumps({
+        "source": "lkdr",
+        "receipts": [{
+            "key": "fiscal:1:2:3",
+            "date": "2026-12-06",
+            "store": 'ООО "О`КЕЙ"',
+            "total": 300.0,
+            "fiscalData": {
+                "dateTime": "06.12.2026 12:00",
+                "retailPlace": 'ООО "О`КЕЙ"',
+                "totalSum": 30000,
+                "items": [
+                    {"name": "Пакет ЛЕНТА 12кг", "quantity": 1, "price": 1300, "sum": 1300},
+                    {"name": "Йогурт TEOS Греческий 250г", "quantity": 1, "price": 9500, "sum": 9500},
+                    {"name": "Йогурт TEOS Греческий 250г", "quantity": 1, "price": 9500, "sum": 9500},
+                    {"name": "Сыр Бри 100г", "quantity": 1, "price": 18000, "sum": 18000},
+                ],
+            },
+        }],
+    })
+    users.open_workspace(phone)
+    try:
+        import_bundle(bundle)
+    finally:
+        users.deactivate()
+
+    resp = client.post("/api/receipts/other/repeat", json={"key": "fiscal:1:2:3"}, headers=headers)
+    assert resp.status_code == 200
+    data = resp.get_json()
+    assert data["ok"] is True
+    assert data["count"] == 2
+    bid = str(data["basketId"])
+    snap = data["snapshot"]
+    by_id = {p["id"]: p["name"] for p in snap["products"]}
+    items = {by_id[it["product_id"]]: it["qty"] for it in snap["basketItems"][bid]}
+    assert items == {"Йогурт TEOS Греческий 250г": 2.0, "Сыр Бри 100г": 1.0}

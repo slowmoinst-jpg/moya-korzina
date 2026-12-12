@@ -39,8 +39,11 @@ final class ReceiptSync {
     // Inspect only top-level UI shown by the cabinet. An empty signed-in list is a valid account.
     static final String SCREEN = "(() => {const visible=e=>e.getClientRects().length>0;"
         + "const inputs=[...document.querySelectorAll('input')].filter(visible);"
-        + "if(inputs.some(e=>e.type==='tel'||e.autocomplete==='one-time-code'||/номер телефона/i.test(e.placeholder)))return 'login';"
-        + "if(inputs.some(e=>/поиск по продавцу/i.test(e.placeholder))"
+        + "if(inputs.some(e=>e.type==='tel'||e.autocomplete==='one-time-code'||/номер телефона/i.test(e.placeholder||'')))return 'login';"
+        + "const body=(document.body?document.body.innerText:'').toLowerCase().replace(/ё/g,'е');"
+        + "if(inputs.some(e=>e.type==='email'||/почт|e-?mail/i.test(e.placeholder||''))"
+        + "||/подтвердите.{0,40}почт|подтверждение.{0,40}почт|подтвердить.{0,30}e-?mail|письмо.{0,40}почт|перейдите по ссылке.{0,40}почт/i.test(body))return 'email';"
+        + "if(inputs.some(e=>/поиск по продавцу/i.test(e.placeholder||''))"
         + "||[...document.querySelectorAll('div,span')].some(e=>!e.childElementCount&&visible(e)&&/^ИНН\\s+\\d{10,12}$/.test(e.textContent.trim())))return 'receipts';"
         + "return '';})()";
 
@@ -88,7 +91,7 @@ final class ReceiptSync {
     static void progress(Context c, String owner, int position, int total, long average) {
         if (!bound(c, owner)) return;
         SharedPreferences.Editor edit = prefs(c).edit().putString("phase", "running").putLong("attempt", System.currentTimeMillis()).putInt("position", position).putInt("total", total)
-            .putLong("advanced", System.currentTimeMillis());
+            .putLong("advanced", System.currentTimeMillis()).putInt("retryCount", 0);
         if (average > 0) edit.putLong("millisPerReceipt", average);
         edit.apply();
     }
@@ -107,7 +110,15 @@ final class ReceiptSync {
         JobScheduler jobs = c.getSystemService(JobScheduler.class);
         if (!prefs(c).getBoolean("archiveJob", false) || jobs.getPendingJob(PERIODIC) == null) {
             schedule(c);
-        } else if (System.currentTimeMillis() - prefs(c).getLong("attempt", 0) >= 60 * 60_000L
+            return;
+        }
+        String phase = prefs(c).getString("phase", "waiting");
+        long sinceAttempt = System.currentTimeMillis() - prefs(c).getLong("attempt", 0);
+        if (ReceiptJob.isRunning()) return;
+        if (!"done".equals(phase) && !"denied".equals(phase) && sinceAttempt >= 90_000L) {
+            prefs(c).edit().putInt("retryCount", 0).apply();
+            enqueue(c, FIRST);
+        } else if ("done".equals(phase) && sinceAttempt >= 60 * 60_000L
                 && jobs.getPendingJob(FIRST) == null && jobs.getPendingJob(NEXT) == null) {
             enqueue(c, FIRST);
         }
@@ -115,7 +126,7 @@ final class ReceiptSync {
 
     static void connect(Context c, String owner, boolean isolated) {
         SharedPreferences.Editor edit = prefs(c).edit().putString("owner", owner)
-            .putString("phase", "waiting").remove("checked").remove("updated").remove("storedCount")
+            .putString("phase", "waiting").putInt("retryCount", 0).remove("checked").remove("updated").remove("storedCount")
             .remove("position").remove("total").remove("advanced").remove("millisPerReceipt");
         if (!isolated) edit.putString("legacyOwner", owner);
         edit.apply();
@@ -133,9 +144,23 @@ final class ReceiptSync {
     }
 
     static int enqueue(Context c, int id) {
+        return enqueueRetry(c, id, 0);
+    }
+
+    static int enqueueRetry(Context c, int id, long delayMs) {
+        long minLatency = Math.max(0, delayMs);
+        long deadline = minLatency + (minLatency == 0 ? 1500L : 30_000L);
         return c.getSystemService(JobScheduler.class).schedule(new JobInfo.Builder(id, new ComponentName(c, ReceiptJob.class))
             .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY).setPersisted(true)
-            .setMinimumLatency(0).setOverrideDeadline(1500).build());
+            .setBackoffCriteria(15_000L, JobInfo.BACKOFF_POLICY_LINEAR)
+            .setMinimumLatency(minLatency).setOverrideDeadline(deadline).build());
+    }
+
+    static long nextRetryDelayMs(Context c) {
+        int count = prefs(c).getInt("retryCount", 0);
+        prefs(c).edit().putInt("retryCount", Math.min(count + 1, 10)).apply();
+        long[] steps = {15_000L, 30_000L, 60_000L, 120_000L, 180_000L};
+        return steps[Math.min(count, steps.length - 1)];
     }
 
     static void logout(Context c) {

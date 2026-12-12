@@ -477,13 +477,20 @@ export function localSearchProducts(ws: WorkspaceSnapshot, query: string, limit 
   const q = normalize(query.trim());
   if (q.length < 2) return [];
   const tokens = q.split(/\s+/).filter(Boolean);
+  const connected = Object.entries(ws.connections || {})
+    .filter(([, conn]) => Boolean(conn?.connected))
+    .map(([code]) => code);
   const out: SearchResultItem[] = [];
   for (const p of ws.products) {
     if (!p.active) continue;
     const hay = normalize(`${p.title || ''} ${p.name} ${p.brand || ''}`);
     if (!tokens.every((t) => hay.includes(t)) && normalize(p.category || '') !== q) continue;
-    const prices = ws.prices[String(p.id)] || {};
+    const rawPrices = ws.prices[String(p.id)] || {};
+    const prices = connected.length > 0
+      ? Object.fromEntries(Object.entries(rawPrices).filter(([code]) => connected.includes(code)))
+      : rawPrices;
     const chainsCount = Object.values(prices).filter(p => p.in_stock && p.price > 0).length;
+    if (connected.length > 0 && Object.keys(rawPrices).length > 0 && chainsCount === 0) continue;
     const parts: string[] = [];
     if (p.weight_g) parts.push(`${Math.round(p.weight_g)} г`);
     else parts.push(p.unit === 'kg' ? 'на вес' : 'шт');
@@ -496,7 +503,7 @@ export function localSearchProducts(ws: WorkspaceSnapshot, query: string, limit 
       small: parts.join(' · '),
     });
   }
-  return rankProducts(out, purchasedProducts(ws.history)).slice(0, limit);
+  return rankProducts(out, purchasedProducts(ws.history), undefined, query).slice(0, limit);
 }
 
 export interface StorePartMeta {

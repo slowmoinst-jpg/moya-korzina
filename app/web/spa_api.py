@@ -889,17 +889,72 @@ def _bought_ids() -> tuple[set[int], set[int]]:
             {int(r["master_id"]) for r in rows if r["master_id"]})
 
 
-def _search_order(item: dict, chain: str | None) -> tuple:
-    prices = [p for code, p in item["prices"].items() if not chain or code == chain]
+_MILK_DERIVATIVE_RE = re.compile(
+    r"сгущен|кокосов|соев|овсян|миндал|рисов|гречнев|фундуч|бананов|коктейл|сухое|\bсух\."
+    r"|какао|кофейн|\bкофе\b|хлопь|батончик|сырок|творож|печень|вафл|конфет|шоколад"
+    r"|морожен|крем|гель|мыло|лосьон|шампун|стирк|молочк"
+)
+_EGG_DERIVATIVE_RE = re.compile(
+    r"декорат|шоколад|сюрприз|пасхальн|мармелад|сладк|подар|короб|глазур|игруш"
+    r"|подставк|краск|наклейк|конфет|желе|киндер|kinder|термоэтикетк|окраш"
+)
+_PREPOSITION_BEFORE_RE = r"(?:^|\s)(?:с|со|из|под|для|в|вкусом)\s+"
+
+
+def _search_relevance(query: str, name: str, category: str | None = None) -> int:
+    """Ступень релевантности названия к запросу (0 — сам продукт, 1 — рядом с началом,
+    2 — производный/добавка/второстепенное вхождение, 3 — сувенир/сладость/непродукт)."""
+    q_low = query.casefold().replace("ё", "е")
+    n_low = (name or "").casefold().replace("ё", "е")
+    q_words = re.findall(r"[0-9a-zа-я]+", q_low)
+    n_words = re.findall(r"[0-9a-zа-я]+", n_low)
+    if not q_words or not n_words:
+        return 0
+    first = q_words[0]
+
+    is_milk_q = any(w.startswith("молок") for w in q_words)
+    is_egg_q = any(w in ("яйцо", "яйца") or w.startswith("яйц") for w in q_words)
+
+    if is_egg_q and not _EGG_DERIVATIVE_RE.search(q_low) and _EGG_DERIVATIVE_RE.search(n_low):
+        return 3
+    if is_milk_q and not _MILK_DERIVATIVE_RE.search(q_low) and _MILK_DERIVATIVE_RE.search(n_low):
+        return 2
+
+    # «Куриное яйцо …» / «Яйцо куриное …» — прямой хит для запроса «яйца» / «яйцо».
+    if is_egg_q:
+        if n_words[0] in ("яйцо", "яйца") or (len(n_words) >= 2 and n_words[0].startswith("курин") and n_words[1] in ("яйцо", "яйца")):
+            return 0
+        if any(w in ("яйцо", "яйца") for w in n_words[:3]) and not re.search(_PREPOSITION_BEFORE_RE + r"яйц", n_low):
+            return 1
+        return 2
+
+    # Если главное слово запроса встречается только после предлога («с молоком», «под яйцо», «в бачок омывателя») — это не сам товар.
+    first_esc = re.escape(first)
+    if re.search(_PREPOSITION_BEFORE_RE + first_esc, n_low) and not n_words[0].startswith(first):
+        return 2
+
+    if n_words[0] == first or n_words[0].startswith(first):
+        return 0
+    if any(w == first or w.startswith(first) for w in n_words[:2]):
+        return 1
+    return 2
+
+
+def _search_order(item: dict, chain: str | None, query: str = "", chains: set[str] | None = None) -> tuple:
+    allowed = {chain} if chain else chains
+    prices = [p for code, p in item["prices"].items() if not allowed or code in allowed]
     minimum = min((p["price"] for p in prices if p["price"] > 0
                    and (not item["available"] or p["in_stock"])), default=float("inf"))
-    return not item["product"]["previouslyBought"], not item["available"], minimum
+    rel = _search_relevance(query, item["product"].get("name") or "", item["product"].get("category"))
+    return not item["product"]["previouslyBought"], not item["available"], rel, minimum
 
 
-def _search_products(query: str, limit: int = 30, chain: str | None = None) -> list[dict]:
+def _search_products(query: str, limit: int = 30, chain: str | None = None,
+                     chains: set[str] | None = None) -> list[dict]:
     q = " ".join((query or "").split())
     if len(q) < 2:
         return []
+    allowed_chains: set[str] | None = {chain} if chain else (set(chains) if chains else None)
     def normalized(s: str) -> str:
         s = re.sub(r"\bяйцо\b", "яйца", s.casefold())
         return re.sub(r"\bc([012])\b", r"с\1", s)
@@ -922,8 +977,16 @@ def _search_products(query: str, limit: int = 30, chain: str | None = None) -> l
     for p in own_hits:
         if p.id is None:
             continue
-        p_prices = {code: price for code, price in prices_map.get(str(int(p.id)), {}).items()
-                    if price.get("source") != "fallback"}
+        raw_prices = {code: price for code, price in prices_map.get(str(int(p.id)), {}).items()
+                      if price.get("source") != "fallback"}
+        if allowed_chains:
+            p_prices = {code: price for code, price in raw_prices.items() if code in allowed_chains}
+            # Личный товар без цен вообще (только что добавлен/из чека) оставляем;
+            # если цены есть только в неподключённых сетях — скрываем.
+            if raw_prices and not any(s.get("in_stock") and s.get("price", 0) > 0 for s in p_prices.values()):
+                continue
+        else:
+            p_prices = raw_prices
         chains_n = sum(bool(s["in_stock"] and s["price"] > 0) for s in p_prices.values())
         small_parts = [x for x in ("кг" if p.unit == "kg" else "шт", p.brand or "") if x]
         if chain and not (p_prices.get(chain, {}).get("in_stock") and p_prices[chain]["price"] > 0):
@@ -948,7 +1011,7 @@ def _search_products(query: str, limit: int = 30, chain: str | None = None) -> l
                 },
                 "prices": p_prices,
                 "chainsCount": chains_n,
-                "available": any(v["in_stock"] for k, v in p_prices.items() if not chain or k == chain),
+                "available": any(v["in_stock"] for k, v in p_prices.items() if not allowed_chains or k in allowed_chains),
                 "small": " · ".join(small_parts),
             }
         )
@@ -971,8 +1034,15 @@ def _search_products(query: str, limit: int = 30, chain: str | None = None) -> l
                     if mid not in personal_ids or pid in bought_ids:
                         personal_ids[mid] = pid
                 bought_masters = {canonical(mid) for mid in bought_masters}
-                hits = catalog_store.search_items(q, limit=limit * 2, conn=conn, by_name=True,
-                                                  chain=chain, purchased=bought_masters)
+                hits = catalog_store.search_items(
+                    q,
+                    limit=max(limit * 4, 120),
+                    conn=conn,
+                    by_name=True,
+                    chain=chain,
+                    chains=allowed_chains if not chain else None,
+                    purchased=bought_masters,
+                )
                 candidate_hits = []
                 for h in hits:
                     item_id = int(h.get("id") or 0)
@@ -991,6 +1061,8 @@ def _search_products(query: str, limit: int = 30, chain: str | None = None) -> l
                         if not photo_url:
                             photo_url = _thumbnail_url(r.get("photo_digest"))
                         store_code = str(r.get("chain") or "").strip().lower()
+                        if allowed_chains and store_code not in allowed_chains:
+                            continue
                         price_val = r.get("price")
                         if not store_code or price_val is None:
                             continue
@@ -1018,6 +1090,8 @@ def _search_products(query: str, limit: int = 30, chain: str | None = None) -> l
                         }
                     if chain and not cat_prices.get(chain, {}).get("in_stock"):
                         continue
+                    if allowed_chains and not any(s.get("in_stock") for s in cat_prices.values()):
+                        continue
                     chains_n = sum(bool(s["in_stock"]) for s in cat_prices.values())
                     unit = "kg" if h.get("unit") == "kg" else "pcs"
                     small_parts = [x for x in ("кг" if unit == "kg" else "шт", h.get("brand") or "") if x]
@@ -1026,7 +1100,7 @@ def _search_products(query: str, limit: int = 30, chain: str | None = None) -> l
                     else:
                         small_parts.append("цена не подтверждена")
                     pid = personal_ids.get(item_id, -item_id)
-                    scoped = [r for r in rows if not chain or r["chain"] == chain]
+                    scoped = [r for r in rows if not allowed_chains or r["chain"] in allowed_chains]
                     pending_details[pid] = [(r["chain"], r["sku"]) for r in scoped
                         if r["chain"] in ("lenta", "vkusvill") and not r.get("detail_requested_at")
                         and (not r.get("price") or (r["chain"] == "lenta" and r.get("in_stock") is None))]
@@ -1052,7 +1126,7 @@ def _search_products(query: str, limit: int = 30, chain: str | None = None) -> l
                             },
                             "prices": cat_prices,
                             "chainsCount": chains_n,
-                            "available": any(r.get("in_stock") and (not chain or r["chain"] == chain)
+                            "available": any(r.get("in_stock") and (not allowed_chains or r["chain"] in allowed_chains)
                                              for r in rows),
                             "small": " · ".join(small_parts),
                         }
@@ -1062,7 +1136,7 @@ def _search_products(query: str, limit: int = 30, chain: str | None = None) -> l
         except Exception:  # noqa: BLE001 — отсутствие catalog.db не ломает поиск
             pass
 
-    results.sort(key=lambda item: _search_order(item, chain))
+    results.sort(key=lambda item: _search_order(item, chain, q, allowed_chains))
     visible: list[dict] = []
     names: set[str] = set()
     ids: set[int] = set()
@@ -1404,7 +1478,14 @@ def register_routes(bp: Blueprint) -> None:
             return _json({"ok": False, "error": "Требуется вход"}, 401)
         users.open_workspace(phone)
         q = (request.args.get("q") or "").strip()
-        return _json({"ok": True, "results": _search_products(q, limit=30, chain=request.args.get("store") or None)})
+        store_arg = request.args.get("store") or None
+        scope_arg = (request.args.get("scope") or "").strip().lower()
+        connected_chains: set[str] | None = None
+        if not store_arg and scope_arg != "all":
+            active = {c.store_code for c in store_accounts.connections() if c.connected}
+            if active:
+                connected_chains = active
+        return _json({"ok": True, "results": _search_products(q, limit=30, chain=store_arg, chains=connected_chains)})
 
     @bp.get("/catalog/images/<digest>.webp")
     def spa_thumbnail(digest: str):
@@ -1577,6 +1658,108 @@ def register_routes(bp: Blueprint) -> None:
         page = repo.other_store_receipts(limit=25, offset=offset)
         return _json({"ok": True, "receipts": [
             {k: r[k] for k in ("key", "date", "store", "total")} for r in page]})
+
+    @bp.post("/receipts/other/repeat")
+    def spa_repeat_other_receipt():
+        phone = current_spa_phone()
+        if not phone:
+            return _json({"ok": False, "error": "Требуется вход"}, 401)
+        if phone == users.DEMO:
+            return _json({"ok": False, "error": auth.DEMO_READ_ONLY}, 403)
+        users.open_workspace(phone)
+        body = request.get_json(silent=True) or {}
+        key = str(body.get("key") or "").strip()
+        if not key:
+            return _json({"ok": False, "error": "Не указан чек"}, 400)
+        lines = repo.other_receipt_lines(key)
+        if not lines:
+            return _json({"ok": False, "error": "Состав чека не найден"}, 404)
+        meta_rows = db.query("SELECT store, date FROM receipts WHERE key=?", (key,))
+        meta = meta_rows[0] if meta_rows else None
+        store_name = str((meta["store"] if meta else None) or "Чек").strip()
+        day = str((meta["date"] if meta else None) or "")[:10]
+
+        grouped: dict[str, tuple[str, float]] = {}
+        for ln in lines:
+            raw_name = str(ln.get("name") or "").strip()
+            if (
+                not raw_name
+                or re.match(r"^пакет(?:\s|$|-)", raw_name.casefold())
+                or nonfood.is_service_name(raw_name)
+                or not nonfood.is_receipt_product(raw_name)
+            ):
+                continue
+            try:
+                qty = float(ln.get("quantity") or 1)
+            except (TypeError, ValueError):
+                qty = 1.0
+            if qty <= 0:
+                qty = 1.0
+            norm_k = raw_name.casefold()
+            if norm_k in grouped:
+                grouped[norm_k] = (grouped[norm_k][0], grouped[norm_k][1] + qty)
+            else:
+                grouped[norm_k] = (raw_name, qty)
+        if not grouped:
+            return _json({"ok": False, "error": "В этом чеке нет продуктовых позиций для повтора"}, 400)
+
+        stores = repo.list_stores()
+        store_by_code = {s.code: int(s.id) for s in stores if s.id is not None}
+        from app.catalog import store as catalog_store
+
+        basket_items: dict[int, float] = {}
+        cat_conn = None
+        try:
+            cat_conn = catalog_store.connect()
+        except Exception:  # noqa: BLE001
+            cat_conn = None
+        try:
+            for raw_name, qty in grouped.values():
+                pid: int | None = None
+                existing = repo.find_product_by_name(raw_name)
+                if existing and existing.id is not None:
+                    if not existing.active:
+                        existing.active = True
+                        repo.upsert_product(existing)
+                    pid = int(existing.id)
+                elif cat_conn is not None:
+                    try:
+                        hits = catalog_store.search_items(raw_name, limit=1, conn=cat_conn, by_name=True)
+                    except Exception:  # noqa: BLE001
+                        hits = []
+                    if hits and hits[0].get("id"):
+                        pid = _materialize_catalog_product(
+                            int(hits[0]["id"]),
+                            {"name": hits[0].get("name") or raw_name},
+                            store_by_code,
+                        )
+                if pid is None:
+                    is_weight = (qty % 1 != 0) or bool(re.search(r"\bвес\b|\bкг\b", raw_name.casefold()))
+                    pid = repo.upsert_product(
+                        Product(
+                            id=None,
+                            name=raw_name,
+                            unit="kg" if is_weight else "pcs",
+                            active=True,
+                        )
+                    )
+                basket_items[pid] = basket_items.get(pid, 0.0) + qty
+        finally:
+            if cat_conn is not None:
+                cat_conn.close()
+
+        day_label = ".".join(reversed(day.split("-"))) if "-" in day else day
+        basket_name = f"{store_name} · {day_label}" if day_label else store_name
+        bid = repo.create_basket(basket_name, source="history")
+        for pid, qty in basket_items.items():
+            repo.set_basket_item(bid, pid, qty)
+        repo.set_setting("last_basket_id", str(bid))
+        return _json({
+            "ok": True,
+            "basketId": int(bid),
+            "count": len(basket_items),
+            "snapshot": serialize_workspace(phone),
+        })
 
     @bp.post("/receipts/needed")
     def spa_receipts_needed():

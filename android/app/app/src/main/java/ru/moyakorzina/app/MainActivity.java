@@ -1241,6 +1241,7 @@ public class MainActivity extends Activity {
     /** Сколько раз «Войти» на сайте сети нажато за человека в этот вход (не больше LOGIN_TAPS). */
     private int loginTaps = 0;
     private final Runnable loginWatch = this::checkLogin;
+    private final Runnable loginAutoFinish = this::finishLogin;
     private boolean recording = false;
     // volatile: читает его и мост, а он живёт на своём потоке (JavaBridge).
     private volatile int currentChain = -1;
@@ -1694,13 +1695,13 @@ public class MainActivity extends Activity {
         cartBtn.setOnClickListener(v -> toggleCart());
         row.addView(cartBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.1f));
 
-        // Только в режиме входа (1.26): «Я вошёл», после входа «Готово». Прочие кнопки тогда спрятаны.
+        // Только в режиме входа: «Проверить вход» запускает реальную проверку сессии (без слепого сохранения).
         loginDoneBtn = new Button(this);
         loginDoneBtn.setTextSize(14f);
         loginDoneBtn.setVisibility(View.GONE);
         loginDoneBtn.setOnClickListener(v -> {
             if (loginSaved) finishLogin();
-            else loginFound();
+            else verifyLoginNow();
         });
         row.addView(loginDoneBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 2f));
 
@@ -1815,6 +1816,9 @@ public class MainActivity extends Activity {
                 } else if (cartRun == null && !loginMode) {
                     // Во время сборки строку состояния ведёт она: «кладу 3 из 9», при входе — checkLogin.
                     say(CHAINS[currentChain][0] + " — " + shortenUrl(url), false);
+                } else if (loginMode && !loginSaved) {
+                    handler.removeCallbacks(loginWatch);
+                    handler.postDelayed(loginWatch, 350);
                 }
             }
 
@@ -1928,6 +1932,10 @@ public class MainActivity extends Activity {
     }
 
     private void openChain(int idx, String linesJson) {
+        openChain(idx, linesJson, CHAINS[idx][2]);
+    }
+
+    private void openChain(int idx, String linesJson, String startUrl) {
         currentChain = idx;
         chainLinesOverride = linesJson;
         stopRecording();
@@ -1935,17 +1943,23 @@ public class MainActivity extends Activity {
         chainPanel.setVisibility(View.VISIBLE);
         setChainButtons(true);
         say(Sign.GOING, "", CHAINS[idx][0], "Открываю " + CHAINS[idx][0]);
-        web.loadUrl(CHAINS[idx][2]);
+        web.loadUrl(startUrl);
     }
 
-    /** Окно сети ради входа (1.26): строка-подсказка, «Войти» жмём за человека, вход ловит checkLogin. */
+    /** Окно сети ради входа: открываем сразу страницу входа/телефона, вход подтверждаем автоматически. */
     private void openLogin(int idx) {
-        openChain(idx, null);
-        for (String[] p : LOGIN_PAGES) if (p[0].equals(CHAINS[idx][1])) web.loadUrl(p[1]);
+        String startUrl = CHAINS[idx][2];
+        for (String[] p : LOGIN_PAGES) {
+            if (p[0].equals(CHAINS[idx][1])) {
+                startUrl = p[1];
+                break;
+            }
+        }
+        openChain(idx, null, startUrl);
         loginMode = true;
         showLoginPanel(true);
-        say(Sign.ACT, "", "Войдите своим номером телефона");
-        handler.postDelayed(loginWatch, LOGIN_CHECK_MS);
+        say(Sign.ACT, "", "Войдите по номеру телефона — вернёмся автоматически");
+        handler.postDelayed(loginWatch, 800);
     }
 
     /**
@@ -2020,9 +2034,9 @@ public class MainActivity extends Activity {
         cartBtn.setEnabled(on);
     }
 
-    /** Панель режима входа: «←» и «Я вошёл»; прочие кнопки сети спрятаны. */
+    /** Панель режима входа: «← В приложение» и «Проверить вход»; прочие кнопки сети спрятаны. */
     private void showLoginPanel(boolean on) {
-        chainBackBtn.setText(on ? "В приложение" : "←");
+        chainBackBtn.setText(on ? "← В приложение" : "←");
         int rest = on ? View.GONE : View.VISIBLE;
         saveLoginBtn.setVisibility(rest);
         saveOffersBtn.setVisibility(rest);
@@ -2030,7 +2044,7 @@ public class MainActivity extends Activity {
         readBtn.setVisibility(rest);
         cartBtn.setVisibility(rest);
         loginDoneBtn.setVisibility(on ? View.VISIBLE : View.GONE);
-        loginDoneBtn.setText("Я вошёл");
+        loginDoneBtn.setText("Проверить вход");
         loginDoneBtn.setBackgroundTintList(null);
         chainStatus.setTextSize(on ? 15f : 13f);
         chainPanel.setBackgroundColor(0xF2F5F5F5);
@@ -2038,6 +2052,7 @@ public class MainActivity extends Activity {
 
     private void stopLogin() {
         handler.removeCallbacks(loginWatch);
+        handler.removeCallbacks(loginAutoFinish);
         loginMode = false;
         loginSaved = false;
         loginTaps = 0;
@@ -8292,49 +8307,104 @@ public class MainActivity extends Activity {
         }
     }
 
-    // ── Режим входа (1.26): «Войти» за человека, вход узнаём сами, «Готово» ──
-    private static final long LOGIN_CHECK_MS = 2000;
-    private static final int LOGIN_TAPS = 4;
-    private static final String LOGIN_DONE_TEXT = "✓ Вход сохранён — можно возвращаться";
+    // ── Режим входа: открываем ввод телефона, проверяем реальный вход и возвращаем автоматически ──
+    private static final long LOGIN_CHECK_MS = 1800;
+    private static final long LOGIN_AUTO_RETURN_MS = 900;
+    private static final int LOGIN_TAPS = 12;
+    private static final String LOGIN_DONE_TEXT = "✓ Вход выполнен — возвращаемся в приложение";
 
     /**
-     * Кука, которую сеть ставит только вошедшему (signals.AUTH_COOKIE на сервере). Имя
-     * известно достоверно лишь у Магнита (замер 17.09.2026); у остальных сетей вход
-     * узнаём по словам страницы — LOGIN_STATE_JS.
+     * Куки, которые сеть ставит только реально авторизованному пользователю.
+     * Гостевые куки (session Перекрёстка, metro_user_id METRO и т.п.) сюда не входят.
      */
-    private static final String[][] LOGIN_COOKIES = {{"magnit", "mg_at"}};
+    private static final String[][] LOGIN_COOKIES = {
+        {"magnit", "mg_at"},
+        {"pyaterochka", "server_token"}
+    };
 
-    /** Сети без «Войти» на главной: вход открываем сразу с этой страницы (замер 09.11.2026). */
-    private static final String[][] LOGIN_PAGES = {{"samokat", "https://samokat.ru/profile"}};
+    /** Сети с прямой страницей входа/кабинета — открываем её сразу вместо главной. */
+    private static final String[][] LOGIN_PAGES = {
+        {"samokat", "https://samokat.ru/profile"},
+        {"vkusvill", "https://vkusvill.ru/personal/"},
+        {"fixprice", "https://fix-price.com/personal/"}
+    };
 
     /**
-     * Что страница говорит о входе: in — вошёл, out — гость, vpn и check — стена сети.
-     * Слова те же, что у сервера (app/shopbrowser/signals.py: STRONG_IN, ANONYMOUS, CHECK,
-     * BLOCKED), и смотрим туда же — начало и конец текста, где шапка и нижняя панель.
-     * Строже сервера в одном: «мои заказы» рядом с «войти» — меню гостя, а не вход;
-     * не узнали вход — у человека остаётся «Я вошёл».
+     * Проверка реального статуса входа для конкретной сети:
+     * in — подтверждённый вход, out — гость, form — открыта форма ввода телефона/кода,
+     * vpn/check — блокировка или проверка браузера, '' — страница ещё грузится.
+     * Для Самоката, Магнита, Пятёрочки, Перекрёстка и Впрок проверяются реальные токены/сессия,
+     * чтобы гостевые куки или текст меню никогда не принимались за вход.
      */
-    private static final String LOGIN_STATE_JS = "(function(){" +
-        "var w=(document.body?document.body.innerText:'').toLowerCase().replace(/ё/g,'е');" +
-        "var t=w.length<=3000?w:w.slice(0,1800)+' … '+w.slice(-1200);" +
-        "if(!t.trim()) return '';" +
-        "if(/выключите vpn|включите vpn|отключите vpn|включен vpn|не удалось загрузить сайт|" +
-        "доступ к сайту[\\s\\S]{0,40}запрещ|403 error forbidden|не удалось открыть веб-страницу|" +
-        "net::err_/.test(t)) return 'vpn';" +
-        "if(/я не робот|подтвердите, что вы|проверка браузера|пройдите проверку|" +
-        "разверните картинку|а не с ботом/.test(t)) return 'check';" +
-        "var inside=/выйти|выход из аккаунта|здравствуйте,|мои заказы|мои покупки|мои купоны|" +
-        "мой профиль|мои бонусы/.test(t);" +
-        "var guest=/войти|вход в личный|зарегистрироваться|регистрация/.test(t);" +
-        "return inside&&!guest?'in':guest?'out':'';})()";
+    private static String loginStateJs(String chain) {
+        return "(function(chain){" +
+            "var w=(document.body?document.body.innerText:'').toLowerCase().replace(/ё/g,'е');" +
+            "var head=w.length<=5000?w:w.slice(0,3000)+' … '+w.slice(-2000);" +
+            "var nav='';" +
+            "var ns=document.querySelectorAll('header,nav,[role=navigation]');" +
+            "for(var ni=0;ni<ns.length;ni++){nav+=' '+(ns[ni].innerText||'').toLowerCase().replace(/ё/g,'е');}" +
+            "var t=head+' '+nav;" +
+            "if(!t.trim()) return '';" +
+            "if(/выключите vpn|включите vpn|отключите vpn|включен vpn|не удалось загрузить сайт|" +
+            "доступ к сайту[\\s\\S]{0,40}запрещ|403 error forbidden|не удалось открыть веб-страницу|" +
+            "net::err_/.test(t)) return 'vpn';" +
+            "if(/я не робот|подтвердите, что вы|проверка браузера|пройдите проверку|" +
+            "разверните картинку|а не с ботом/.test(t)) return 'check';" +
+            "var inside=/выйти|выход из аккаунта|выход из учетной|здравствуйте,|мои заказы|мои покупки|мои купоны|" +
+            "мой профиль|мои бонусы|карта магнит плюс/.test(t);" +
+            "var guest=/войти|вход в личный|зарегистрироваться|регистрация|вход или регистрация/.test(t);" +
+            "var hasForm=false;" +
+            "var f=document.querySelectorAll('input');" +
+            "for(var j=0;j<f.length;j++){var x=f[j],q=x.getBoundingClientRect();" +
+            "if(q.width<1||q.height<1) continue;" +
+            "var m=(x.getAttribute('inputmode')||'')+' '+(x.getAttribute('autocomplete')||'');" +
+            "var n=(x.placeholder||'')+' '+(x.name||'')+' '+(x.id||'')+' '+(x.getAttribute('aria-label')||'');" +
+            "if(x.type==='tel'||x.type==='password'||/\\btel\\b|one-time-code/.test(m)||/phone|телефон|смс|sms|код/i.test(n)){hasForm=true;break;}}" +
+            "if(chain==='magnit'){" +
+            "try{if(localStorage.getItem('au_atid')||localStorage.getItem('au_phnu')) return 'in';}catch(e){}" +
+            "if(window.__kzAuth&&window.__kzAuth.c==='magnit'&&Date.now()-window.__kzAuth.at<4000){" +
+            "if(window.__kzAuth.ok) return 'in';}else if(!window.__kzAuthBusy){" +
+            "window.__kzAuthBusy=1;fetch('/_auth/refresh',{method:'POST',headers:{'x-magnit-bff':'1','content-type':'application/json'},body:'{}',credentials:'include'})" +
+            ".then(function(r){return r.ok?r.json():null;}).then(function(j){window.__kzAuth={c:'magnit',ok:!!(j&&j.authorized),at:Date.now()};window.__kzAuthBusy=0;})" +
+            ".catch(function(){window.__kzAuthBusy=0;});}}" +
+            "if(chain==='samokat'){" +
+            "if(window.__kzAuth&&window.__kzAuth.c==='samokat'&&Date.now()-window.__kzAuth.at<4000){" +
+            "return window.__kzAuth.ok?'in':(hasForm?'form':'out');}" +
+            "if(!window.__kzAuthBusy){window.__kzAuthBusy=1;" +
+            "fetch('/api/auth/session',{credentials:'include'}).then(function(r){return r.ok?r.json():null;})" +
+            ".then(function(j){var ok=false;try{if(j&&j.accessToken){var p=JSON.parse(atob(j.accessToken.split('.')[1].replace(/-/g,'+').replace(/_/g,'/')));" +
+            "ok=!!(p&&p.user&&p.user.userType&&p.user.userType!=='ANONYMOUS');}}catch(e){}" +
+            "window.__kzAuth={c:'samokat',ok:ok,at:Date.now()};window.__kzAuthBusy=0;})" +
+            ".catch(function(){window.__kzAuthBusy=0;});}" +
+            "return hasForm?'form':'out';}" +
+            "if(chain==='pyaterochka'){" +
+            "try{if(localStorage.getItem('server_token')) return 'in';" +
+            "var ld=JSON.parse(localStorage.getItem('LoyaltyStore.loyaltyData')||'null');" +
+            "if(ld&&(ld.cardNo||ld.phone)) return 'in';" +
+            "var cs=JSON.parse(localStorage.getItem('cart-store')||'null');" +
+            "if(cs&&cs.order&&cs.order.user&&(cs.order.user.card||cs.order.user.phone)) return 'in';}catch(e){}}" +
+            "if(chain==='perekrestok'){" +
+            "try{var mc=document.cookie.match(/(?:^|;\\s*)session=([^;]+)/);" +
+            "if(mc){var sj=JSON.parse(decodeURIComponent(mc[1]));var tk=sj&&sj.accessToken;" +
+            "if(tk&&tk.indexOf('.')>0){var pp=JSON.parse(atob(tk.split('.')[1].replace(/-/g,'+').replace(/_/g,'/')));" +
+            "if(pp&&(pp.isAnonymous===false||pp.phone||pp.phoneNumber)) return 'in';}}}catch(e){}}" +
+            "if(chain==='vprok'){" +
+            "if(window.__kzAuth&&window.__kzAuth.c==='vprok'&&Date.now()-window.__kzAuth.at<4000){" +
+            "if(window.__kzAuth.ok&&!guest&&!hasForm) return 'in';}else if(!window.__kzAuthBusy&&!guest&&!hasForm){" +
+            "window.__kzAuthBusy=1;fetch('/web/api/v1/checkout/dropDownV2',{credentials:'include'})" +
+            ".then(function(r){window.__kzAuth={c:'vprok',ok:r.status===200,at:Date.now()};window.__kzAuthBusy=0;})" +
+            ".catch(function(){window.__kzAuthBusy=0;});}}" +
+            "if(inside&&!guest&&!hasForm) return 'in';" +
+            "if(hasForm) return 'form';" +
+            "return guest?'out':'';})(" + JSONObject.quote(chain) + ")";
+    }
 
     /**
-     * Нажать за человека «Войти» на сайте сети. Видно поле телефона или пароля — форма
-     * входа уже открыта, жать нечего ('form'). Иначе берём последний по документу видимый
-     * элемент с подписью входа: во вложенной паре он самый глубокий (клик по обёртке до
-     * кнопки не дошёл бы), а у Магнита «Войти» — в нижней панели. «Личный кабинет» —
-     * только когда «Войти» нет: у Дикси он открывает меню, а не вход (замер 09.11.2026).
-     * Не нашли (кнопка под ☰) — жмёт человек, подсказка та же.
+     * Открыть за человека форму входа по телефону на сайте любой сети:
+     * 1) если поле телефона/СМС уже видно — фокусируем его и возвращаем 'form';
+     * 2) ищем кнопку по тексту («Войти», «Вход или регистрация» и т.п.);
+     * 3) ищем иконки/ссылки входа по aria-label, title, data-testid и href (/login, /auth, /personal, /profile);
+     * 4) запасной вариант — «Личный кабинет» / «Профиль» в шапке или нижней панели.
      */
     private static final String LOGIN_TAP_JS = "(function(){" +
         "var f=document.querySelectorAll('input');" +
@@ -8342,16 +8412,28 @@ public class MainActivity extends Activity {
         "if(q.width<1||q.height<1) continue;" +
         "var m=(x.getAttribute('inputmode')||'')+' '+(x.getAttribute('autocomplete')||'');" +
         "var n=(x.placeholder||'')+' '+(x.name||'')+' '+(x.id||'')+' '+(x.getAttribute('aria-label')||'');" +
-        "if(x.type==='tel'||x.type==='password'||/\\btel\\b/.test(m)||/phone|телефон/i.test(n)) return 'form';}" +
+        "if(x.type==='tel'||x.type==='password'||/\\btel\\b|one-time-code/.test(m)||/phone|телефон|смс|sms/i.test(n)){" +
+        "try{x.focus();}catch(e){} return 'form';}}" +
         "var want=/^(войти|вход|войти или зарегистрироваться|войти или создать профиль|войти по номеру телефона|" +
-        "вход или регистрация|вход и регистрация)$/,lk=/^(вход в )?личный кабинет$/;" +
-        "var all=document.querySelectorAll('a,button,[role=button],div,span'),hit=null,alt=null;" +
+        "войти по телефону|вход или регистрация|вход и регистрация|вход\\s*\\/\\s*регистрация|войти\\s*\\/\\s*регистрация|" +
+        "продолжить по телефону|войти в профиль|авторизация)$/;" +
+        "var lk=/^(вход в )?(личный кабинет|профиль|кабинет|аккаунт)$/;" +
+        "var attrWant=/(войти|вход|авториз|login|sign[\\s-]?in|auth|profile|account|личный кабинет|профиль)/i;" +
+        "var attrBad=/(выход|выйти|logout|sign[\\s-]?out|корзин|cart|поиск|search|каталог|catalog)/i;" +
+        "var hrefWant=/(\\/login|\\/auth|\\/signin|\\/personal|\\/profile|\\/cabinet|id\\.x5\\.ru|id\\.magnit|passport)/i;" +
+        "var all=document.querySelectorAll('a,button,[role=button],div,span'),hit=null,byAttr=null,alt=null;" +
+        "var vh=window.innerHeight||800;" +
         "for(var i=0;i<all.length;i++){var e=all[i];" +
-        "var s=(e.innerText||'').trim().replace(/\\s+/g,' ').toLowerCase().replace(/ё/g,'е');" +
-        "if(s.length>40||!(want.test(s)||lk.test(s))) continue;" +
         "var r=e.getBoundingClientRect(); if(r.width<1||r.height<1) continue;" +
-        "if(want.test(s)) hit=e; else alt=e;}" +
-        "hit=hit||alt; if(!hit) return 'none';" +
+        "var s=(e.innerText||'').trim().replace(/\\s+/g,' ').toLowerCase().replace(/ё/g,'е');" +
+        "if(s.length<=40&&want.test(s)){hit=e;continue;}" +
+        "if(s.length<=40&&lk.test(s)){if(r.top<180||r.top>vh*0.7) alt=e;continue;}" +
+        "var tag=e.tagName; if(tag!=='A'&&tag!=='BUTTON'&&e.getAttribute('role')!=='button') continue;" +
+        "var a=(e.getAttribute('aria-label')||'')+' '+(e.getAttribute('title')||'')+' '+(e.getAttribute('data-testid')||'');" +
+        "var hr=e.getAttribute('href')||'';" +
+        "if((attrWant.test(a)||hrefWant.test(hr))&&!attrBad.test(a+' '+hr+' '+s)){" +
+        "if(r.top<180||r.top>vh*0.7) byAttr=e;}}" +
+        "hit=hit||byAttr||alt; if(!hit) return 'none';" +
         "hit.click(); return 'tap';})()";
 
     /**
@@ -8371,17 +8453,29 @@ public class MainActivity extends Activity {
         "h.back=function(){if(inside(1)) back.call(h);};" +
         "h.go=function(n){if(!(n<0)||inside(-n)) go.call(h,n);};})()";
 
-    /** Режим входа: раз в LOGIN_CHECK_MS спросить куку и страницу, вошёл ли человек. */
+    /** Режим входа: периодически проверяем реальную авторизацию и автоматически открываем форму телефона. */
     private void checkLogin() {
+        checkLoginOnce(false);
+    }
+
+    /** Ручная проверка по кнопке «Проверить вход»: подтверждает только реальный вход. */
+    private void verifyLoginNow() {
+        if (!loginMode || loginSaved || currentChain < 0) return;
+        say(Sign.GOING, "", "Проверяю вход…");
+        checkLoginOnce(true);
+    }
+
+    private void checkLoginOnce(boolean manual) {
         if (!loginMode || loginSaved || currentChain < 0) return;
         final int idx = currentChain;
-        if (hasLoginCookie(idx)) {
+        final String chain = CHAINS[idx][1];
+        if (hasLoginCookie(idx) && isHostOf(idx, pageUrl)) {
             loginFound();
             return;
         }
         // Раньше нажатия «Войти»: защита должна стоять до того, как человек отправит номер.
         if (isHostOf(idx, pageUrl)) web.evaluateJavascript(LOGIN_BACK_JS, null);
-        web.evaluateJavascript(LOGIN_STATE_JS, result -> {
+        web.evaluateJavascript(loginStateJs(chain), result -> {
             if (!loginMode || loginSaved || currentChain != idx) return;
             String state = result == null ? "" : result.replace("\"", "").trim();
             // Слова «выйти» на чужом сервисе входа ещё не значат, что сеть нас впустила.
@@ -8391,16 +8485,18 @@ public class MainActivity extends Activity {
             }
             if ("vpn".equals(state)) say(Sign.ACT, "", "Сайт не пускает этот адрес — выключите VPN");
             else if ("check".equals(state)) say(Sign.ACT, "", "Пройдите проверку «я не робот»");
-            else say(Sign.ACT, "", "Войдите своим номером телефона");
-            // Кнопку входа сеть дорисовывает не сразу, а нажатие до готовности страницы
-            // теряется (нижняя панель Магнита — через 7–20 с, замер 09.11.2026). Поэтому
-            // жмём на каждой проверке, пока не откроется форма, но не больше LOGIN_TAPS раз.
-            if ("out".equals(state) && loginTaps < LOGIN_TAPS && isHostOf(idx, pageUrl)) {
+            else if (manual) say(Sign.ACT, "", "Вход не подтверждён — введите номер телефона и код из СМС");
+            else if ("form".equals(state)) say(Sign.ACT, "", "Введите номер телефона и код из СМС — вернёмся автоматически");
+            else say(Sign.ACT, "", "Войдите по номеру телефона — вернёмся автоматически");
+            // Автоматически открываем форму ввода телефона на любой сети (и текстовые, и иконочные кнопки).
+            if (!manual && !"vpn".equals(state) && !"check".equals(state) && !"form".equals(state)
+                    && loginTaps < LOGIN_TAPS && isHostOf(idx, pageUrl)) {
                 web.evaluateJavascript(LOGIN_TAP_JS, r -> {
                     if ("\"form\"".equals(r)) loginTaps = LOGIN_TAPS;
                     else if ("\"tap\"".equals(r)) loginTaps++;
                 });
             }
+            handler.removeCallbacks(loginWatch);
             handler.postDelayed(loginWatch, LOGIN_CHECK_MS);
         });
     }
@@ -8409,26 +8505,31 @@ public class MainActivity extends Activity {
         for (String[] c : LOGIN_COOKIES) {
             if (!c[0].equals(CHAINS[idx][1])) continue;
             String jar = CookieManager.getInstance().getCookie(CHAINS[idx][2]);
-            return jar != null && (";" + jar.replace(" ", "")).contains(";" + c[1] + "=");
+            if (jar != null && (";" + jar.replace(" ", "")).contains(";" + c[1] + "=")) return true;
         }
         return false;
     }
 
-    /** Вход есть (узнали сами или нажато «Я вошёл»): сохранить и сказать, что можно возвращаться. */
+    /** Реальный вход подтверждён: сохраняем, показываем зелёную галочку и автоматически возвращаемся в приложение. */
     private void loginFound() {
         if (loginSaved || currentChain < 0) return;
         loginSaved = true;              // say() красит строку зелёным, пока вход сохранён
+        CookieManager.getInstance().flush();
         if (!saveLogin()) {
             loginSaved = false;
             return;
         }
         handler.removeCallbacks(loginWatch);
-        chainPanel.setBackgroundColor(0xFFE8F5EC);  // --green-soft из phone.css
-        loginDoneBtn.setText("Готово · к настройкам");
-        loginDoneBtn.setBackgroundTintList(ColorStateList.valueOf(0xFFD4F24A));  // --lime: главное действие
+        String chainName = CHAINS[currentChain][0];
+        chainPanel.setBackgroundColor(0xFFE8F5EC);  // --green-soft из DESIGN.md
+        say(Sign.DONE, "", "✓ Вход выполнен · " + chainName + " — возвращаемся…");
+        loginDoneBtn.setVisibility(View.GONE);
+        Toast.makeText(this, "✓ " + chainName + ": вход выполнен", Toast.LENGTH_SHORT).show();
+        handler.removeCallbacks(loginAutoFinish);
+        handler.postDelayed(loginAutoFinish, LOGIN_AUTO_RETURN_MS);
     }
 
-    /** «Готово»: в «Настройки», где сеть уже среди подключённых. */
+    /** Возврат в «Настройки», где сеть уже среди подключённых. */
     private void finishLogin() {
         if (currentChain < 0) return;
         openOurApp("/phone/settings?saved=connected&store=" + CHAINS[currentChain][1]);
@@ -8850,6 +8951,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onStart() {
         super.onStart();
+        ReceiptSync.resume(this);
         Log.i(TAG, "приложение на экране" + (away ? ", после ухода: сборки продолжатся" : ""));
         handler.removeCallbacks(goAway);
         // Пока приложение было не на экране, корзину в сети могли оформить в заказ: памяти корзины
