@@ -1,47 +1,24 @@
 import React, { useState } from 'react';
-import { receiptLines, otherReceiptPage, type ReceiptLine, type ReceiptSummary } from '../api';
 import { goods, num, rub } from '../../src/shared/format';
 import { ChainMark, Icon, MoneyWhole, ProductPic } from '../components/Icons';
-import type { OrderEntry, WorkspaceSnapshot } from '../types';
+import type { OrderEntry } from '../types';
 
 interface OrdersScreenProps {
   groupedOrders: Array<[string, OrderEntry[]]>;
-  otherReceipts?: WorkspaceSnapshot['otherReceipts'];
   repeatedKey: string | null;
   onRepeatOrder: (order: OrderEntry) => void;
-  onRepeatOtherReceipt?: (receipt: ReceiptSummary) => Promise<void> | void;
   onBack: () => void;
   onOpenSettings?: () => void;
 }
 
 export const OrdersScreen: React.FC<OrdersScreenProps> = ({
   groupedOrders,
-  otherReceipts,
   repeatedKey,
   onRepeatOrder,
-  onRepeatOtherReceipt,
   onBack,
   onOpenSettings,
 }) => {
   const [expandedKeys, setExpandedKeys] = useState<Record<string, boolean>>({});
-  const [repeatingKey, setRepeatingKey] = useState<string | null>(null);
-
-  const [older, setOlder] = useState<ReceiptSummary[]>([]);
-  const [moreBusy, setMoreBusy] = useState(false);
-  const [moreError, setMoreError] = useState(false);
-  const [contents, setContents] = useState<Record<string, ReceiptLine[] | 'error'>>({});
-  const archived = [...new Map([...(otherReceipts?.recent || []), ...older].map(r => [r.key, r])).values()];
-  const loadMore = async () => {
-    if (moreBusy) return;
-    setMoreBusy(true); setMoreError(false);
-    try { const rows = await otherReceiptPage(archived.length); setOlder(prev => [...prev, ...rows]); }
-    catch { setMoreError(true); }
-    finally { setMoreBusy(false); }
-  };
-  const openReceipt = async (key: string) => {
-    try { const lines = await receiptLines(key); setContents(prev => ({ ...prev, [key]: lines })); }
-    catch { setContents(prev => ({ ...prev, [key]: 'error' })); }
-  };
 
   const toggle = (key: string) => {
     setExpandedKeys((prev) => ({ ...prev, [key]: !prev[key] }));
@@ -59,11 +36,11 @@ export const OrdersScreen: React.FC<OrdersScreenProps> = ({
           </div>
         </header>
 
-        {groupedOrders.length === 0 && !otherReceipts?.count ? (
+        {groupedOrders.length === 0 ? (
           <div className="card empty">
             <h2>Заказов пока нет</h2>
             <p>
-              Здесь появятся покупки из ваших чеков ФНС.
+              Здесь появятся покупки из продуктовых сетей по вашим чекам ФНС — их можно будет повторить в один клик.
             </p>
             {onOpenSettings && (
               <button type="button" className="bt sm lime" onClick={onOpenSettings}>
@@ -128,84 +105,30 @@ export const OrdersScreen: React.FC<OrdersScreenProps> = ({
                         </div>
                       )}
 
-                      {ord.lines.some((line) => line.repeatable) && <div className="of">
-                        <button
-                          type="button"
-                          className={`bt sm${isRepeated ? ' spa-lime-btn' : ''}`}
-                          onClick={() => onRepeatOrder(ord)}
-                        >
-                          {isRepeated ? (
-                            <>
-                              <Icon name="check" />
-                              <span>В корзине</span>
-                            </>
-                          ) : (
-                            <span>Повторить заказ</span>
-                          )}
-                        </button>
-                      </div>}
+                      {ord.lines.some((line) => line.repeatable) && (
+                        <div className="of">
+                          <button
+                            type="button"
+                            className={`bt sm${isRepeated ? ' spa-lime-btn' : ''}`}
+                            onClick={() => onRepeatOrder(ord)}
+                          >
+                            {isRepeated ? (
+                              <>
+                                <Icon name="check" />
+                                <span>В корзине</span>
+                              </>
+                            ) : (
+                              <span>Повторить заказ</span>
+                            )}
+                          </button>
+                        </div>
+                      )}
                     </article>
                   );
                 })}
               </div>
             </section>
           ))
-        )}
-        {!!otherReceipts?.count && (
-          <section className="sec">
-            <div className="sh"><h2>Другие магазины</h2><span className="cnt">{otherReceipts.count}</span></div>
-            <div className="card list-c">
-              {archived.map(receipt => {
-                const lines = contents[receipt.key];
-                return (
-                  <details key={receipt.key} className="other-receipts"
-                    onToggle={e => { if (e.currentTarget.open) void openReceipt(receipt.key); }}>
-                    <summary className="row">
-                      <span className="who"><span className="nm">{receipt.store}</span>
-                        <small className="sub"> · {receipt.date?.split('-').reverse().join('.')}</small></span>
-                      <MoneyWhole value={receipt.total} /><Icon name="next" className="i chev" />
-                    </summary>
-                    {Array.isArray(lines) && lines.length ? (
-                      <>
-                        <ul>{lines.map((line, i) => <li key={i}>
-                          <span>{line.name} · {num(line.quantity)} × {rub(line.price)}</span><b>{rub(line.total)}</b>
-                        </li>)}</ul>
-                        {onRepeatOtherReceipt && (
-                          <div className="of spa-pad">
-                            <button
-                              type="button"
-                              className={`bt sm${repeatedKey === receipt.key ? ' spa-lime-btn' : ''}`}
-                              disabled={repeatingKey === receipt.key}
-                              onClick={async () => {
-                                setRepeatingKey(receipt.key);
-                                try { await onRepeatOtherReceipt(receipt); }
-                                finally { setRepeatingKey((cur) => (cur === receipt.key ? null : cur)); }
-                              }}
-                            >
-                              {repeatingKey === receipt.key ? (
-                                <span>Собираем корзину…</span>
-                              ) : repeatedKey === receipt.key ? (
-                                <>
-                                  <Icon name="check" />
-                                  <span>В корзине</span>
-                                </>
-                              ) : (
-                                <span>Повторить покупки</span>
-                              )}
-                            </button>
-                          </div>
-                        )}
-                      </>
-                    ) : <div className="sub spa-pad" role="status">{lines === 'error' ? 'Не удалось открыть чек.'
-                      : lines ? 'Состав чека пока недоступен.' : 'Открываем чек…'}</div>}
-                  </details>
-                );
-              })}
-            </div>
-            {archived.length < otherReceipts.count && <button className="bt sm" disabled={moreBusy}
-              onClick={loadMore}>{moreBusy ? 'Загружаем…' : 'Показать ещё'}</button>}
-            {moreError && <div className="sub" role="status">Не удалось загрузить следующие чеки.</div>}
-          </section>
         )}
       </div>
     </div>
