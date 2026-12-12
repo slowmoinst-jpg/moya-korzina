@@ -9,5 +9,16 @@ tests/
 .git/
 node_modules/
 dist/
-android/
+android/*
+!android/app
+android/app/*
+!android/app/app
+android/app/app/*
+!android/app/app/src
+android/app/app/src/*
+!android/app/app/src/main
+android/app/app/src/main/*
+!android/app/app/src/main/assets
+android/app/app/src/main/assets/*
+!android/app/app/src/main/assets/cartapi.js
 

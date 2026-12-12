@@ -44,6 +44,7 @@ if ($Test) {
 # Ровно то, что нужно образу: см. COPY в Dockerfile. Без .git, .venv, node_modules, dist, тестов, базы и кэша.
 $files = @('Dockerfile', '.dockerignore', 'requirements.txt', 'config.yaml', 'README.md', 'DEPLOY.md',
            'package.json', 'vite.config.ts', 'tsconfig.json', 'index.html', 'client', 'src',
+           'android/app/app/src/main/assets/cartapi.js',
            'app', 'tools', 'docs/grab.min.txt', 'docs/grab-prices.min.txt', 'docs/hand.min.txt',
            'data/demo_basket.csv', 'data/fallback_prices.csv', 'data/seed_products.csv', 'data/seed_offers.csv', 'data/seed_receipt.csv')
 if (Test-Path 'package-lock.json') {

@@ -10,6 +10,7 @@ COPY package.json package-lock.json* vite.config.ts tsconfig.json index.html ./
 RUN npm install --no-audit --no-fund
 COPY client ./client
 COPY src ./src
+COPY android/app/app/src/main/assets/cartapi.js ./android/app/app/src/main/assets/cartapi.js
 COPY data/demo_basket.csv data/fallback_prices.csv data/seed_offers.csv data/seed_products.csv data/seed_receipt.csv ./data/
 RUN npx vite build
 
