@@ -132,13 +132,14 @@ var KZ_CARTAPI = (function () {
 
   function httpReq(method, url, headers, body, withCredentials, boundedWrite) {
     var left = requestDeadline ? requestDeadline - Date.now() : 15000;
-    if (left <= 0) return Promise.resolve({ status: 0, ms: 0, json: null, text: '', failure: 'истекло время сборки до отправки запроса' });
+    if (left <= 0) return Promise.resolve({ status: 0, ms: 0, json: null, text: '', deadline: true, failure: 'истекло время сборки до отправки запроса' });
     stats.requests++;
     return new Promise(function (resolve) {
       var t0 = Date.now();
       var xhr = new XMLHttpRequest();
       // An in-flight write can have reached the retailer. Let its normal response
       // reconcile the ledger, while preventing new requests after the deadline.
+      var clampedByDeadline = (method === 'GET' || boundedWrite) && requestDeadline > 0 && left < 15000;
       xhr.timeout = method === 'GET' || boundedWrite ? Math.min(15000, left) : 15000;
       if (withCredentials) {
         xhr.withCredentials = true;
@@ -151,7 +152,7 @@ var KZ_CARTAPI = (function () {
           }
         }
       }
-      function done(status, text, failure) {
+      function done(status, text, failure, deadlineHit) {
         var ms = Date.now() - t0;
         var json = null;
         try {
@@ -163,6 +164,7 @@ var KZ_CARTAPI = (function () {
           if (header) retryAt = /^\d+$/.test(header) ? Date.now() + Number(header) * 1000 : Date.parse(header);
         }
         resolve({ status: status, ms: ms, json: json, text: text || '', failure: failure,
+          deadline: !!deadlineHit,
           retryAt: Number.isSafeInteger(retryAt) && retryAt > Date.now() ? retryAt : 0 });
       }
       xhr.onload = function () {
@@ -172,7 +174,7 @@ var KZ_CARTAPI = (function () {
         done(0, '', 'ошибка связи');
       };
       xhr.ontimeout = function () {
-        done(0, '', 'истекло время ожидания ответа');
+        done(0, '', 'истекло время ожидания ответа', clampedByDeadline);
       };
       xhr.onabort = function () {
         done(0, '', 'запрос отменён');
@@ -410,7 +412,7 @@ var KZ_CARTAPI = (function () {
     // Чтение корзины заранее (peek, 1.41) сборка ждёт: корзину она возьмёт из памяти, которую оно
     // оставит, а два чтения разом сети ни к чему.
     var w = typeof window !== 'undefined' ? window : {};
-    var budget = Math.max(0, Math.min(5000, Number(input.budget_ms) || 0));
+    var budget = Math.max(0, Math.min(45000, Number(input.budget_ms) || 0));
     if (!input.peek && w.__kzPeek) {
       if (budget) {
         let timer;
@@ -428,7 +430,7 @@ var KZ_CARTAPI = (function () {
 
     requestDeadline = budget ? tStart + budget : 0;
     if (requestDeadline && Date.now() >= requestDeadline) {
-      return makeFail('deadline', 0, 'Сеть не успела подтвердить корзину за 5 секунд');
+      return makeFail('deadline', 0, 'Сеть не успела подтвердить корзину');
     }
 
     stats = { requests: 0, paced: 0 };
@@ -757,7 +759,9 @@ var KZ_CARTAPI = (function () {
       }
     } catch (e) { }
     var cs = pyatCartStore();
-    var oid = cs.orderId || (pyatDraft(cs.order) && cs.order.id);
+    var csState = cs.state && typeof cs.state === 'object' ? cs.state : {};
+    var csOrder = cs.order || csState.order;
+    var oid = cs.orderId || csState.orderId || (!pyatPlaced(csOrder) && csOrder && csOrder.id);
     // Сайт свой номер заказа теряет, а поиск действующего — до двух секунд на каждую правку
     // (замер 11.11.2026: 1,5 с). Найденный номер помним сами.
     // shortcut: час верим запомненному; сменит человек адрес в Пятёрочке — до часа пишем в прежнюю
@@ -772,7 +776,7 @@ var KZ_CARTAPI = (function () {
         }
       } catch (e) { }
     }
-    var dev = (typeof localStorage !== 'undefined' && localStorage.deviceId) || '';
+    var dev = (typeof localStorage !== 'undefined' && (localStorage.deviceId || localStorage['x-device-id'] || localStorage['X-DEVICE-ID'])) || '';
     if (!dev) {
       return makeFail('read', 0, 'Пятёрочка: сайт ещё не подготовил корзину');
     }
@@ -790,6 +794,9 @@ var KZ_CARTAPI = (function () {
       return h;
     }
 
+    var rawCart = null;
+    var fresh = false;
+
     /**
      * «Обрыв» запроса Пятёрочки. fast — отказ защиты сети: ServicePipe отказывает протухшей куке на самый первый
      * запрос сборки, за доли секунды (на медленной связи — за секунды: предел 8 с при таймауте запроса 15 с) и при
@@ -797,6 +804,15 @@ var KZ_CARTAPI = (function () {
      * только fast приложение лечит стиранием куки spsc (1.50). Время — самого запроса, без темпа и очереди.
      */
     function netFail(res, operation) {
+      if (res.deadline || (requestDeadline && Date.now() >= requestDeadline)) {
+        if (!fresh && rawCart && !input.peek) {
+          try { localStorage[PYAT_CART] = rawCart; } catch (e) { }
+        }
+        var outDl = makeFail('deadline', 0, 'Пятёрочка: ' + (res.failure || 'истекло время сборки') + ' (' + res.ms + ' мс)');
+        outDl.operation = operation;
+        outDl.fast = false;
+        return outDl;
+      }
       var out = makeFail('net', 0, 'Пятёрочка: ' + (res.failure || 'нет HTTP-ответа') + ' (' + res.ms + ' мс)');
       out.operation = operation;
       out.fast = stats.requests === 1 && res.ms < 8000 && (typeof navigator === 'undefined' || navigator.onLine !== false);
@@ -813,7 +829,7 @@ var KZ_CARTAPI = (function () {
     var memo = null;
     var memoAddress = null;
     try {
-      var rawCart = localStorage[PYAT_CART];
+      rawCart = localStorage[PYAT_CART];
       if (!input.peek) delete localStorage[PYAT_CART];
       var keptCart = JSON.parse(rawCart || 'null');
       if (input.touch && keptCart && keptCart.parsed && keptCart.oid === oid
@@ -1013,7 +1029,7 @@ var KZ_CARTAPI = (function () {
 
     var lastCart = parsed.cart;
     var lastTotal = parsed.total;
-    var fresh = !memo;          // parsed — ответ сети из этой сборки, а не память
+    fresh = !memo;          // parsed — ответ сети из этой сборки, а не память
     var hot = false;            // отказ по конкретной позиции не требует перечитывать корзину
     var same = false;           // давний отказ (again) снова получил 400: корзина та же, что в памяти (1.60)
     var stop;
@@ -1056,7 +1072,8 @@ var KZ_CARTAPI = (function () {
       var s = String(l.sku || '');
       if (!/^\d+$/.test(s)) {
         linesRes[s] = { retry: true };
-      } else if (parsed.items && parsed.items[s] && parsed.items[s].weighted) {
+      } else if (/^(kg|g|кг|г|гр)$/i.test(String(l.unit || '').trim())
+          || (parsed.items && parsed.items[s] && parsed.items[s].weighted)) {
         // shortcut: весовые Пятёрочки кладём касаниями, пока не замерен их qty
         linesRes[s] = { retry: true };
       } else {
@@ -1073,7 +1090,13 @@ var KZ_CARTAPI = (function () {
 
     // Выполнение set
     var dropped = carry.dropped || 0;
+    var wroteAny = false;
+    var staleRun = false;
     for (var si = 0; si < plan.set.length; si++) {
+      if (wroteAny && newer(input)) {
+        staleRun = true;
+        break;
+      }
       var op = plan.set[si];
       var sku = op.sku;
       var from = op.from;
@@ -1101,6 +1124,7 @@ var KZ_CARTAPI = (function () {
         }
         stop = await after(dRes.json);
         if (stop) return stop;
+        wroteAny = true;
         linesRes[sku] = { ok: true, how: 'request', put: 0, q: 0, price: 0, gone: false, retry: false, why: '', calls: calls };
       } else if (from === 0) {
         var postUrl = 'https://5d.5ka.ru/api/orders/v8/orders/' + encodeURIComponent(oid) + '/item/';
@@ -1109,6 +1133,10 @@ var KZ_CARTAPI = (function () {
         calls.push(formatCall('POST', postUrl, pRes, oid));
         if (pRes.status >= 400) {
           var wp = errText(pRes);
+          if (pRes.status === 400 && /uom|единиц[а-я]*\s+измерен|весов/i.test(wp)) {
+            linesRes[sku] = { ok: false, how: 'request', put: 0, q: 0, price: 0, gone: false, retry: true, why: 'сеть ответила ' + pRes.status + ': ' + wp, calls: calls };
+            continue;
+          }
           var outP = wp === 'нет в наличии';
           linesRes[sku] = { ok: false, how: 'request', put: 0, q: 0, price: 0, gone: outP, retry: false, why: outP ? 'нет в наличии у сети' : 'сеть ответила ' + pRes.status + ': ' + wp, calls: calls };
           if (memo && !(refused[sku] && pRes.status === 400)) {
@@ -1119,6 +1147,7 @@ var KZ_CARTAPI = (function () {
         }
         stop = await after(pRes.json);
         if (stop) return stop;
+        wroteAny = true;
         var curP = parsed.items && parsed.items[sku];
         var curQ = lastCart[sku] || 0;
         var itGone = curP ? curP.gone : false;
@@ -1149,6 +1178,7 @@ var KZ_CARTAPI = (function () {
         }
         stop = await after(putRes.json);
         if (stop) return stop;
+        wroteAny = true;
         var curP2 = parsed.items && parsed.items[sku];
         var curQ2 = lastCart[sku] || 0;
         var itGone2 = curP2 ? curP2.gone : false;
@@ -1168,6 +1198,10 @@ var KZ_CARTAPI = (function () {
 
     // Выполнение drops (весовые не трогаем)
     for (var di = 0; di < plan.drops.length; di++) {
+      if (wroteAny && newer(input)) {
+        staleRun = true;
+        break;
+      }
       var dOp = plan.drops[di];
       var dSku = dOp.sku;
       var dFrom = dOp.from;
@@ -1185,6 +1219,7 @@ var KZ_CARTAPI = (function () {
         if (rDel.status >= 400) return makeFail('confirm', rDel.status, 'Пятёрочка не подтвердила удаление товара');
         stop = await after(rDel.json);
         if (stop) return stop;
+        wroteAny = true;
       } else {
         var dropPutUrl = 'https://5d.5ka.ru/api/orders/v8/orders/' + encodeURIComponent(oid) + '/item/' + encodeURIComponent(dSku) + '/';
         var rPut = await write('PUT', dropPutUrl, JSON.stringify({ qty: dTo }), dSku, dTo);
@@ -1195,6 +1230,7 @@ var KZ_CARTAPI = (function () {
         if (rPut.status >= 400) return makeFail('confirm', rPut.status, 'Пятёрочка не подтвердила уменьшение количества');
         stop = await after(rPut.json);
         if (stop) return stop;
+        wroteAny = true;
       }
       if ((lastCart[dSku] || 0) !== dTo) {
         return makeFail('confirm', 0, 'Количество в корзине Пятёрочки отличается после удаления', lastCart);
@@ -1267,7 +1303,7 @@ var KZ_CARTAPI = (function () {
       try { localStorage[PYAT_CART] = rawCart; } catch (e) { }
     }
 
-    return {
+    var outRes = {
       ok: true,
       ms: Date.now() - tStart,
       lines: linesRes,
@@ -1275,6 +1311,8 @@ var KZ_CARTAPI = (function () {
       dropped: dropped,
       total: lastTotal
     };
+    if (staleRun) outRes.stale = true;
+    return outRes;
   }
 
   // --- 1.7 Адаптер Дикси ---
