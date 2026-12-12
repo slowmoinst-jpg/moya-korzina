@@ -9,6 +9,7 @@ interface OrdersScreenProps {
   otherReceipts?: WorkspaceSnapshot['otherReceipts'];
   repeatedKey: string | null;
   onRepeatOrder: (order: OrderEntry) => void;
+  onRepeatOtherReceipt?: (receipt: ReceiptSummary) => Promise<void> | void;
   onBack: () => void;
   onOpenSettings?: () => void;
 }
@@ -18,10 +19,12 @@ export const OrdersScreen: React.FC<OrdersScreenProps> = ({
   otherReceipts,
   repeatedKey,
   onRepeatOrder,
+  onRepeatOtherReceipt,
   onBack,
   onOpenSettings,
 }) => {
   const [expandedKeys, setExpandedKeys] = useState<Record<string, boolean>>({});
+  const [repeatingKey, setRepeatingKey] = useState<string | null>(null);
 
   const [older, setOlder] = useState<ReceiptSummary[]>([]);
   const [moreBusy, setMoreBusy] = useState(false);
@@ -162,9 +165,38 @@ export const OrdersScreen: React.FC<OrdersScreenProps> = ({
                         <small className="sub"> · {receipt.date?.split('-').reverse().join('.')}</small></span>
                       <MoneyWhole value={receipt.total} /><Icon name="next" className="i chev" />
                     </summary>
-                    {Array.isArray(lines) && lines.length ? <ul>{lines.map((line, i) => <li key={i}>
-                      <span>{line.name} · {num(line.quantity)} × {rub(line.price)}</span><b>{rub(line.total)}</b>
-                    </li>)}</ul> : <div className="sub spa-pad" role="status">{lines === 'error' ? 'Не удалось открыть чек.'
+                    {Array.isArray(lines) && lines.length ? (
+                      <>
+                        <ul>{lines.map((line, i) => <li key={i}>
+                          <span>{line.name} · {num(line.quantity)} × {rub(line.price)}</span><b>{rub(line.total)}</b>
+                        </li>)}</ul>
+                        {onRepeatOtherReceipt && (
+                          <div className="of spa-pad">
+                            <button
+                              type="button"
+                              className={`bt sm${repeatedKey === receipt.key ? ' spa-lime-btn' : ''}`}
+                              disabled={repeatingKey === receipt.key}
+                              onClick={async () => {
+                                setRepeatingKey(receipt.key);
+                                try { await onRepeatOtherReceipt(receipt); }
+                                finally { setRepeatingKey((cur) => (cur === receipt.key ? null : cur)); }
+                              }}
+                            >
+                              {repeatingKey === receipt.key ? (
+                                <span>Собираем корзину…</span>
+                              ) : repeatedKey === receipt.key ? (
+                                <>
+                                  <Icon name="check" />
+                                  <span>В корзине</span>
+                                </>
+                              ) : (
+                                <span>Повторить покупки</span>
+                              )}
+                            </button>
+                          </div>
+                        )}
+                      </>
+                    ) : <div className="sub spa-pad" role="status">{lines === 'error' ? 'Не удалось открыть чек.'
                       : lines ? 'Состав чека пока недоступен.' : 'Открываем чек…'}</div>}
                   </details>
                 );

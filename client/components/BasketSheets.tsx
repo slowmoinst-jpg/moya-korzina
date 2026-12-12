@@ -80,12 +80,28 @@ export const SearchOverlaySheet: React.FC<SearchOverlaySheetProps> = ({
   }, [open, replacing?.product_id, targetStoreCode]);
 
   const boughtIds = useMemo(() => purchasedProducts(ws.history), [ws.history]);
+  const connectedStoreCodes = useMemo(
+    () =>
+      Object.entries(ws.connections || {})
+        .filter(([, conn]) => Boolean(conn?.connected))
+        .map(([code]) => code),
+    [ws.connections]
+  );
 
   // Quick-add suggestions when query < 2 chars in regular add mode
   const quickSuggestions = useMemo(() => {
     if (replacing || query.trim().length >= 2) return [];
     const list: SearchResultItem[] = [];
     const seen = new Set<number>();
+    const allowedCodes = targetStoreCode
+      ? [targetStoreCode]
+      : connectedStoreCodes.length > 0
+        ? connectedStoreCodes
+        : null;
+    const matchAllowed = (prices: Record<string, { in_stock: boolean; price: number }>) =>
+      allowedCodes
+        ? allowedCodes.some((code) => Boolean(prices[code]?.in_stock && prices[code].price > 0))
+        : Object.values(prices).some((p) => p.in_stock && p.price > 0);
 
     // First include habits not yet in basket
     for (const h of habits) {
@@ -93,46 +109,49 @@ export const SearchOverlaySheet: React.FC<SearchOverlaySheetProps> = ({
       const prod = ws.products.find((p) => p.id === h.pid);
       if (!prod) continue;
       const prices = ws.prices[String(prod.id)] || {};
-      if (targetStoreCode && !prices[targetStoreCode]?.in_stock) continue;
+      if (allowedCodes && !matchAllowed(prices)) continue;
       seen.add(prod.id);
       list.push({
         product: prod,
         prices,
-        chainsCount: Object.values(prices).filter((p) => p.in_stock && p.price > 0).length,
+        chainsCount: Object.values(prices).filter(
+          (p) => p.in_stock && p.price > 0 && (!allowedCodes || allowedCodes.includes(p.store_code))
+        ).length,
         small: h.why,
       });
       if (list.length >= 8) break;
     }
 
-    // Fill from catalog available in target store (or all stores)
+    // Fill from catalog available in target/connected stores (or all stores if none connected)
     if (list.length < 8) {
       const fillFrom = (strictStore: boolean) => {
         for (const prod of ws.products) {
           if (prod.active === false || inBasketMap.has(prod.id) || seen.has(prod.id)) continue;
           const prices = ws.prices[String(prod.id)] || {};
-          const hasOffer =
-            strictStore && targetStoreCode
-              ? Boolean(prices[targetStoreCode]?.in_stock && prices[targetStoreCode].price > 0)
-              : Object.values(prices).some((p) => p.in_stock && p.price > 0);
+          const hasOffer = strictStore
+            ? matchAllowed(prices)
+            : Object.values(prices).some((p) => p.in_stock && p.price > 0);
           if (!hasOffer) continue;
           seen.add(prod.id);
           list.push({
             product: prod,
             prices,
-            chainsCount: Object.values(prices).filter((p) => p.in_stock && p.price > 0).length,
+            chainsCount: Object.values(prices).filter(
+              (p) => p.in_stock && p.price > 0 && (!strictStore || !allowedCodes || allowedCodes.includes(p.store_code))
+            ).length,
             small: prod.weight_g ? `${Math.round(prod.weight_g)} г` : prod.unit === 'kg' ? 'на вес' : 'шт',
           });
           if (list.length >= 8) break;
         }
       };
       fillFrom(true);
-      if (list.length < 4 && targetStoreCode) {
+      if (list.length < 4 && !connectedStoreCodes.length && targetStoreCode) {
         fillFrom(false);
       }
     }
 
     return list;
-  }, [replacing, query, habits, ws.products, ws.prices, inBasketMap, targetStoreCode]);
+  }, [replacing, query, habits, ws.products, ws.prices, inBasketMap, targetStoreCode, connectedStoreCodes]);
 
   if (!open) return null;
 
@@ -141,8 +160,10 @@ export const SearchOverlaySheet: React.FC<SearchOverlaySheetProps> = ({
   const subtitle = replacing
     ? `Вместо «${replacing.name}»${targetStoreName ? ` · ${where(targetStoreCode, targetStoreName)}` : ''}`
     : targetStoreName
-      ? `Подберём наличие ${where(targetStoreCode, targetStoreName)} и по всем сетям`
-      : 'Найдём товар и сразу сравним цены по сетям';
+      ? `Подберём наличие ${where(targetStoreCode, targetStoreName)}`
+      : connectedStoreCodes.length > 0
+        ? 'Ищем товары в подключённых магазинах'
+        : 'Найдём товар и сразу сравним цены по сетям';
 
   return (
     <div className="ub-sheet-backdrop" onClick={onClose}>

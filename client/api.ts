@@ -273,6 +273,17 @@ export async function otherReceiptPage(offset: number) {
   return (await requestJson<{ receipts: ReceiptSummary[] }>('/api/receipts/other?offset=' + offset)).receipts;
 }
 
+export async function repeatOtherReceipt(key: string) {
+  return requestJson<{ ok: boolean; basketId: number; count: number; snapshot: WorkspaceSnapshot }>(
+    '/api/receipts/other/repeat',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ key }),
+    }
+  );
+}
+
 export async function searchReplacements(q: string, stores: string[], unit: string, exclude: number) {
   const params = replacementParams(stores, unit, exclude);
   params.set('q', q);

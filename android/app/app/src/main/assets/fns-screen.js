@@ -94,7 +94,10 @@
     const before = list.length;
     await sleep(1000);
     if (!active()) throw Error('cancelled');
-    button.click();
+    const target = button && button.isConnected ? button : moreButton();
+    if (!target) return;
+    try { target.scrollIntoView({block:'center'}); } catch (_) {}
+    target.click();
     // During a slow request the button can disappear before the new rows arrive.
     list = await waitFor(() => {
       const rows = cards();
@@ -143,6 +146,7 @@
     await progress(offset, list.length, !next, verifyAt > 0 || (offset === 1 && resume.offset > 2) ? 'resume' : 'read');
     await sleep(1000);
     if (!active()) throw Error('cancelled');
+    try { card.scrollIntoView({block:'center'}); } catch (_) {}
     card.click();
     let key = null;
     try { key = await readOpen(brand); }
@@ -176,7 +180,13 @@
     }
     await checkpoint({head, last:marker, offset, gaps:failed + previousFailures, complete:false});
     // Discover additional pages gradually, so the first receipts can already be saved.
-    if (offset % 5 === 0 && next && next.isConnected) await loadNext(next);
+    if (offset % 5 === 0) {
+      const freshMore = moreButton();
+      if (freshMore && freshMore.isConnected) {
+        try { await loadNext(freshMore); }
+        catch (e) { if (e && e.message === 'cancelled') throw e; }
+      }
+    }
   }
   throw Error('cancelled');
 })

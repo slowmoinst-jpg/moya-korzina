@@ -1727,6 +1727,7 @@ def search_folded(terms, limit: int = 80, conn: sqlite3.Connection | None = None
 
 def search_items(query: str, limit: int = 20, conn: sqlite3.Connection | None = None, *,
                  by_name: bool = False, chain: str | None = None,
+                 chains: list[str] | set[str] | tuple[str, ...] | None = None,
                  purchased: set[int] | None = None) -> list[dict]:
     """Поиск по единым товарам: все слова запроса должны войти в название.
 
@@ -1742,8 +1743,11 @@ def search_items(query: str, limit: int = 20, conn: sqlite3.Connection | None = 
     norm_words = ordered_words(query)
     forms = [("i.norm", (w,)) for w in norm_words]
     noise_words: list[str] = []
+    egg_query = False
     if by_name:
         if any(words[0] in ("яйцо", "яйца") for _, words in forms):
+            egg_query = True
+
             def egg_forms(word: str) -> tuple[str, ...]:
                 if word in ("яйцо", "яйца"):
                     return ("яйцо", "яйца")
@@ -1759,39 +1763,57 @@ def search_items(query: str, limit: int = 20, conn: sqlite3.Connection | None = 
         forms += [("i.name", (w, w.capitalize(), w.upper())) for w in noise_words]
     if not forms:
         return []
+    active_chains = [chain] if chain else sorted({c.strip().lower() for c in (chains or ()) if c and c.strip()})
     where = " AND ".join("(" + " OR ".join(f"{col} LIKE ?" for _ in f) + ")" for col, f in forms)
-    if chain:
+    chain_params: list[str] = []
+    if active_chains:
+        ph = ",".join("?" for _ in active_chains)
         where += (" AND EXISTS (SELECT 1 FROM chain_products cp WHERE cp.item_id=i.id"
-                  " AND cp.chain=? AND cp.active=1 AND cp.in_stock=1 AND cp.price>0"
+                  f" AND cp.chain IN ({ph}) AND cp.active=1 AND cp.in_stock=1 AND cp.price>0"
                   + _NOT_PLACEHOLDER.replace("p.", "cp.") + ")")
+        chain_params = list(active_chains)
     column, head = forms[0]       # слова — из [0-9a-zа-я], подстановочных % и _ в них нет
-    whole = " OR ".join(f"{column} = ? OR {column} LIKE ?" for _ in head)
+    whole_clauses = [f"{column} = ? OR {column} LIKE ?" for _ in head]
+    whole_params = [x for w in head for x in (w, f"{w} %")]
+    if egg_query and column == "i.norm":
+        whole_clauses.append("i.norm LIKE ?")
+        whole_params.append("куриное яйцо%")
+        whole_clauses.append("i.norm LIKE ?")
+        whole_params.append("куриные яйца%")
+    whole = " OR ".join(whole_clauses)
     prefix = " OR ".join(f"{column} LIKE ?" for _ in head)
-    params = ([f"%{w}%" for _, f in forms for w in f]
-              + ([chain] if chain else [])
-              + [x for w in head for x in (w, f"{w} %")] + [f"{w}%" for w in head] + [limit])
-    sellable = ("MAX(CASE WHEN p.price>0 AND p.in_stock=1 THEN 1 ELSE 0 END) DESC, "
-                if by_name else "")
+    head_rank = f"CASE WHEN {whole} THEN 0 WHEN {prefix} THEN 1 ELSE 2 END"
+    params: list = ([f"%{w}%" for _, f in forms for w in f] + chain_params)
     join = "LEFT JOIN"
     if purchased is not None:
         join = "JOIN"
-        if chain:
-            where += " AND p.chain=?"
-        # SQL ordering must precede LIMIT, including for a favourite that is last by name.
-        sellable = ("i.id IN (SELECT value FROM json_each(?)) DESC,"
-                    " MAX(CASE WHEN p.in_stock=1 THEN 1 ELSE 0 END) DESC,"
-                    " CASE WHEN MAX(CASE WHEN p.in_stock=1 THEN 1 ELSE 0 END)=1"
-                    " THEN COALESCE(MIN(CASE WHEN p.in_stock=1 AND p.price>0 THEN p.price END),1e20)"
-                    " ELSE COALESCE(MIN(CASE WHEN p.price>0 THEN p.price END),1e20) END, ")
-        index = sum(len(f) for _, f in forms) + int(bool(chain))
-        params[index:index] = ([chain] if chain else []) + [json.dumps(sorted(purchased))]
+        if active_chains:
+            ph = ",".join("?" for _ in active_chains)
+            where += f" AND p.chain IN ({ph})"
+            params.extend(active_chains)
+        # SQL ordering must precede LIMIT: keep purchased & in_stock first, then head-word
+        # relevance BEFORE min-price so cheap derivatives/snacks don't crowd out staple items.
+        order_expr = (
+            "i.id IN (SELECT value FROM json_each(?)) DESC,"
+            " MAX(CASE WHEN p.in_stock=1 THEN 1 ELSE 0 END) DESC,"
+            f" {head_rank},"
+            " CASE WHEN MAX(CASE WHEN p.in_stock=1 THEN 1 ELSE 0 END)=1"
+            " THEN COALESCE(MIN(CASE WHEN p.in_stock=1 AND p.price>0 THEN p.price END),1e20)"
+            " ELSE COALESCE(MIN(CASE WHEN p.price>0 THEN p.price END),1e20) END,"
+            " chains_n DESC, LENGTH(i.name), i.id"
+        )
+        params.extend([json.dumps(sorted(purchased))] + whole_params + [f"{w}%" for w in head] + [limit])
+    else:
+        sellable = ("MAX(CASE WHEN p.price>0 AND p.in_stock=1 THEN 1 ELSE 0 END) DESC, "
+                    if by_name else "")
+        order_expr = f"{sellable}{head_rank}, chains_n DESC, LENGTH(i.name), i.id"
+        params.extend(whole_params + [f"{w}%" for w in head] + [limit])
     sql = ("SELECT i.*, COUNT(DISTINCT p.chain) AS chains_n,"
            " GROUP_CONCAT(DISTINCT p.chain) AS chain_codes"
            f" FROM catalog_items i {join} chain_products p ON p.item_id=i.id AND p.active=1"
            + (_NOT_PLACEHOLDER if by_name else "") +
            f" WHERE {where} GROUP BY i.id"
-           f" ORDER BY {sellable}CASE WHEN {whole} THEN 0 WHEN {prefix} THEN 1 ELSE 2 END,"
-           " chains_n DESC, LENGTH(i.name), i.id LIMIT ?")
+           f" ORDER BY {order_expr} LIMIT ?")
 
     fts_groups: list[str] = []
     for col, variants in forms:
@@ -1809,8 +1831,7 @@ def search_items(query: str, limit: int = 20, conn: sqlite3.Connection | None = 
         f" {join} chain_products p ON p.item_id=i.id AND p.active=1"
         + (_NOT_PLACEHOLDER if by_name else "") +
         f" WHERE catalog_items_fts MATCH ? AND {where} GROUP BY i.id"
-        f" ORDER BY {sellable}CASE WHEN {whole} THEN 0 WHEN {prefix} THEN 1 ELSE 2 END,"
-        " chains_n DESC, LENGTH(i.name), i.id LIMIT ?"
+        f" ORDER BY {order_expr} LIMIT ?"
     )
 
     def _run(db_conn: sqlite3.Connection) -> list[dict]:
