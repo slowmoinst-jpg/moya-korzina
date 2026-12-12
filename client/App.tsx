@@ -12,9 +12,7 @@ import {
   loginDemo,
   logoutSession,
   pushSyncSnapshot,
-  repeatOtherReceipt,
   snapshotSyncBody,
-  type ReceiptSummary,
 } from './api';
 import { KorzinaBridge } from './device';
 import {
@@ -832,28 +830,6 @@ export const App: React.FC = () => {
     [commitWorkspace, notify, navigate]
   );
 
-  const handleRepeatOtherReceipt = useCallback(
-    async (receipt: ReceiptSummary) => {
-      try {
-        const res = await repeatOtherReceipt(receipt.key);
-        const nextSnap: WorkspaceSnapshot = {
-          ...res.snapshot,
-          lastBasketId: res.basketId,
-          repeated: { key: receipt.key, basket: res.basketId },
-        };
-        setWs(nextSnap);
-        saveCachedSnapshot(nextSnap);
-        setSyncDirty(nextSnap.phone, false);
-        setPickedPlace(null);
-        notify(`Чек из ${receipt.store} добавлен в корзину (${res.count} поз.)`);
-        navigate('basket');
-      } catch (err) {
-        notify(err instanceof Error ? err.message : 'Не удалось повторить чек');
-      }
-    },
-    [notify, navigate]
-  );
-
   const handleSelectBasket = useCallback(
     (id: number) => {
       commitWorkspace((prev) => ({ ...prev, lastBasketId: id }));
@@ -1167,10 +1143,8 @@ export const App: React.FC = () => {
         <Suspense fallback={screenFallback}>
         <OrdersScreen
           groupedOrders={groupedOrders}
-          otherReceipts={ws.otherReceipts}
           repeatedKey={ws.repeated?.key ?? null}
           onRepeatOrder={handleRepeatOrder}
-          onRepeatOtherReceipt={handleRepeatOtherReceipt}
           onBack={() => navigate('basket')}
           onOpenSettings={() => navigate('settings')}
         />
