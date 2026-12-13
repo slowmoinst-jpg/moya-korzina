@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import shutil
+import sqlite3
 import tempfile
 import threading
 import time
@@ -27,11 +28,26 @@ DAY = 86400
 # Only the retailer's storefront and known product CDNs are eligible download origins.
 HOSTS = {
     "dixy": ("dixy.ru",), "fixprice": ("fix-price.com", "fix-price.ru"),
-    "lenta": ("lenta.com",), "magnit": ("magnit.ru",),
+    "lenta": ("lenta.com", "utkonos.ru"), "magnit": ("magnit.ru",),
     "metro": ("metro-cc.ru",), "monetka": ("monetka.ru",),
     "perekrestok": ("perekrestok.ru", "x5static.net"), "pyaterochka": ("5ka.ru", "x5static.net"),
     "samokat": ("samokat.ru",), "vkusvill": ("vkusvill.ru",), "vprok": ("vprok.ru",),
 }
+BROWSER_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+    "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
+}
+
+
+def _normalize_url(url: str) -> str:
+    raw = (url or "").strip()
+    if raw.startswith("//"):
+        return "https:" + raw
+    return raw
 
 
 def directory() -> Path:
@@ -44,7 +60,7 @@ def path_for(digest: str) -> Path:
 
 def _allowed(chain: str, url: str) -> bool:
     try:
-        u = urlsplit(url)
+        u = urlsplit(_normalize_url(url))
         return (u.scheme == "https" and not u.username and not u.password and u.port in (None, 443)
                 and any(u.hostname == d or (u.hostname or "").endswith("." + d) for d in HOSTS[chain]))
     except ValueError:
@@ -58,11 +74,12 @@ class SourceBusy(Exception):
 
 
 def _get(chain: str, url: str, pace: Pace, limit: int) -> tuple[str, bytes]:
+    url = _normalize_url(url)
     for _ in range(4):
         if not _allowed(chain, url):
             return "", b""
         pace.wait()
-        with requests.get(url, timeout=(4, 8), allow_redirects=False, stream=True) as r:
+        with requests.get(url, headers=BROWSER_HEADERS, timeout=(4, 8), allow_redirects=False, stream=True) as r:
             if r.is_redirect:
                 target = urljoin(url, r.headers["Location"])
                 if target == url:
@@ -179,11 +196,11 @@ def _save(data: bytes) -> str:
     return digest
 
 
-def warm(row, pace):
-    chain, source = row["chain"], row["image"] or ""
+def warm(row, pace, *, discover: bool = True):
+    chain, source = row["chain"], _normalize_url(row["image"] or "")
     data = _thumbnail(chain, source, pace)
-    if not data:
-        candidate = _discover(row, pace)
+    if not data and discover:
+        candidate = _normalize_url(_discover(row, pace))
         if candidate and candidate != source:
             data = _thumbnail(chain, candidate, pace)
             if data:
@@ -198,12 +215,27 @@ def warm(row, pace):
     return bool(digest)
 
 
-def _batch(chain, limit=20):
-    with store.connect() as db:
-        rows = db.execute("SELECT id,chain,sku,name,image,url FROM chain_products WHERE chain=? AND active=1"
-                          " AND photo_after<=? ORDER BY (photo_after=0) DESC, (COALESCE(image,'')!='') DESC,"
-                          " (price>0 AND in_stock=1) DESC, photo_after, id LIMIT ?",
-                          (chain, int(time.time()), limit)).fetchall()
+def _running_crawls() -> set[str]:
+    try:
+        with store.connect() as db:
+            rows = db.execute("SELECT DISTINCT chain FROM crawl_runs WHERE finished_at IS NULL").fetchall()
+        return {str(r["chain"]) for r in rows if r["chain"]}
+    except sqlite3.Error:
+        return set()
+
+
+def _batch(chain, limit=20, *, cdn_only: bool = False):
+    extra = " AND COALESCE(image,'')!=''" if cdn_only else ""
+    try:
+        with store.connect() as db:
+            rows = db.execute(
+                f"SELECT id,chain,sku,name,image,url FROM chain_products WHERE chain=? AND active=1{extra}"
+                " AND photo_after<=? ORDER BY (photo_after=0) DESC, (COALESCE(image,'')!='') DESC,"
+                " (price>0 AND in_stock=1) DESC, photo_after, id LIMIT ?",
+                (chain, int(time.time()), limit),
+            ).fetchall()
+    except sqlite3.OperationalError:
+        return 30
     if not rows:
         return 300
     pace = Pace(chain=chain)
@@ -211,12 +243,17 @@ def _batch(chain, limit=20):
     saved = 0
     for row in rows:
         try:
-            saved += warm(row, pace)
+            saved += warm(row, pace, discover=not cdn_only)
+        except sqlite3.OperationalError:
+            return 30
         except (SourceBusy, requests.RequestException) as exc:
             delay = exc.delay if isinstance(exc, SourceBusy) else 300
-            with store.connect() as db:
-                db.execute("UPDATE chain_products SET photo_after=? WHERE id=? AND photo_after<=?",
-                           (int(time.time()) + delay, row["id"], int(time.time())))
+            try:
+                with store.connect() as db:
+                    db.execute("UPDATE chain_products SET photo_after=? WHERE id=? AND photo_after<=?",
+                               (int(time.time()) + delay, row["id"], int(time.time())))
+            except sqlite3.OperationalError:
+                pass
             log.info("фото %s: источник временно недоступен, повтор через %d с", chain, delay)
             return delay
         if time.monotonic() - started >= 12:
@@ -240,22 +277,37 @@ def _serve():
                     log.warning("фото: на томе осталось меньше 1 ГБ")
                     time.sleep(300)
                     continue
+                active_crawls = _running_crawls()
+                max_parallel = 2 if active_crawls else 3
                 for _ in range(len(chains)):
                     chain = chains[0]
                     chains.rotate(-1)
+                    if chain in active_crawls:
+                        continue
                     if resume.get(chain, 0) <= time.monotonic():
                         due.append(chain)
-                    if len(due) == 3:
+                    if len(due) == max_parallel:
                         break
                 if due:
-                    with one_crawler():
-                        jobs = [(chain, pool.submit(_batch, chain)) for chain in due]
+                    if active_crawls:
+                        # Во время обхода другой сети скачиваем только готовые CDN-картинки
+                        # чужих сетей (один поток на сеть соблюдён, витрины не трогаем).
+                        jobs = [(chain, pool.submit(_batch, chain, 15, cdn_only=True)) for chain in due]
                         for chain, job in jobs:
                             try:
                                 resume[chain] = time.monotonic() + job.result()
                             except Exception:
                                 log.exception("фото: ошибка обработки %s", chain)
                                 resume[chain] = time.monotonic() + 300
+                    else:
+                        with one_crawler():
+                            jobs = [(chain, pool.submit(_batch, chain)) for chain in due]
+                            for chain, job in jobs:
+                                try:
+                                    resume[chain] = time.monotonic() + job.result()
+                                except Exception:
+                                    log.exception("фото: ошибка обработки %s", chain)
+                                    resume[chain] = time.monotonic() + 300
             except Exception:
                 log.exception("фото: не удалось продолжить обход")
             time.sleep(1 if due else 30)
