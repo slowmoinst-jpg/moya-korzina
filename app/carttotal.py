@@ -89,7 +89,10 @@ class Total:
     goods: float | None = None        # товары до скидки, если сеть их показала
     discount: float | None = None     # скидка, положительным числом
     delivery: float | None = None     # доставка; 0 — «бесплатно»
+    service: float | None = None      # сборка / упаковка / сервисный сбор сети
     minimal: float | None = None      # минимальная сумма заказа по ответу сети
+    free_delivery_from: float | None = None  # порог бесплатной доставки по ответу сети
+    points: float | None = None       # баланс баллов лояльности по ответу сети
     count: int | None = None          # сколько позиций лежит в корзине сети
 
     def as_dict(self) -> dict:
@@ -120,7 +123,10 @@ class Total:
                    source=NETWORK if raw.get("source") == NETWORK else OURS,
                    at=str(raw.get("at") or "")[:19] or _now(),
                    goods=part("goods"), discount=part("discount"),
-                   delivery=part("delivery"), minimal=part("minimal"),
+                   delivery=part("delivery"), service=part("service"),
+                   minimal=part("minimal"),
+                   free_delivery_from=part("free_delivery_from"),
+                   points=part("points"),
                    count=int(count) if count is not None and 0 <= count < 1000 else None)
 
 

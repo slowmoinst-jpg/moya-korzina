@@ -545,3 +545,96 @@ def test_repeat_other_store_receipt_builds_grocery_basket(spa_client):
     by_id = {p["id"]: p["name"] for p in snap["products"]}
     items = {by_id[it["product_id"]]: it["qty"] for it in snap["basketItems"][bid]}
     assert items == {"Йогурт TEOS Греческий 250г": 2.0, "Сыр Бри 100г": 1.0}
+
+
+def test_serialize_quotes_propagates_service_min_free_points_and_expires_stale_going(spa_client):
+    """StoreCartSnapshot: service_fee, min_order, free_delivery_from, delivery=0, points и истечение зависшей сборки."""
+    import time as _time
+    from app import cartrun, phonecart, repo, users
+    from app.web import spa_api
+
+    client, _ = spa_client
+    phone = "79995550191"
+    client.post("/api/auth/login", json={"phone": phone})
+    users.open_workspace(phone)
+    try:
+        # 1. Принять отчёт телефона с бесплатной доставкой (0), сборкой (39), минималкой (900), баллами (250)
+        bid = repo.create_basket("Проверка снимка")
+        stamp = "abcdef123456"
+        phonecart.accept_report({
+            "store": "magnit",
+            "basket": bid,
+            "stamp": stamp,
+            "background": True,
+            "items": [{"name": "Молоко", "sku": "100", "ok": True, "put": 1, "price": 100.0}],
+            "page_totals": [
+                {"kind": "total", "label": "Итого", "amount": 139.0},
+                {"kind": "goods", "label": "Товары", "amount": 100.0},
+                {"kind": "delivery", "label": "Доставка", "amount": 0.0},
+                {"kind": "service", "label": "Сборка", "amount": 39.0},
+                {"kind": "min", "label": "Минимальный заказ", "amount": 900.0},
+                {"kind": "points", "label": "Баллы", "amount": 250.0},
+            ],
+            "api_totals": {
+                "/webgate/v1/checkout/preview": {
+                    "amount": 139.0, "goods": 100.0, "delivery": 0.0,
+                    "service": 39.0, "min_order": 900.0, "free_delivery_from": 2200.0, "points": 250.0,
+                }
+            },
+        })
+        # 2. Зависшая строка GOING старше PHONE_STALE -> должна стать error/lost
+        stale = cartrun.Row(
+            code="dixy", name="Дикси", road=cartrun.PHONE, state=cartrun.GOING,
+            by=cartrun.DEVICE, basket_id=bid, stamp=stamp,
+            beat=_time.time() - cartrun.PHONE_STALE - 30,
+        )
+        stored = cartrun._all()
+        stored["dixy"] = stale.as_dict()
+        import json as _json
+        repo.set_setting(cartrun.KEY, _json.dumps(stored, ensure_ascii=False))
+
+        quotes = spa_api._serialize_quotes(repo.list_stores(), "Москва")
+        mq = quotes["magnit"]
+        assert mq["status"] == "ready"
+        assert mq["delivery_fee"] == 0.0
+        assert mq["service_fee"] == 39.0
+        assert mq["min_order"] == 900.0
+        assert mq["free_delivery_from"] == 2200.0
+        assert mq["bonus_balance"] == 250.0
+        assert mq["store_total"] == 139.0
+        assert mq["source"] == "network"
+
+        dq = quotes["dixy"]
+        assert dq["status"] == "error"
+        assert dq["reason"] == "lost"
+    finally:
+        users.deactivate()
+
+
+def test_cartrun_accept_preserves_existing_mcp_link_for_same_stamp(spa_client):
+    """MCP cart_link (например, Ленты) не затирается отчётом телефона по той же корзине."""
+    from app import cartrun, repo, users
+
+    client, _ = spa_client
+    phone = "79995550192"
+    client.post("/api/auth/login", json={"phone": phone})
+    users.open_workspace(phone)
+    try:
+        bid = repo.create_basket("Лента MCP")
+        stamp = "112233aabbcc"
+        cartrun.save(cartrun.Row(
+            code="lenta", name="Лента", road=cartrun.PHONE, state=cartrun.DONE,
+            by=cartrun.SERVER, basket_id=bid, stamp=stamp,
+            link="https://lenta.com/cart?share=abc",
+        ))
+        updated = cartrun.accept({
+            "store": "lenta",
+            "basket": bid,
+            "stamp": stamp,
+            "landed": ["Молоко"],
+            "total": {"sum": 150.0, "source": "network", "delivery": 0.0},
+        }, by=cartrun.DEVICE)
+        assert updated.link == "https://lenta.com/cart?share=abc"
+        assert updated.total is not None and updated.total.sum == 150.0
+    finally:
+        users.deactivate()

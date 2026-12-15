@@ -255,8 +255,13 @@ var KZ_CARTAPI = (function () {
         path: '/api/customer/1.4.1.0/basket'
       };
     }
+    var meta = {};
+    var minRaw = c.minimalOrderAmount != null ? c.minimalOrderAmount : inv.minimalOrderAmount;
+    if (typeof minRaw === 'number' && minRaw > 0) meta.min_order = minRaw / 100;
+    var freeRaw = inv.freeDeliveryThreshold != null ? inv.freeDeliveryThreshold : c.freeDeliveryAmount;
+    if (typeof freeRaw === 'number' && freeRaw > 0) meta.free_delivery_from = freeRaw / 100;
 
-    return { cart: cart, items: items, total: total };
+    return { cart: cart, items: items, total: total, meta: meta };
   }
 
   /**
@@ -304,7 +309,13 @@ var KZ_CARTAPI = (function () {
       };
     }
 
-    return { cart: cart, items: items, total: total };
+    var meta = {};
+    var minPyat = parseFloat(b.min_order_sum != null ? b.min_order_sum : b.minimal_sum);
+    if (isFinite(minPyat) && minPyat > 0) meta.min_order = minPyat;
+    var freePyat = parseFloat(b.free_delivery_threshold != null ? b.free_delivery_threshold : b.free_delivery_sum);
+    if (isFinite(freePyat) && freePyat > 0) meta.free_delivery_from = freePyat;
+
+    return { cart: cart, items: items, total: total, meta: meta };
   }
 
   /**
@@ -344,22 +355,30 @@ var KZ_CARTAPI = (function () {
 
     var count = parseInt(td.count, 10) || 0;
     var total = null;
+    var meta = {};
     if (count > 0) {
       var base = num(td.baseBskSumm);
       var goods = Math.round(goodsSum * 100) / 100;
       var discount = Math.round((base - goods) * 100) / 100;
+      var delivRaw = td.deliveryPrice != null ? td.deliveryPrice
+        : (td.deliveryCost != null ? td.deliveryCost : td.delivery);
+      var delivery = delivRaw != null ? num(delivRaw) : 0;
       total = {
         amount: num(td.toPay),
         goods: goods,
         base: base,
         discount: discount,
-        delivery: 0,
+        delivery: delivery,
         count: count,
         path: '/ajax/ajax.php calculateDiscounts'
       };
     }
+    var minDixy = td.minOrderSum != null ? num(td.minOrderSum) : (td.minSum != null ? num(td.minSum) : 0);
+    if (minDixy > 0) meta.min_order = minDixy;
+    var freeDixy = td.freeDeliverySum != null ? num(td.freeDeliverySum) : 0;
+    if (freeDixy > 0) meta.free_delivery_from = freeDixy;
 
-    return { cart: cart, items: items, total: total };
+    return { cart: cart, items: items, total: total, meta: meta };
   }
 
   /** Чтение куки по имени в браузере. */
@@ -694,7 +713,8 @@ var KZ_CARTAPI = (function () {
       lines: linesRes,
       cart: lastCart,
       dropped: dropped,
-      total: lastTotal
+      total: lastTotal,
+      meta: (parsed && parsed.meta) || {}
     };
   }
 
@@ -1309,7 +1329,8 @@ var KZ_CARTAPI = (function () {
       lines: linesRes,
       cart: lastCart,
       dropped: dropped,
-      total: lastTotal
+      total: lastTotal,
+      meta: (parsed && parsed.meta) || {}
     };
     if (staleRun) outRes.stale = true;
     return outRes;
@@ -1773,7 +1794,8 @@ var KZ_CARTAPI = (function () {
       lines: linesRes,
       cart: lastCart,
       dropped: dropped,
-      total: lastTotal
+      total: lastTotal,
+      meta: (seen && seen.meta) || {}
     };
   }
 
@@ -1830,11 +1852,22 @@ var KZ_CARTAPI = (function () {
     var s = json && json.summary;
     if (!s || typeof s.totalFinalPrice !== 'number') return null;
     var delivery = 0;
+    var serviceFee = 0;
     var rows = [].concat(s.prices || [], s.additionalPrices || []);
     for (var i = 0; i < rows.length; i++) {
       var r = rows[i];
-      if (r && typeof r.value === 'number' && /доставк/i.test(String(r.title || ''))) delivery += r.value;
+      if (!r || typeof r.value !== 'number') continue;
+      var rt = String(r.title || '');
+      if (/доставк/i.test(rt)) delivery += r.value;
+      else if (/(сборк|упаковк|сервис)/i.test(rt)) serviceFee += r.value;
     }
+    var meta = {};
+    if (serviceFee > 0) meta.service = serviceFee / 100;
+    var minM = s.minOrderPrice != null ? s.minOrderPrice : (s.minimalOrderPrice != null ? s.minimalOrderPrice : s.minOrderAmount);
+    if (typeof minM === 'number' && minM > 0) meta.min_order = minM / 100;
+    var freeM = s.freeDeliveryPrice != null ? s.freeDeliveryPrice : s.freeDeliveryThreshold;
+    if (typeof freeM === 'number' && freeM > 0) meta.free_delivery_from = freeM / 100;
+    if (typeof s.bonusesAvailable === 'number' && s.bonusesAvailable >= 0) meta.points = s.bonusesAvailable;
     var base = parseFloat(s.totalBasePrice) || 0;
     var goods = parseFloat(s.itemsTotalSalePrice) || 0;
     var gone = {};
@@ -1859,6 +1892,7 @@ var KZ_CARTAPI = (function () {
         count: parseInt(s.itemsCount, 10) || 0,
         path: MAGNIT_PREVIEW
       },
+      meta: meta,
       gone: gone
     };
   }
@@ -2063,6 +2097,7 @@ var KZ_CARTAPI = (function () {
       cart: lastCart,
       dropped: dropped,
       total: total,
+      meta: (pv && pv.meta) || {},
       // Сервис, формат, магазин и способ, по которым шли запросы (1.55): приложение пишет их в хронику.
       place: MAGNIT_SERVICE[kind] + '/' + kind + '/' + shop + '/' + delivery,
       tpl: false
@@ -2268,13 +2303,27 @@ var KZ_CARTAPI = (function () {
     }
 
     var fees = 0;
+    var packingFee = 0;
+    var deliveryOnly = 0;
     var services = Array.isArray(c.services) ? c.services : [];
     for (var s = 0; s < services.length; s++) {
-      // shortcut: корзина ниже минимального заказа идёт без доплаты, как в итоге сети; понадобится
-      // показать её человеку — отдать отдельной строкой («min» у сервера).
-      if (services[s] && services[s].type === 'FLEXIBLE_DELIVERY') continue;
-      fees += parseFloat(services[s] && services[s].totalPrice) || 0;
+      var svc = services[s];
+      if (!svc || svc.type === 'FLEXIBLE_DELIVERY') continue;
+      var svcPrice = parseFloat(svc.totalPrice) || 0;
+      fees += svcPrice;
+      if (svc.type === 'PACKING' || /(сборк|упаковк|сервис)/i.test(String(svc.name || ''))) {
+        packingFee += svcPrice;
+      } else {
+        deliveryOnly += svcPrice;
+      }
     }
+    var meta = {};
+    if (packingFee > 0) {
+      meta.service = packingFee / 100;
+      meta.delivery = deliveryOnly / 100;
+    }
+    var minSam = c.minCartPrice != null ? c.minCartPrice : c.minOrderPrice;
+    if (typeof minSam === 'number' && minSam > 0) meta.min_order = minSam / 100;
 
     var total = null;
     if (count > 0) {
@@ -2283,7 +2332,7 @@ var KZ_CARTAPI = (function () {
         goods: goods / 100,
         base: base / 100,
         discount: Math.max(0, base - goods) / 100,
-        delivery: fees / 100,   // сборка, упаковка и доставка одной суммой: отдельных полей у отчёта нет
+        delivery: fees / 100,   // сборка, упаковка и доставка одной суммой для совместимости; раздельно — в meta
         count: count,
         path: '/v2/carts/get'
       };
@@ -2293,6 +2342,7 @@ var KZ_CARTAPI = (function () {
       cart: cart,
       items: items,
       total: total,
+      meta: meta,
       cartId: c.cartId,
       version: c.version,
       promocode: c.promocode,
@@ -2637,7 +2687,7 @@ var KZ_CARTAPI = (function () {
       dropped += Math.max(0, dOp.from - Math.max(dOp.to, live[dOp.sku] || 0));
     }
 
-    return { ok: true, ms: Date.now() - tStart, lines: linesRes, cart: live, dropped: dropped, total: parsed.total, tpl: false };
+    return { ok: true, ms: Date.now() - tStart, lines: linesRes, cart: live, dropped: dropped, total: parsed.total, meta: parsed.meta || {}, tpl: false };
   }
 
   // --- Впрок (vprok.ru), 1.62. Протокол снят в окне приложения на эмуляторе 16.11.2026.
@@ -2674,7 +2724,11 @@ var KZ_CARTAPI = (function () {
       if (typeof p.price === 'number' && p.price > 0) prices[sku] = p.price;
       if (p.isNotAvailable === true || p.isInStock === false) gone[sku] = true;
     }
-    return { cart: cart, frac: frac, prices: prices, gone: gone };
+    var out = { cart: cart, frac: frac, prices: prices, gone: gone };
+    if (json.options && typeof json.options.minSum === 'number' && json.options.minSum > 0) {
+      out.meta = { min_order: json.options.minSum };
+    }
+    return out;
   }
 
   async function runVprok(input, linesIn, pauseMs, burst, tStart, makeFail) {
@@ -2783,7 +2837,7 @@ var KZ_CARTAPI = (function () {
       dropped += Math.max(0, drops[dj].from - Math.max(drops[dj].to, cur.cart[drops[dj].sku] || 0));
     }
     w.__kzVprokCart = { at: Date.now(), parsed: cur };
-    return { ok: true, ms: Date.now() - tStart, lines: linesRes, cart: cur.cart, dropped: dropped, total: null, tpl: false };
+    return { ok: true, ms: Date.now() - tStart, lines: linesRes, cart: cur.cart, dropped: dropped, total: null, meta: cur.meta || {}, tpl: false };
   }
 
   return {

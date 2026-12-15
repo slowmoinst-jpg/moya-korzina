@@ -932,8 +932,10 @@ public class MainActivity extends Activity {
     private static final int READ_RETRY_MS = 700;
 
     // ── Фоновая сборка (1.13) ──
-    /** Через сколько после последней правки корзины начинать: 300 мс (правки подряд не теряются, устаревшую сборку сменяет новая). */
+    /** Через сколько после последней правки корзины начинать: 300 мс для одиночного клика, 900 мс при серии быстрых правок. */
     private static final int DEBOUNCE_MS = 300;
+    private static final int BURST_DEBOUNCE_MS = 900;
+    private static final long BURST_WINDOW_MS = 1500;
     /** Хвост (поиск незнакомых) начинается, когда корзину столько не правили и экрана не касались (tailLater). */
     private static final int TAIL_QUIET_MS = 10000;
     /**
@@ -1090,6 +1092,32 @@ public class MainActivity extends Activity {
     private final Map<String, List<Runnable>> prefetchWaiters = new HashMap<>();
 
     private String cartApiJsCached = null;
+    private NativeCartEngine nativeEngine = null;
+
+    private NativeCartEngine nativeCartEngine() {
+        if (nativeEngine == null) {
+            nativeEngine = new NativeCartEngine(this, handler);
+        }
+        return nativeEngine;
+    }
+
+    private String nativeUserAgent() {
+        try {
+            if (web != null && web.getSettings() != null) {
+                String ua = web.getSettings().getUserAgentString();
+                if (ua != null && !ua.isEmpty()) return ua;
+            }
+        } catch (Exception ignored) { }
+        return "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36 KorzinaApp/1.33";
+    }
+
+    private WebView ensureView(CartRun r) {
+        if (r != null && r.view == null && r.slot != null) {
+            if (r.slot.view == null) r.slot.view = hiddenView(r.slot.chain);
+            r.view = r.slot.view;
+        }
+        return r != null ? r.view : null;
+    }
 
     private static String cartApiOrigin(String chain) {
         if ("perekrestok".equals(chain)) return "https://www.perekrestok.ru";
@@ -2128,7 +2156,7 @@ public class MainActivity extends Activity {
         final int chain;
         final String code;
         final String name;
-        final WebView view;      // где кладём: окно человека или скрытое окно сети
+        WebView view;      // где кладём: окно человека или скрытое окно сети (для нативного HTTP — лениво)
         final Slot slot;         // фоновая сборка — её скрытое окно; null — «Собрать» человека
         JSONArray linesOverride = null; // Позиции для сборки доли сплита
         // Сборка после «Заказать» (1.19): номер заказа и отпечаток корзины. Сервер отвечает на
@@ -2252,6 +2280,7 @@ public class MainActivity extends Activity {
         Runnable keepAlive;      // поддержание кук ServicePipe (Пятёрочка) в актуальном состоянии
         long heldSince = 0;      // с какого времени окно ждёт сети с запросами (API_HEAD_MS)
         long changedAt = 0;      // когда человек тронул корзину: отчёт сети несёт время от касания (1.29)
+        long lastSoonAt = 0;     // когда последний раз планировали soon(): для склейки серии быстрых правок
         int changedPid = 0;      // какой товар тронул: его давний отказ перепроверяем первым
         long planAsked = 0;      // когда спросили наряд без сборки (fetchPlan)
         long robotsAt = 0;       // когда supersede повёл окно на robots.txt: новая сборка загрузку не повторяет
@@ -2300,6 +2329,7 @@ public class MainActivity extends Activity {
     private void supersede(CartRun r) {
         Slot s = r.slot;
         r.stopped = true;
+        if (nativeEngine != null && !r.apiKey.isEmpty()) nativeEngine.markSuperseded(r.apiKey);
         if (s.run == r) s.run = null;
         Log.i(TAG, r.name + ": корзина поменялась — собираю заново");
         // Окно сети с запросами — сразу на robots.txt (1.36): страницу поиска, брошенную хвостом, новая
@@ -2343,6 +2373,7 @@ public class MainActivity extends Activity {
         r.at = from;
         r.tail = true;
         r.linkDone = false;
+        ensureView(r);
         r.apiTried = false;
         r.cartRead = false;
         s.run = r;
@@ -4129,6 +4160,7 @@ public class MainActivity extends Activity {
         // Память корзины (cartapi.js) старше этого мига не в счёт: на странице сети её меняют касаниями (1.41).
         // Возврат на robots.txt корзину не трогает — память, прочитанная заранее, остаётся годной.
         if (r.slot != null && !url.endsWith("/robots.txt")) r.slot.movedAt = System.currentTimeMillis();
+        ensureView(r);
         r.view.evaluateJavascript("window.__kzStale=1", null);
         r.view.loadUrl(url);
     }
@@ -5711,7 +5743,7 @@ public class MainActivity extends Activity {
                 // правка не ждёт загрузки окна, до 1,1 с (замер 09.11.2026). По одному, с шагом:
                 // пять окон разом занимали главный поток на секунды, и касание человека ждало
                 // (эмулятор под нагрузкой, 10.11.2026: «приложение не отвечает»).
-                if (s.view == null && s.run == null && cartApiOrigin(code) != null) {
+                if (s.view == null && s.run == null && cartApiOrigin(code) != null && !NativeCartEngine.supports(code)) {
                     final Slot cold = s;
                     handler.postDelayed(() -> {
                         if (cold.view != null || cold.run != null || away) return;
@@ -5880,10 +5912,10 @@ public class MainActivity extends Activity {
         return false;
     }
 
-    /** Другая сеть с запросами (cartapi.js) вот-вот начнёт или ещё кладёт. */
+    /** Другая сеть с запросами через WebView (cartapi.js) вот-вот начнёт или ещё кладёт. */
     private boolean apiRunning(Slot self) {
         for (Slot o : slots.values()) {
-            if (o == self || cartApiOrigin(o.code) == null) continue;
+            if (o == self || cartApiOrigin(o.code) == null || NativeCartEngine.supports(o.code)) continue;
             if (o.run != null ? !o.run.tail && !o.run.apiOver : o.soon != null) return true;
         }
         return false;
@@ -6432,15 +6464,18 @@ public class MainActivity extends Activity {
         return HEAL_BLOCKED + " (" + what + "): к узлу корзин не хожу " + HEAL_BLOCK_MS / 60000 + " мин";
     }
 
-    /** Запустить сборку в сети через DEBOUNCE_MS: каждая новая правка корзины отодвигает запуск. */
+    /** Запустить сборку в сети через DEBOUNCE_MS (или BURST_DEBOUNCE_MS при серии быстрых правок). */
     private void soon(final Slot s) {
+        long now = SystemClock.uptimeMillis();
+        boolean burst = s.soon != null || (s.lastSoonAt > 0 && now - s.lastSoonAt < BURST_WINDOW_MS);
+        s.lastSoonAt = now;
         if (s.soon != null) handler.removeCallbacks(s.soon);
         if (s.keepAlive != null) {
             handler.removeCallbacks(s.keepAlive);
             s.keepAlive = null;
         }
         s.soon = () -> startBackground(s);
-        handler.postDelayed(s.soon, DEBOUNCE_MS);
+        handler.postDelayed(s.soon, burst ? BURST_DEBOUNCE_MS : DEBOUNCE_MS);
         touchBusy();
     }
 
@@ -6457,9 +6492,8 @@ public class MainActivity extends Activity {
             handler.removeCallbacks(s.sleep);
             s.sleep = null;
         }
-        // shortcut: окно сети без запросов создаётся сразу, и пустую сборку rest() паркует на robots.txt, пока другие
-        // сети ждут ответа; задержит их замер холодного старта — создавать окно с нарядом (CartRun.view не final).
-        if (s.view == null) s.view = hiddenView(s.chain);
+        // Для сетей с нативным HTTP-движком скрытый WebView не создаём: 0 рендера и ~5 МБ вместо 500 МБ.
+        if (s.view == null && !NativeCartEngine.supports(s.code)) s.view = hiddenView(s.chain);
         final CartRun r = new CartRun(s.chain, s.view, s);
         r.basket = lastCollect.optInt("basket", -1);
         r.stamp = s.pending;
@@ -6582,7 +6616,10 @@ public class MainActivity extends Activity {
                 // Идущей записи говорим, что её догнали (1.46): итог прежней корзины адаптер не читает, и
                 // запрос за ним не занимает место в темпе у записи следующей сборки (cartapi.js, newer).
                 // Только Дикси: адаптеры остальных сетей флаг не читают.
-                else if ("dixy".equals(s.code) && !stamp.equals(run.stamp) && !run.apiKey.isEmpty()
+                else if (NativeCartEngine.supports(s.code) && !stamp.equals(run.stamp)
+                        && !run.apiKey.isEmpty() && nativeEngine != null) {
+                    nativeEngine.markSuperseded(run.apiKey);
+                } else if ("dixy".equals(s.code) && !stamp.equals(run.stamp) && !run.apiKey.isEmpty()
                         && run.view != null) {
                     run.view.evaluateJavascript("window.__kzNewer=" + JSONObject.quote(run.apiKey), null);
                 }
@@ -6857,6 +6894,14 @@ public class MainActivity extends Activity {
             return;
         }
 
+        // Нативный HTTP-движок (Магнит, METRO, Перекрёсток, Самокат, Впрок): идём напрямую без WebView/robots.txt.
+        if (NativeCartEngine.supports(r.code)) {
+            runCartApiPayload(r, origin, rest, skippedLines, skippedReasons, linesInput, inputLinesBySku);
+            return;
+        }
+
+        ensureView(r);
+
         // Только готовая robots.txt: страница сети, брошенная хвостом, могла ещё уходить по
         // loadUrl, и скрипт адаптера пропал бы вместе с ней (ждали бы CARTAPI_WAIT_MS).
         final String robots = origin + "/robots.txt";
@@ -6970,13 +7015,23 @@ public class MainActivity extends Activity {
             return;
         }
 
+        if (collectionBudgetExpired(r)) return;
+        if (NativeCartEngine.supports(r.code)) {
+            r.apiAt = SystemClock.uptimeMillis();
+            r.apiOver = false;
+            nativeCartEngine().execute(input, nativeUserAgent(), res -> {
+                if (!alive(r)) return;
+                handleCartApiResult(r, origin, res, rest, skippedLines, skippedReasons, linesInput, inputLinesBySku);
+            });
+            return;
+        }
+
         String script = cartApiScript();
         if (script.isEmpty()) {
             apiGaveUp(r, "в приложении нет cartapi.js");
             return;
         }
 
-        if (collectionBudgetExpired(r)) return;
         String execCode = script + ";" + CARTAPI_START.replace("%s", input.toString());
         r.apiAt = SystemClock.uptimeMillis();
         if ("pyaterochka".equals(r.code)) r.pyatPhase = "request";
@@ -7305,12 +7360,15 @@ public class MainActivity extends Activity {
         JSONObject cartObj = new JSONObject();
         JSONArray totals = new JSONArray();
         JSONObject totalObj = res.optJSONObject("total");
+        JSONObject metaObj = res.optJSONObject("meta");
         if (totalObj != null) {
             r.cartRead = true;
             double amount = totalObj.optDouble("amount", 0);
             double goods = totalObj.optDouble("goods", 0);
             double base = totalObj.optDouble("base", 0);
-            double delivery = totalObj.optDouble("delivery", 0);
+            double delivery = (metaObj != null && metaObj.has("delivery"))
+                    ? metaObj.optDouble("delivery", 0)
+                    : totalObj.optDouble("delivery", 0);
             int count = totalObj.optInt("count", 0);
             String path = totalObj.optString("path", "");
 
@@ -7330,22 +7388,26 @@ public class MainActivity extends Activity {
                 goodsRow.put("row", "Товары " + money(goods) + " (ответ сети)");
                 totals.put(goodsRow);
 
-                if (delivery > 0) {
+                // Всегда передаём доставку, включая 0 ₽ («Бесплатно»), чтобы расчёт не падал на статичный тариф!
+                if (totalObj.has("delivery") || (metaObj != null && metaObj.has("delivery"))) {
                     JSONObject delRow = new JSONObject();
                     delRow.put("kind", "delivery");
                     delRow.put("label", "Доставка");
-                    delRow.put("amount", delivery);
-                    delRow.put("row", "Доставка " + money(delivery) + " (ответ сети)");
+                    delRow.put("amount", Math.max(0, delivery));
+                    delRow.put("row", delivery > 0 ? "Доставка " + money(delivery) + " (ответ сети)" : "Доставка бесплатно (ответ сети)");
                     totals.put(delRow);
                 }
 
-                double service = amount - goods - delivery;
+                double service = (metaObj != null && metaObj.has("service"))
+                        ? metaObj.optDouble("service", 0)
+                        : (amount - goods - delivery);
                 if (service > 0.005) {
+                    double srvRounded = Math.round(service * 100.0) / 100.0;
                     JSONObject srvRow = new JSONObject();
                     srvRow.put("kind", "service");
                     srvRow.put("label", "Сборка");
-                    srvRow.put("amount", Math.round(service * 100.0) / 100.0);
-                    srvRow.put("row", "Сборка " + money(service) + " (ответ сети)");
+                    srvRow.put("amount", srvRounded);
+                    srvRow.put("row", "Сборка " + money(srvRounded) + " (ответ сети)");
                     totals.put(srvRow);
                 }
 
@@ -7355,8 +7417,34 @@ public class MainActivity extends Activity {
                 pathData.put("goods", goods);
                 pathData.put("base", base);
                 pathData.put("discount", totalObj.optDouble("discount", 0));
-                pathData.put("delivery", delivery);
+                pathData.put("delivery", Math.max(0, delivery));
+                if (service > 0.005) pathData.put("service", Math.round(service * 100.0) / 100.0);
                 pathData.put("count", count);
+                if (metaObj != null) {
+                    if (metaObj.optDouble("min_order", 0) > 0) {
+                        double mo = metaObj.optDouble("min_order");
+                        pathData.put("min_order", mo);
+                        JSONObject minRow = new JSONObject();
+                        minRow.put("kind", "min");
+                        minRow.put("label", "Минимальный заказ");
+                        minRow.put("amount", mo);
+                        minRow.put("row", "Минимальный заказ " + money(mo) + " (ответ сети)");
+                        totals.put(minRow);
+                    }
+                    if (metaObj.optDouble("free_delivery_from", 0) > 0) {
+                        pathData.put("free_delivery_from", metaObj.optDouble("free_delivery_from"));
+                    }
+                    if (metaObj.has("points") && metaObj.optDouble("points", -1) >= 0) {
+                        double pts = metaObj.optDouble("points");
+                        pathData.put("points", pts);
+                        JSONObject ptsRow = new JSONObject();
+                        ptsRow.put("kind", "points");
+                        ptsRow.put("label", "Баллы");
+                        ptsRow.put("amount", pts);
+                        ptsRow.put("row", "Баллы " + money(pts) + " (ответ сети)");
+                        totals.put(ptsRow);
+                    }
+                }
                 apiMap.put(path, pathData);
 
                 cartObj.put("totals", totals);
@@ -7365,7 +7453,18 @@ public class MainActivity extends Activity {
                 cartObj.put("count", count);
             } catch (Exception ignored) { }
         } else {
-            try { cartObj.put("totals", totals); } catch (Exception ignored) { }
+            try {
+                if (metaObj != null && metaObj.optDouble("min_order", 0) > 0) {
+                    double mo = metaObj.optDouble("min_order");
+                    JSONObject minRow = new JSONObject();
+                    minRow.put("kind", "min");
+                    minRow.put("label", "Минимальный заказ");
+                    minRow.put("amount", mo);
+                    minRow.put("row", "Минимальный заказ " + money(mo) + " (ответ сети)");
+                    totals.put(minRow);
+                }
+                cartObj.put("totals", totals);
+            } catch (Exception ignored) { }
         }
 
         if (reckoned && r.slot != null) {
@@ -7447,6 +7546,7 @@ public class MainActivity extends Activity {
         }
         if (r.lines.length() == 0) {
             if (shouldDrop(r) && hasExcess(r)) {
+                ensureView(r);
                 if (r.slot != null && storedTpl(r.code) != null) {
                     r.learned = true;
                     r.learnTried = true;
@@ -7461,6 +7561,7 @@ public class MainActivity extends Activity {
             endBackground(r, "empty", note.isEmpty() ? "позиции корзины этой сети незнакомы" : note);
             return;
         }
+        ensureView(r);
         final Runnable proceed = () -> {
             JSONArray fresh = new JSONArray(), more = new JSONArray(), kept = new JSONArray();
             for (int i = 0; i < r.lines.length(); i++) {
@@ -7612,9 +7713,8 @@ public class MainActivity extends Activity {
             handler.postDelayed(s.keepAlive, left);
         }
 
-        // Окно сети с запросами не убираем: на robots.txt скриптов сети нет, а открыть его заново —
-        // секунда-две из пяти, отведённых на правку (1.28).
-        if (cartApiOrigin(s.code) != null) return;
+        // Окно WebView-сети с запросами не убираем (Пятёрочка, Дикси); нативным HTTP-сетям WebView не нужен.
+        if (cartApiOrigin(s.code) != null && !NativeCartEngine.supports(s.code)) return;
         s.sleep = () -> {
             s.sleep = null;
             if (s.run != null || s.view == null) return;
@@ -9004,6 +9104,10 @@ public class MainActivity extends Activity {
                 s.view.destroy();
                 s.view = null;
             }
+        }
+        if (nativeEngine != null) {
+            nativeEngine.shutdown();
+            nativeEngine = null;
         }
         super.onDestroy();
     }

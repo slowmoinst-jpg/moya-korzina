@@ -29,7 +29,7 @@ from app.models import Candidate, PriceSnapshot
 
 log = logging.getLogger(__name__)
 
-MCP_URL = "https://mcp001.vkusvill.ru/mcp"
+MCP_URL = "https://mcp.vkusvill.ru/mcp"
 SITE_URL = "https://vkusvill.ru"
 CART_LIMIT = 20                      # потолок объявлен самим ВкусВиллом
 MIN_QTY, MAX_QTY = 0.01, 40.0        # границы количества в одной позиции

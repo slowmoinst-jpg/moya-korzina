@@ -54,6 +54,7 @@ export interface StoreProductPrice {
   in_stock: boolean;
   fetched_at: string;
   source: 'live' | 'fallback';
+  from_cart?: boolean;
 }
 
 export interface Basket {
@@ -114,6 +115,8 @@ export interface StoreBreakdown {
   offer_id: number | null;
   lines: VariantLine[];
   below_min_order: boolean;
+  min_order_effective?: number;
+  free_delivery_from_effective?: number;
   address_checked: string | null;
   live_verified: boolean;
 }
@@ -198,11 +201,14 @@ export interface StoreCartQuote {
   goods_total: number | null;
   delivery_fee: number | null;
   service_fee: number;
+  min_order?: number | null;
+  free_delivery_from?: number | null;
   promo_discount: number;
   promo_label: string | null;
   bonus_balance: number;
   bonus_max_use: number;
   store_total: number | null;
+  source?: 'network' | 'ours' | null;
   note: string | null;
   cart_link?: string | null;
 }

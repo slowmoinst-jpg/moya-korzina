@@ -36,16 +36,19 @@ _SSE_DATA = re.compile(r"^data:\s*(.+)$", re.M)
 _SESSIONS: dict[str, str | None] = {}
 
 
-def _headers(url: str) -> dict[str, str]:
+def _headers(url: str, bearer_token: str | None = None) -> dict[str, str]:
     head = {
         "Content-Type": "application/json",
         "Accept": "application/json, text/event-stream",
+        "MCP-Protocol-Version": PROTOCOL_VERSION,
         "User-Agent": USER_AGENT,
         "Accept-Language": "ru-RU,ru;q=0.9",
     }
     session = _SESSIONS.get(url)
     if session:
         head["Mcp-Session-Id"] = session
+    if bearer_token:
+        head["Authorization"] = f"Bearer {bearer_token}"
     return head
 
 
@@ -62,7 +65,8 @@ def _decode(body: str) -> dict | None:
     return None
 
 
-def _post(url: str, store_code: str, payload: dict) -> dict | None:
+def _post(url: str, store_code: str, payload: dict,
+          bearer_token: str | None = None) -> dict | None:
     if api_disabled(store_code):
         return None
     try:
@@ -71,7 +75,8 @@ def _post(url: str, store_code: str, payload: dict) -> dict | None:
         return None
     timeout = float(config.get("connectors.timeout_sec", 10) or 10)
     try:
-        resp = requests.post(url, headers=_headers(url), json=payload, timeout=timeout)
+        resp = requests.post(url, headers=_headers(url, bearer_token=bearer_token),
+                             json=payload, timeout=timeout)
     except Exception as exc:  # noqa: BLE001
         log.warning("%s: MCP %s недоступен (%s)", store_code, url, exc)
         note_failure(store_code)
@@ -107,7 +112,8 @@ def list_tools(url: str, store_code: str) -> list[dict]:
 
 
 def call_tool(url: str, store_code: str, tool: str, arguments: dict,
-              cache_key: str | None = None) -> Any | None:
+              cache_key: str | None = None,
+              bearer_token: str | None = None) -> Any | None:
     """Вызов инструмента. Возвращает разобранный ответ инструмента либо None.
 
     Инструменты MCP отдают результат текстом внутри content[]; у обоих серверов это
@@ -121,7 +127,7 @@ def call_tool(url: str, store_code: str, tool: str, arguments: dict,
                "params": {"name": tool, "arguments": arguments}}
 
     def run() -> Any | None:
-        data = _post(url, store_code, payload)
+        data = _post(url, store_code, payload, bearer_token=bearer_token)
         if not data:
             return None
         if data.get("error"):

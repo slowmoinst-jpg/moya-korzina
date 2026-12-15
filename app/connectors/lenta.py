@@ -276,7 +276,7 @@ def _weight_rules(sku: int, location: Location | None) -> dict | None:
     try:
         answer = mcp_client.call_tool(MCP_URL, "lenta", "storefront_product_details",
                                       {"id": int(sku), **where},
-                                      cache_key=f"weight:{sku}:{sorted(where.items())}")
+                                      cache_key=f"product:{sku}:{sorted(where.items())}")
     except Exception as exc:  # noqa: BLE001 — сеть не ответила: это не повод падать
         log.info("lenta: карточка %s для развеса не пришла (%s)", sku, exc)
         return None

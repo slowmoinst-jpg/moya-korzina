@@ -1825,9 +1825,58 @@ def _delivery(report: dict, total: float) -> float | None:
     """
     for row in report.get("page_totals") or []:
         amount = row.get("amount")
-        if row.get("kind") == "delivery" and amount is not None and amount < total:
+        if row.get("kind") == "delivery" and amount is not None and (amount == 0 or amount < total):
             return amount
     return None
+
+
+def _api_field(report: dict, *keys: str) -> float | None:
+    """Прочитать числовое поле из api_totals отчёта телефона."""
+    api_totals = report.get("api_totals")
+    if not isinstance(api_totals, dict):
+        return None
+    for data in api_totals.values():
+        if not isinstance(data, dict):
+            continue
+        for k in keys:
+            val = data.get(k)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0:
+                return round(float(val), 2)
+    return None
+
+
+def _service(report: dict, total: float) -> float | None:
+    """Сборка, упаковка и сервисный сбор сети."""
+    val = _page(report, "service")
+    if val is not None and 0 <= val < total:
+        return round(float(val), 2)
+    api_val = _api_field(report, "service", "service_fee")
+    if api_val is not None and 0 <= api_val < total:
+        return api_val
+    return None
+
+
+def _minimal(report: dict) -> float | None:
+    """Минимальная сумма заказа из ответа сети."""
+    val = _page(report, "min")
+    if val is not None and val > 0:
+        return round(float(val), 2)
+    api_val = _api_field(report, "min_order", "minimal")
+    return api_val if api_val and api_val > 0 else None
+
+
+def _free_delivery_from(report: dict) -> float | None:
+    """Порог бесплатной доставки из ответа сети."""
+    api_val = _api_field(report, "free_delivery_from")
+    return api_val if api_val and api_val > 0 else None
+
+
+def _points(report: dict) -> float | None:
+    """Баланс баллов лояльности из ответа сети."""
+    val = _page(report, "points")
+    if val is not None and val >= 0:
+        return round(float(val), 2)
+    return _api_field(report, "points", "bonus_balance")
 
 
 def _learn(report: dict) -> None:
@@ -2115,9 +2164,28 @@ def _to_row(report: dict) -> None:
             # итог сети — товары − скидки + доставка + сборка, app/netprice.py).
             paid = network is not None or any(
                 r.get("kind") == "total" for r in report.get("page_totals") or [])
+            pts = _points(report)
             total = {"sum": amount, "source": cartrun.NETWORK if paid else cartrun.OURS,
                      "goods": goods, "discount": discount, "delivery": _delivery(report, amount),
+                     "service": _service(report, amount),
+                     "minimal": _minimal(report),
+                     "free_delivery_from": _free_delivery_from(report),
+                     "points": pts,
                      "count": network["count"] if network else report.get("cart_count")}
+            if pts is not None and report.get("store"):
+                try:
+                    from app import store_accounts
+                    store_accounts.mark_connected(str(report["store"]), points=pts)
+                except Exception:  # noqa: BLE001 — обновление баллов не должно ронять отчёт
+                    pass
+        elif _minimal(report) is not None:
+            # Например, Впрок: итог с доставкой неизвестен, но минималка (options.minSum) живая
+            pts = _points(report)
+            total = {"sum": 0.0, "source": cartrun.OURS,
+                     "minimal": _minimal(report),
+                     "free_delivery_from": _free_delivery_from(report),
+                     "points": pts,
+                     "count": report.get("cart_count")}
         items = report.get("items") or []
         kept = sum(1 for item in items if item.get("ok") and item.get("how") == "kept")
         note = ("собрано с телефона само, пока была открыта корзина" if report.get("background")

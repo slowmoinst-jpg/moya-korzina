@@ -51,6 +51,13 @@ def test_mcp_ok_payload_rejects_failed_answers():
     assert mcp_client.ok_payload("строка") is None
 
 
+def test_mcp_headers_include_protocol_version():
+    """ВкусВилл с 12.2026 отвечает 400 -32020 без заголовка MCP-Protocol-Version."""
+    headers = mcp_client._headers(vkusvill.MCP_URL)
+    assert headers["MCP-Protocol-Version"] == mcp_client.PROTOCOL_VERSION
+    assert "text/event-stream" in headers["Accept"]
+
+
 # ---------- ВкусВилл ----------
 VV_SEARCH = {"ok": True, "data": {"items": [
     {"id": 609, "xml_id": 609, "name": "Огурцы короткоплодные",
