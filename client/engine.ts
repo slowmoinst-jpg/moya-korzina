@@ -261,7 +261,7 @@ export function buildBoardClient(
     const minOrderShortfall = Math.round(
       variant.stores.reduce((acc, s) => {
         if (!s.below_min_order) return acc;
-        const minOrder = minOrderByCode.get(s.store_code) || 0;
+        const minOrder = s.min_order_effective ?? minOrderByCode.get(s.store_code) ?? 0;
         return acc + Math.max(0, minOrder - s.subtotal);
       }, 0) * 100
     ) / 100;

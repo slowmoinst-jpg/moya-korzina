@@ -238,6 +238,7 @@ def _bulk_latest_prices(product_ids: list[int] | None = None) -> dict[str, dict[
                  CASE WHEN p.in_stock=1 AND p.fetched_at>=? THEN p.price END, p.fetched_at DESC, p.id DESC
         """, (cutoff, cutoff, point, *params, cutoff, cutoff, cutoff, cutoff)
     )
+    from app import personal
     prices: dict[str, dict[str, dict]] = {}
     for r in rows:
         pid_key = str(int(r["product_id"]))
@@ -247,17 +248,29 @@ def _bulk_latest_prices(product_ids: list[int] | None = None) -> dict[str, dict[
             continue
         raw_unit = str(r["unit"] or "pcs")
         unit = "kg" if raw_unit == "kg" else "pcs"
+        sku_str = str(r["sku"] or "")
+        raw_name_str = str(r["raw_name"] or "")
+        price_val = float(r["price"])
+        ppk_val = float(r["price_per_kg"]) if r["price_per_kg"] is not None else None
+        raw_source = r["source"]
+        if raw_source != "cart" and price_val > 0:
+            discounted, _coupon = personal.best(code, sku_str, raw_name_str, price_val)
+            if discounted < price_val:
+                if ppk_val is not None:
+                    ppk_val = round(ppk_val * (discounted / price_val), 2)
+                price_val = discounted
         by_store[code] = {
             "store_code": code,
-            "sku": str(r["sku"] or ""),
-            "raw_name": str(r["raw_name"] or ""),
-            "price": float(r["price"]),
+            "sku": sku_str,
+            "raw_name": raw_name_str,
+            "price": price_val,
             "unit": unit,
             "weight_g": float(r["weight_g"]) if r["weight_g"] is not None else None,
-            "price_per_kg": float(r["price_per_kg"]) if r["price_per_kg"] is not None else None,
+            "price_per_kg": ppk_val,
             "in_stock": bool(r["in_stock"]),
             "fetched_at": str(r["fetched_at"] or _now_iso()),
-            "source": "fallback" if r["source"] == "fallback" else "live",
+            "source": "fallback" if raw_source == "fallback" else "live",
+            "from_cart": raw_source == "cart",
         }
     return prices
 
@@ -308,6 +321,15 @@ def _serialize_quotes(stores: list, address: str | None) -> dict[str, dict]:
         row = cartrun.Row.of(raw_runs.get(st.code))
         if not row or row.state == cartrun.IDLE:
             continue
+        if row.state == cartrun.GOING and not cartrun.alive(row):
+            lost = row.by == cartrun.DEVICE
+            row = cartrun.Row(
+                **{**row.__dict__,
+                   "state": cartrun.FAILED,
+                   "lost": lost,
+                   "now": "",
+                   "note": cartrun.PHONE_LOST if lost else row.note}
+            )
         if row.state == cartrun.GOING:
             status = "collecting"
         elif row.state in (cartrun.DONE, cartrun.SENT):
@@ -325,7 +347,9 @@ def _serialize_quotes(stores: list, address: str | None) -> dict[str, dict]:
         avail = len(row.landed or [])
         total_cnt = int(row.planned or (avail + len(missing_names)))
         acc = by_code.get(st.code)
-        bonus_bal = float(acc.points) if (acc and acc.points is not None) else 0.0
+        tot_pts = float(tot.points) if (tot and tot.points is not None) else None
+        acc_pts = float(acc.points) if (acc and acc.points is not None) else 0.0
+        bonus_bal = tot_pts if (tot_pts is not None and tot_pts > 0) else acc_pts
         raw_link = str(row.link or "").strip()
         cart_link = raw_link if raw_link.startswith(("http://", "https://")) else None
         out[st.code] = {
@@ -340,12 +364,19 @@ def _serialize_quotes(stores: list, address: str | None) -> dict[str, dict]:
             "missing_names": missing_names,
             "goods_total": float(tot.goods) if (tot and tot.goods is not None) else None,
             "delivery_fee": float(tot.delivery) if (tot and tot.delivery is not None) else None,
-            "service_fee": 0.0,
+            "service_fee": float(tot.service) if (tot and tot.service is not None) else 0.0,
+            "min_order": float(tot.minimal) if (tot and tot.minimal is not None) else None,
+            "free_delivery_from": (
+                float(tot.free_delivery_from)
+                if (tot and tot.free_delivery_from is not None)
+                else None
+            ),
             "promo_discount": float(tot.discount) if (tot and tot.discount is not None) else 0.0,
             "promo_label": None,
             "bonus_balance": bonus_bal,
             "bonus_max_use": round(bonus_bal, 2),
-            "store_total": float(tot.sum) if (tot and tot.source == "network") else None,
+            "store_total": float(tot.sum) if (tot and tot.source == cartrun.NETWORK) else None,
+            "source": tot.source if tot else None,
             "note": row.note or None,
             "cart_link": cart_link,
         }
@@ -1298,6 +1329,12 @@ def _auto_start_server_carts(phone: str, basket_id: int | None, stamp: str) -> l
     started: list[str] = []
     for code in cartrun.networks():
         if cartrun.road(code) != cartrun.LINK:
+            if code == "lenta":
+                try:
+                    if cartrun.attach_link_bg(phone, code, int(basket_id), stamp):
+                        started.append(code)
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("MCP-ссылка lenta не стартовала: %s", exc)
             continue
         cur = cartrun.get(code)
         if cartrun.alive(cur):

@@ -925,6 +925,58 @@ def progress(report: dict, *, by: str = DEVICE) -> Row:
         return save(row)
 
 
+def attach_link_bg(phone: str, code: str, basket_id: int, stamp: str) -> bool:
+    """Асинхронно получить MCP-ссылку на корзину (например, Лента) и прикрепить к строке без помех телефону."""
+    if not phone or not stamp or code not in ("lenta", "vkusvill"):
+        return False
+    cur = get(code)
+    if cur is not None and cur.link and cur.basket_id == int(basket_id) and cur.stamp == stamp:
+        return False
+
+    def _run() -> None:
+        from app import cartplan, handover, repo, users
+        users.activate(phone)
+        try:
+            lines = _lines(code, int(basket_id))
+            if not lines:
+                return
+            got = handover.for_store(code, lines)
+            if not got.link:
+                return
+            with _WRITE:
+                stored = _all()
+                now_row = Row.of(stored.get(code))
+                if now_row and now_row.basket_id == int(basket_id) and now_row.stamp == stamp:
+                    now_row.link = got.link
+                    stored[code] = now_row.as_dict()
+                    repo.set_setting(KEY, json.dumps(stored, ensure_ascii=False))
+                elif now_row is None or now_row.state in (IDLE, READY):
+                    store = repo.get_store(code)
+                    plan = cartplan.build(code, lines, force=True)
+                    total, _ = _ours(plan.lines)
+                    basket = _basket(int(basket_id))
+                    fresh = Row(
+                        code=code, name=store.name if store else code, road=road(code),
+                        state=DONE, by=SERVER, planned=len(plan.lines),
+                        unknown=list(plan.unknown)[:LIST_LIMIT],
+                        total=total, link=got.link,
+                        basket_id=int(basket_id),
+                        basket_name=str((basket or {}).get("name") or ""),
+                        stamp=stamp, started_at=_now(), finished_at=_now(),
+                        beat=time.time(),
+                        note=got.note or "Ссылка на корзину готова (MCP).",
+                    )
+                    stored[code] = fresh.as_dict()
+                    repo.set_setting(KEY, json.dumps(stored, ensure_ascii=False))
+        except Exception:  # noqa: BLE001
+            log.debug("%s: фоновая MCP-ссылка не собралась", code, exc_info=True)
+        finally:
+            users.deactivate()
+
+    threading.Thread(target=_run, name=f"mcplink-{code}", daemon=True).start()
+    return True
+
+
 def accept(report: dict, *, by: str = DEVICE) -> Row:
     """Принять отчёт о сборке в одной сети и положить его в строку этой сети.
 
@@ -979,6 +1031,12 @@ def accept(report: dict, *, by: str = DEVICE) -> Row:
     current = get(code)
     store = repo.get_store(code)
     basket_id, basket_name = _basket_of(report, current)
+    stamp = _stamp_text(report.get("stamp")) or (current.stamp if current else "")
+    kept_link = (
+        current.link
+        if (current and current.link and current.basket_id == basket_id and current.stamp == stamp)
+        else None
+    )
     row = Row(code=code, name=store.name if store else code,
               road=current.road if current else road(code),
               state=state, by=by if by in (SERVER, DEVICE) else DEVICE,
@@ -986,8 +1044,9 @@ def accept(report: dict, *, by: str = DEVICE) -> Row:
               planned=len(landed) + len(missing), landed=landed, missing=missing,
               unknown=_names(report.get("unknown")),
               total=Total.of(report.get("total")),
+              link=report.get("link") or kept_link,
               basket_id=basket_id, basket_name=basket_name,
-              stamp=_stamp_text(report.get("stamp")) or (current.stamp if current else ""),
+              stamp=stamp,
               started_at=current.started_at if current else None, finished_at=_now(),
               login=(report.get("login") if report.get("login") in ("connect", "again", "store")
                      else ("store" if any(STORE_WHY.search(item["why"]) for item in missing) else "again"))

@@ -167,7 +167,7 @@ export function buildVariantOptions(
     const minOrderShortfall = Math.round(
       v.stores.reduce((acc, s) => {
         if (!s.below_min_order) return acc;
-        const minOrder = storesByCode.get(s.store_code)?.min_order || 0;
+        const minOrder = s.min_order_effective ?? storesByCode.get(s.store_code)?.min_order ?? 0;
         return acc + Math.max(0, minOrder - s.subtotal);
       }, 0) * 100
     ) / 100;
@@ -209,27 +209,29 @@ export function getStoreThresholdInfo(
   store?: Store
 ): StoreThresholdInfo | null {
   if (!store) return null;
-  if (breakdown.below_min_order && store.min_order > 0) {
-    const shortfall = Math.round((store.min_order - breakdown.subtotal) * 100) / 100;
+  const minOrder = breakdown.min_order_effective ?? store.min_order;
+  const freeFrom = breakdown.free_delivery_from_effective ?? store.free_delivery_from;
+  if (breakdown.below_min_order && minOrder > 0) {
+    const shortfall = Math.round((minOrder - breakdown.subtotal) * 100) / 100;
     if (shortfall > 0) {
       return {
         type: 'min',
-        target: store.min_order,
+        target: minOrder,
         shortfall,
-        pct: Math.min(100, Math.max(4, Math.round((breakdown.subtotal / store.min_order) * 100))),
+        pct: Math.min(100, Math.max(4, Math.round((breakdown.subtotal / minOrder) * 100))),
       };
     }
   }
-  if (breakdown.delivery > 0 && store.free_delivery_from > 0) {
-    const shortfall = Math.round((store.free_delivery_from - breakdown.subtotal) * 100) / 100;
+  if (breakdown.delivery > 0 && freeFrom > 0) {
+    const shortfall = Math.round((freeFrom - breakdown.subtotal) * 100) / 100;
     if (shortfall > 0) {
       return {
         type: 'free',
-        target: store.free_delivery_from,
+        target: freeFrom,
         shortfall,
         pct: Math.min(
           100,
-          Math.max(4, Math.round((breakdown.subtotal / store.free_delivery_from) * 100))
+          Math.max(4, Math.round((breakdown.subtotal / freeFrom) * 100))
         ),
       };
     }

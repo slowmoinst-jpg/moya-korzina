@@ -111,6 +111,25 @@ interface StorePricingExtras {
   applyBonuses?: boolean;
 }
 
+function effectiveMinOrder(store: Store, quote?: StoreCartQuote | null): number {
+  if (quote && quote.status === 'ready' && quote.min_order != null && quote.min_order > 0) {
+    return quote.min_order;
+  }
+  return store.min_order;
+}
+
+function effectiveFreeDeliveryFrom(store: Store, quote?: StoreCartQuote | null): number {
+  if (
+    quote &&
+    quote.status === 'ready' &&
+    quote.free_delivery_from != null &&
+    quote.free_delivery_from > 0
+  ) {
+    return quote.free_delivery_from;
+  }
+  return store.free_delivery_from;
+}
+
 function computeStorePromoAndBonus(
   subtotal: number,
   extras?: StorePricingExtras
@@ -135,8 +154,23 @@ function computeStorePromoAndBonus(
   let promoDiscount = 0;
   let promoLabel: string | null = null;
   if (quote && quote.status === 'ready' && quote.promo_discount > 0) {
-    promoDiscount = Math.min(subtotal, round2(quote.promo_discount));
-    promoLabel = quote.promo_label || 'Скидка магазина';
+    // Если item-цены в subtotal уже пришли из корзины сети (со скидкой), не вычитаем
+    // товарную скидку повторно: берём только остаток скидки чека поверх subtotal.
+    const storeGoods =
+      quote.store_total != null
+        ? Math.max(0, round2(quote.store_total - (deliveryOverride ?? 0) - serviceFee))
+        : null;
+    const alreadyDiscounted =
+      storeGoods != null &&
+      quote.goods_total != null &&
+      quote.goods_total > subtotal + 1 &&
+      subtotal <= storeGoods + 1;
+    promoDiscount = alreadyDiscounted
+      ? Math.max(0, round2(subtotal - storeGoods))
+      : Math.min(subtotal, round2(quote.promo_discount));
+    if (promoDiscount > 0) {
+      promoLabel = quote.promo_label || 'Скидка магазина';
+    }
   } else if (perk) {
     const pctDisc = perk.promo_percent > 0 ? (subtotal * perk.promo_percent) / 100 : 0;
     const rubDisc = perk.promo_rub > 0 ? perk.promo_rub : 0;
@@ -178,9 +212,9 @@ function makeCostFn(
   handover = 0,
   extras?: StorePricingExtras
 ): (subtotalCents: number) => number {
-  const freeFrom = cents(store.free_delivery_from);
+  const freeFrom = cents(effectiveFreeDeliveryFrom(store, extras?.quote));
   const fee = cents(store.delivery_fee);
-  const minOrder = cents(store.min_order);
+  const minOrder = cents(effectiveMinOrder(store, extras?.quote));
   const handoverCents = cents(handover);
   const active = offers
     .filter((o) => isOfferValid(o))
@@ -537,9 +571,15 @@ function buildVariant(
     const perk = storePerks ? storePerks[store.code] ?? null : null;
     const ex = computeStorePromoAndBonus(subtotal, { quote, perk, applyBonuses });
 
+    const minOrderEff = effectiveMinOrder(store, quote);
+    const freeDeliveryEff = effectiveFreeDeliveryFrom(store, quote);
+    const effectiveStore =
+      freeDeliveryEff !== store.free_delivery_from
+        ? { ...store, free_delivery_from: freeDeliveryEff }
+        : store;
     const payableBeforeCashback = Math.max(0, round2(subtotal - ex.promoDiscount - ex.bonusApplied));
     const [offer] = bestOffer(payableBeforeCashback, offers.get(store.id) || []);
-    const [defaultDelivery, discount] = storeTotal(payableBeforeCashback, store, offer);
+    const [defaultDelivery, discount] = storeTotal(payableBeforeCashback, effectiveStore, offer);
     const delivery = ex.deliveryOverride !== null ? ex.deliveryOverride : defaultDelivery;
     const total = round2(
       Math.max(0, subtotal + delivery + ex.serviceFee - ex.promoDiscount - ex.bonusApplied - discount)
@@ -589,9 +629,11 @@ function buildVariant(
       card_name: cardName,
       offer_id: offer ? offer.id : null,
       lines: vlines,
-      below_min_order: store.min_order > 0 && subtotal < store.min_order,
+      below_min_order: minOrderEff > 0 && subtotal < minOrderEff,
+      min_order_effective: minOrderEff,
+      free_delivery_from_effective: freeDeliveryEff,
       address_checked: quote?.address ?? null,
-      live_verified: quote?.status === 'ready',
+      live_verified: Boolean(quote && quote.status === 'ready' && quote.source !== 'ours'),
     });
   }
 
