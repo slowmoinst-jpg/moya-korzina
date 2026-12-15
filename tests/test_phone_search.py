@@ -1687,7 +1687,10 @@ def test_request_chain_windows_stay_and_the_kept_plan_lives_as_long_as_a_fresh_r
     свежа сборка."""
     text = source()
     rest = method_body(strip_comments(text), "private void rest(")
-    assert re.search(r"if \(cartApiOrigin\(s\.code\) != null\) return;\s+s\.sleep = \(\) ->", rest)
+    assert re.search(
+        r"if \(cartApiOrigin\(s\.code\) != null && !NativeCartEngine\.supports\(s\.code\)\) return;\s+s\.sleep = \(\) ->",
+        rest,
+    )
     hours = {name: int(re.search(name + r" = (\d+)L \* 3600 \* 1000", text).group(1))
              for name in ("PLAN_MS", "FRESH_MS")}
     assert hours["PLAN_MS"] >= hours["FRESH_MS"]

@@ -6616,12 +6616,12 @@ public class MainActivity extends Activity {
                 // Идущей записи говорим, что её догнали (1.46): итог прежней корзины адаптер не читает, и
                 // запрос за ним не занимает место в темпе у записи следующей сборки (cartapi.js, newer).
                 // Только Дикси: адаптеры остальных сетей флаг не читают.
-                else if (NativeCartEngine.supports(s.code) && !stamp.equals(run.stamp)
-                        && !run.apiKey.isEmpty() && nativeEngine != null) {
-                    nativeEngine.markSuperseded(run.apiKey);
-                } else if ("dixy".equals(s.code) && !stamp.equals(run.stamp) && !run.apiKey.isEmpty()
+                else if ("dixy".equals(s.code) && !stamp.equals(run.stamp) && !run.apiKey.isEmpty()
                         && run.view != null) {
                     run.view.evaluateJavascript("window.__kzNewer=" + JSONObject.quote(run.apiKey), null);
+                } else if (NativeCartEngine.supports(s.code) && !stamp.equals(run.stamp)
+                        && !run.apiKey.isEmpty() && nativeEngine != null) {
+                    nativeEngine.markSuperseded(run.apiKey);
                 }
             } else if (stale) {
                 // Без наряда новую сборку начнёт collect с ответом сервера; эти касания уже лишние.
