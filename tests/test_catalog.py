@@ -404,7 +404,7 @@ def quiet_run(catalog, monkeypatch):
     monkeypatch.setattr(worker.refresh, "run_chain", lambda crawler, progress=None, **kw: (
         seen["crawled"].append(crawler)
         or {"chain": crawler, "status": "ok", "seen": 1, "added": seen.get("added", 1)}))
-    monkeypatch.setattr(worker.refresh, "match_all", lambda progress=None: (
+    monkeypatch.setattr(worker, "_match_isolated", lambda lock_fd: (
         seen["matched"].append(1) or {"items": 1}))
     return seen
 
@@ -476,10 +476,10 @@ def test_a_matching_crash_does_not_take_the_rest_of_the_night(quiet_run, monkeyp
     осталось. Шаг сопоставления стоял внутри цикла без защиты: его сбой уносил все сети,
     которые ещё не обошлись.
     """
-    def boom(progress=None):
+    def boom(lock_fd):
         raise RuntimeError("сопоставление упало")
 
-    monkeypatch.setattr(worker.refresh, "match_all", boom)
+    monkeypatch.setattr(worker, "_match_isolated", boom)
 
     rows = worker.run_all()                      # не должно бросить наружу
 
@@ -541,8 +541,8 @@ def test_two_lanes_walk_all_chains_and_match_once(catalog, monkeypatch):
         return {"chain": crawler, "status": "ok", "seen": 1, "added": 1}
 
     monkeypatch.setattr(worker.refresh, "run_chain", run_chain)
-    monkeypatch.setattr(worker.refresh, "match_all",
-                        lambda progress=None: (matched.append(1) or {"items": 1}))
+    monkeypatch.setattr(worker, "_match_isolated",
+                        lambda lock_fd: (matched.append(1) or {"items": 1}))
 
     rows = worker.run_all()
 

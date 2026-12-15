@@ -184,20 +184,33 @@ ssh korzina docker exec korzina python tools/seed.py demo
 обходит каталоги сетей и сопоставляет товары (`app/catalog/worker.py`), а при пустом
 каталоге начинает сразу после выкладки. Общая база каталога — `data/catalog.db` в томе.
 
+Лимит памяти `korzina-jobs` по умолчанию — 2300 МиБ (`--memory`, столько же
+`--memory-swap`, без дополнительного swap). Он не меняет лимиты веб-контейнера
+и моста. Изменить его можно переменной `KORZINA_JOBS_MEMORY_MB` при запуске
+`tools/server-deploy.sh`; для автоматического выпуска переменная задаётся
+в `/etc/korzina-pr-release.env`. После изменения размера VPS или состава
+сервисов лимит надо пересмотреть по пиковым замерам. При обновлении лимита
+в самом скрипте нужно установить его проверенную версию также в
+`/usr/local/lib/korzina-release/server-deploy.sh` (см. «Выпуск после слияния PR»).
+
 ```bash
 ssh korzina docker logs --tail 50 korzina-jobs              # ход обхода
-ssh korzina docker exec korzina python -m app.catalog.worker --once --chain magnit   # одна сеть сейчас
-ssh korzina docker exec korzina python -m app.catalog.worker --match                 # только сопоставление
+ssh korzina docker exec korzina-jobs python -m app.catalog.worker --once --chain magnit   # одна сеть сейчас
+ssh korzina docker exec korzina-jobs python -m app.catalog.worker --match                 # только сопоставление
 ```
 
 Устройство каталога, сборщики по сетям и границы — docs/design/catalog-2026-09-16.md.
 
 **Внеочередной обход всех сетей** — отдельным контейнером: выкладка сносит `korzina` и
-`korzina-jobs`, а его не трогает.
+`korzina-jobs`, а его не трогает. Берём текущий образ и лимит планировщика, чтобы
+ручной обход не запускался без ограничения памяти.
 
 ```bash
-ssh korzina 'docker run -d --name korzina-crawl-$(date +%d%m) -v korzina-data:/app/data \
-    --env-file /opt/korzina/llm.env korzina:latest python -m app.catalog.worker --once'
+ssh korzina 'limit=$(docker inspect -f "{{.HostConfig.Memory}}" korzina-jobs) &&
+    [ "$limit" -gt 0 ] &&
+    image=$(docker inspect -f "{{.Image}}" korzina-jobs) &&
+    docker run -d --name korzina-crawl-$(date +%d%m) --memory "$limit" --memory-swap "$limit" \
+    -v korzina-data:/app/data --env-file /opt/korzina/llm.env "$image" python -m app.catalog.worker --once'
 ssh korzina docker logs -f korzina-crawl-$(date +%d%m)
 ```
 

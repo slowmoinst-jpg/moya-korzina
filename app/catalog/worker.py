@@ -30,8 +30,10 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -88,7 +90,7 @@ def one_crawler():
     except ImportError:
         fcntl = None
     if fcntl is None:
-        yield
+        yield None
         return
     path = _lock_path()
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -100,9 +102,72 @@ def one_crawler():
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
             log.info("другой обход закончился, продолжаю")
         try:
-            yield
+            yield handle.fileno()
         finally:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def _match_lock_path() -> str:
+    return os.path.join(os.path.dirname(store.path()), "match.lock")
+
+
+@contextmanager
+def _match_guard():
+    """Отдельный замок именно пересборки: фото тоже держат crawl.lock."""
+    try:
+        import fcntl
+    except ImportError:
+        yield None
+        return
+    with open(_match_lock_path(), "a") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # Закрытие последнего fd освобождает замок, даже если родитель убит.
+        yield handle.fileno()
+
+
+def _matching_running() -> bool:
+    try:
+        import fcntl
+    except ImportError:
+        return False
+    try:
+        with open(_match_lock_path(), "r") as handle:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return False
+    except FileNotFoundError:
+        return False
+    except BlockingIOError:
+        return True
+
+
+def _match_isolated(lock_fd: int | None) -> dict:
+    """Весь match_all выполняется в новом процессе; результат — короткий JSON.
+
+    Замок обхода остаётся у родителя до завершения ребёнка. В Linux передаём
+    тот же открытый дескриптор, чтобы при гибели родителя замок не отпустился
+    раньше окончания пересборки. Сам ребёнок повторно путь замка не открывает.
+    """
+    from app import users
+
+    command = [
+        sys.executable, "-u", "-m", "app.catalog.match_process",
+        "--catalog-db", os.path.abspath(store.path()),
+        "--users-dir", os.path.abspath(users.USERS_DIR),
+        "--root", os.path.abspath(config.ROOT),
+        "--config", os.path.abspath(config.CONFIG_PATH),
+    ]
+    kwargs = {}
+    with _match_guard() as match_fd:
+        if lock_fd is not None:
+            command.extend(["--lock-fd", str(lock_fd), "--match-fd", str(match_fd)])
+            kwargs["pass_fds"] = (lock_fd, match_fd)
+        # stderr не перехватываем: прогресс и замеры памяти видны сразу в журнале.
+        result = subprocess.run(command, stdout=subprocess.PIPE, encoding="utf-8", check=True,
+                                **kwargs)
+    summary = json.loads(result.stdout)
+    if not isinstance(summary, dict):
+        raise ValueError("сопоставление вернуло не словарь")
+    return summary
 
 
 def fresh_hours() -> float:
@@ -278,7 +343,7 @@ def run_all(only: str | None = None, fresh: float | None = None) -> list[dict]:
     store.mark_sweep("running")
     outcome = "done"
     try:
-        with one_crawler():
+        with one_crawler() as lock_fd:
             # Свежесть спрашиваем ПОСЛЕ замка: плановый обход мог прождать внеочередной
             # несколько часов, и спроси он раньше — счёл бы несвежим только что обойденное.
             recent = store.fresh_chains(fresh) if fresh else {}
@@ -293,7 +358,7 @@ def run_all(only: str | None = None, fresh: float | None = None) -> list[dict]:
                 todo.append(code)
             count = lanes()
             if not todo and recent and _unmatched():
-                summary = refresh.match_all(progress=lambda m: log.info("сопоставление: %s", m))
+                summary = _match_isolated(lock_fd)
             if count <= 1 or len(todo) <= 1:
                 for code in todo:
                     prepared = _prepare(code)
@@ -314,8 +379,7 @@ def run_all(only: str | None = None, fresh: float | None = None) -> list[dict]:
                     # писало бы в журнал и обход шёл бы к следующей сети.
                     if _changed(result) or _unmatched():
                         try:
-                            summary = refresh.match_all(
-                                progress=lambda m: log.info("сопоставление: %s", m))
+                            summary = _match_isolated(lock_fd)
                         except Exception:  # noqa: BLE001 — одна сеть не должна терять остальные
                             log.exception("сопоставление после %s упало — обход идёт дальше", code)
             else:
@@ -342,8 +406,7 @@ def run_all(only: str | None = None, fresh: float | None = None) -> list[dict]:
                 # только изменившиеся строки, проба записи ждёт 0,6 с (было 15 минут).
                 if any(_changed(result) for result in results) or _unmatched():
                     try:
-                        summary = refresh.match_all(
-                            progress=lambda m: log.info("сопоставление: %s", m))
+                        summary = _match_isolated(lock_fd)
                     except Exception:  # noqa: BLE001
                         log.exception("сопоставление после полос упало — ночь всё равно записана")
             # Связи товаров людей — после того как база обновилась (см. _link_places):
@@ -469,7 +532,7 @@ def run_address(address: str) -> list[dict]:
     один на страну, и адрес его не меняет; они обновляются по расписанию.
     """
     results: list[dict] = []
-    with one_crawler():
+    with one_crawler() as lock_fd:
         for code in chains():
             spots = places.points_for(address, code)
             if not spots:
@@ -486,7 +549,7 @@ def run_address(address: str) -> list[dict]:
             results.append(refresh.run_chain(crawler, progress=lambda m, c=code: log.info("%s: %s", c, m),
                                              partial=True))
         if any(_changed(r) for r in results) or (results and _unmatched()):
-            refresh.match_all(progress=lambda m: log.info("сопоставление: %s", m))
+            _match_isolated(lock_fd)
     return results
 
 
@@ -580,8 +643,8 @@ def main(argv: list[str] | None = None) -> int:
         api.serve()
         return 0
     if args.match:
-        with one_crawler():
-            print(refresh.match_all(progress=print))
+        with one_crawler() as lock_fd:
+            print(_match_isolated(lock_fd))
         return 0
     if args.runs:
         # Дверь для выкладки: пока обход идёт, перезапуск контейнера его оборвёт.
@@ -594,7 +657,10 @@ def main(argv: list[str] | None = None) -> int:
             # Между сетями (идёт сопоставление) строки «running» нет, а обход идёт:
             # выкладка в этот момент так же оборвала бы ночь (замер 20.10.2026).
             print("идёт обход сетей целиком (сейчас, возможно, сопоставление)")
-        if live or sweep == "running":
+        matching = _matching_running()
+        if matching:
+            print("идёт пересборка единого каталога")
+        if live or sweep == "running" or matching:
             print("обход идёт: выкладка оборвёт его, следующая попытка — по расписанию")
             return 3
         if sweep == "stale":
