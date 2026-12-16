@@ -781,29 +781,51 @@ var KZ_CARTAPI = (function () {
     }
   }
 
-  var PYAT_AUTH_TTL_MS = 60 * 1000;
+  var PYAT_AUTH_TTL_MS = 30 * 60 * 1000;
+  var PYAT_AUTH_KEY = 'kz.5ka.auth';
+
+  function pyatReadCachedAuth() {
+    var w = typeof window !== 'undefined' ? window : null;
+    if (w && w.__kz5kaAuth && w.__kz5kaAuth.token) return w.__kz5kaAuth;
+    try {
+      var raw = typeof sessionStorage !== 'undefined' ? sessionStorage[PYAT_AUTH_KEY] : null;
+      var parsed = raw ? JSON.parse(raw) : null;
+      if (parsed && parsed.token) {
+        if (w) w.__kz5kaAuth = parsed;
+        return parsed;
+      }
+    } catch (e) { }
+    return null;
+  }
+
+  function pyatClearCachedAuth() {
+    if (typeof window !== 'undefined') delete window.__kz5kaAuth;
+    try { if (typeof sessionStorage !== 'undefined') delete sessionStorage[PYAT_AUTH_KEY]; } catch (e) { }
+  }
 
   async function pyatAuthToken(forceRefresh) {
     if (typeof fetch !== 'function' || typeof location === 'undefined' || location.origin !== 'https://5ka.ru') {
       return '';
     }
-    var w = typeof window !== 'undefined' ? window : null;
-    if (!forceRefresh && w && w.__kz5kaAuth && Date.now() - w.__kz5kaAuth.at < PYAT_AUTH_TTL_MS) {
-      return w.__kz5kaAuth.token || '';
+    var cached = pyatReadCachedAuth();
+    if (!forceRefresh && cached && Date.now() - cached.at < PYAT_AUTH_TTL_MS) {
+      return cached.token || '';
     }
     var ac = typeof AbortController === 'function' ? new AbortController() : null;
-    var timer = ac ? setTimeout(function () { try { ac.abort(); } catch (e) { } }, 3000) : null;
+    var timer = ac ? setTimeout(function () { try { ac.abort(); } catch (e) { } }, 6000) : null;
     try {
       var opts = { credentials: 'include' };
       if (ac) opts.signal = ac.signal;
       var resp = await fetch('https://5ka.ru/api/authV2/session', opts);
-      if (!resp || !resp.ok) return '';
+      if (!resp || !resp.ok) return cached ? cached.token : '';
       var json = await resp.json();
       var tok = (json && json.user && typeof json.user.token === 'string') ? json.user.token.trim() : '';
-      if (w) w.__kz5kaAuth = { token: tok, at: Date.now() };
+      var rec = { token: tok, at: Date.now() };
+      if (typeof window !== 'undefined') window.__kz5kaAuth = rec;
+      try { if (typeof sessionStorage !== 'undefined') sessionStorage[PYAT_AUTH_KEY] = JSON.stringify(rec); } catch (e) { }
       return tok;
     } catch (e) {
-      return '';
+      return cached ? cached.token : '';
     } finally {
       if (timer) clearTimeout(timer);
     }
@@ -998,7 +1020,7 @@ var KZ_CARTAPI = (function () {
           { retryAt: res.retryAt });
       }
       if (failure) {
-        if (status === 401 && typeof window !== 'undefined') delete window.__kz5kaAuth;
+        if (status === 401) pyatClearCachedAuth();
         if (status === 401 || status === 403 || status === 429) forget();
         throw new CartRunFailure(failure);
       }

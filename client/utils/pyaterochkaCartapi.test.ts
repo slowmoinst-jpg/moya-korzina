@@ -299,6 +299,21 @@ test('Pyaterochka sends X-AUTHORIZATION from /api/authV2/session, X-SESSION-ID f
     assert.equal(sentHeaders[0]['X-DEVICE-ID'], 'dev-quoted');
     assert.equal(res.meta.min_order, 900);
     assert.equal(res.meta.free_delivery_from, 1900);
+
+    // If a subsequent authV2/session refresh fails after TTL expiry, keep using the cached JWT token
+    (g.window as Record<string, { token: string; at: number }>).__kz5kaAuth.at = 0;
+    g.fetch = async () => { throw new Error('timeout'); };
+    const res2 = await api.run({
+      chain: 'pyaterochka',
+      lines: [{ sku: '3328528', target: 1 }],
+      mine: {},
+      want: {},
+      drop: false,
+      pause_ms: 300,
+      burst: 10,
+    });
+    assert.equal(res2.ok, true);
+    assert.equal(sentHeaders[1]['X-AUTHORIZATION'], 'jwt-5ka-token');
   } finally {
     if (prevLocation === undefined) delete g.location;
     else g.location = prevLocation;
