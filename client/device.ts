@@ -5,6 +5,7 @@ interface RawKorzinaBridge {
   login?: (code: string) => boolean;
   openApp?: (path: string) => void;
   receiptStatus?: (phone: string) => string;
+  setAuthToken?: (token: string) => void;
   leaveReceiptProfile?: () => void;
   openFns?: () => boolean;
   collect?: (json: string) => string;
@@ -79,6 +80,14 @@ export const KorzinaBridge = {
   receiptStatus(phone: string): { connected?: boolean; updated?: string; phase?: string; checked?: number; storedCount?: number; position?: number; total?: number; advanced?: number; millisPerReceipt?: number } {
     try { return JSON.parse(rawBridge()?.receiptStatus?.(phone) || '{}'); }
     catch { return {}; }
+  },
+
+  setAuthToken(token: string | null): void {
+    try {
+      rawBridge()?.setAuthToken?.(token || '');
+    } catch {
+      // ignore bridge errors
+    }
   },
 
   leaveReceiptProfile(): void {

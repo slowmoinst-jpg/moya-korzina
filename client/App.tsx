@@ -41,6 +41,7 @@ import {
   loadBasketViewMode,
   loadCachedAuth,
   loadCachedSnapshot,
+  loadSessionToken,
   saveBasketViewMode,
   saveCachedAuth,
   saveCachedSnapshot,
@@ -212,6 +213,8 @@ export const App: React.FC = () => {
 
   // Background server hydration & reconciliation on mount (never blocks cached UI!)
   useEffect(() => {
+    const existingToken = loadSessionToken();
+    if (existingToken) KorzinaBridge.setAuthToken(existingToken);
     let active = true;
     (async () => {
       try {
