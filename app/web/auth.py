@@ -165,6 +165,11 @@ def install(flask_app: Flask) -> None:
     def _pick_workspace():
         """Выбрать базу того, кто пришёл. Без номера — на страницу входа."""
         endpoint = request.endpoint or ""
+        # Публичная статика и кэш фото товаров по хэшу не используют базу пользователя:
+        # не трогаем session (без Vary: Cookie) и не открываем SQLite на десятки миниатюр разом.
+        if endpoint in ("api.spa_thumbnail", "static", "spa.assets") or request.path.startswith("/api/catalog/images/"):
+            g.phone = None
+            return None
         g.phone = current_phone()
         if g.phone:
             began = time.monotonic()

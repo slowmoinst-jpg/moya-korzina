@@ -103,3 +103,13 @@ test('only offers the store for a current Pyat failure or a pending attempt past
   assert.equal(getUnconfirmedStores(STORES, conns, quotes, [], 2).length, 0);
   assert.equal(getUnconfirmedStores(STORES, conns, quotes, [], 2, true)[0].action, 'store');
 });
+
+test('ignores interim Dixy/store tap fallback note ("добираем товары кнопками сайта")', () => {
+  const conns = {
+    dixy: { store_code: 'dixy', connected: true, again: false, last: null },
+  };
+  const quotes = {
+    dixy: baseQuote('dixy', { status: 'error', reason: 'failed', note: 'добираем товары кнопками сайта' }),
+  };
+  assert.equal(getUnconfirmedStores(STORES, conns, quotes, ['dixy'], 3).length, 0);
+});

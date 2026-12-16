@@ -745,11 +745,27 @@ var KZ_CARTAPI = (function () {
   function pyatLocalPlace(home) {
     if (!home || !home.lat || !home.lon) return 'unknown';
     var cs = pyatCartStore();
-    var order = cs.order;
-    if (!order || pyatPlaced(order) || (cs.orderId && order.id && String(cs.orderId) !== String(order.id))) return 'unknown';
-    var there = pyatAddress(order);
-    if (!there) return 'unknown';
-    return samokatApart(there, home) > PYAT_NEAR_M ? 'far' : 'near';
+    var csState = cs.state && typeof cs.state === 'object' ? cs.state : {};
+    var order = cs.order || csState.order;
+    var oid = cs.orderId || csState.orderId;
+    if (order) {
+      if (pyatPlaced(order) || (oid && order.id && String(oid) !== String(order.id))) return 'unknown';
+      var there = pyatAddress(order);
+      if (there) return samokatApart(there, home) > PYAT_NEAR_M ? 'far' : 'near';
+    }
+    if (typeof localStorage !== 'undefined') {
+      var keys = Object.keys(localStorage);
+      for (var i = 0; i < keys.length; i++) {
+        var k = keys[i];
+        if (!/address|delivery|location|geo|store/i.test(k) || k === 'cart-store') continue;
+        try {
+          var raw = JSON.parse(localStorage[k]);
+          var pt = pyatAddress(raw) || (raw && raw.state && pyatAddress(raw.state));
+          if (pt) return samokatApart(pt, home) > PYAT_NEAR_M ? 'far' : 'near';
+        } catch (e) { }
+      }
+    }
+    return 'unknown';
   }
 
   /** Корзина Пятёрочки — действующий неоплаченный заказ. Оформленный или оплаченный не трогаем никогда. */
