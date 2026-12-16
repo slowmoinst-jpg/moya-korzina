@@ -157,7 +157,11 @@ export const ChainMark: React.FC<{ code: string; name?: string }> = ({ code, nam
   );
 };
 
-export const ProductPic: React.FC<{ photo?: string | null; title?: string }> = ({ photo, title }) => {
+export const ProductPic: React.FC<{ photo?: string | null; title?: string; eager?: boolean }> = ({
+  photo,
+  title,
+  eager = false,
+}) => {
   const [broken, setBroken] = useState<string | null>(null);
   const valid = broken !== photo && photo && /^https?:\/\//i.test(photo);
   return (
@@ -166,8 +170,10 @@ export const ProductPic: React.FC<{ photo?: string | null; title?: string }> = (
         <img
           src={photo}
           alt=""
-          loading="lazy"
-          decoding="async"
+          width={44}
+          height={44}
+          loading={eager ? 'eager' : 'lazy'}
+          decoding={eager ? 'auto' : 'async'}
           referrerPolicy="no-referrer"
           onError={() => setBroken(photo)}
         />

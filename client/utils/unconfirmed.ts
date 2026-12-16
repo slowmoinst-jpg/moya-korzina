@@ -13,7 +13,7 @@ export interface UnconfirmedStoreInfo {
   action?: 'login' | 'address' | 'store';
 }
 
-const INTERIM_TAP_WHY = /положу касаниями|ищу в сети после знакомых/i;
+const INTERIM_TAP_WHY = /положу касаниями|ищу в сети после знакомых|добираем товары кнопками сайта/i;
 
 export function isInterimTapReport(quote: StoreCartQuote | undefined): boolean {
   if (!quote) return false;

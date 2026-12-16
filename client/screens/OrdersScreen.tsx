@@ -19,10 +19,26 @@ export const OrdersScreen: React.FC<OrdersScreenProps> = ({
   onOpenSettings,
 }) => {
   const [expandedKeys, setExpandedKeys] = useState<Record<string, boolean>>({});
+  const [visibleLimit, setVisibleLimit] = useState(20);
 
   const toggle = (key: string) => {
     setExpandedKeys((prev) => ({ ...prev, [key]: !prev[key] }));
   };
+
+  let totalOrders = 0;
+  let shownOrders = 0;
+  const visibleGroups: Array<[string, OrderEntry[]]> = [];
+  for (const [month, orders] of groupedOrders) {
+    totalOrders += orders.length;
+    if (shownOrders >= visibleLimit) continue;
+    const slice = orders.slice(0, visibleLimit - shownOrders);
+    if (slice.length > 0) {
+      visibleGroups.push([month, slice]);
+      shownOrders += slice.length;
+    }
+  }
+  const remainingOrders = Math.max(0, totalOrders - shownOrders);
+  let orderCounter = 0;
 
   return (
     <div className="spa-screen">
@@ -50,7 +66,8 @@ export const OrdersScreen: React.FC<OrdersScreenProps> = ({
             )}
           </div>
         ) : (
-          groupedOrders.map(([month, orders]) => (
+          <>
+          {visibleGroups.map(([month, orders]) => (
             <section key={month} className="sec">
               <div className="sh">
                 <h2>{month}</h2>
@@ -59,6 +76,7 @@ export const OrdersScreen: React.FC<OrdersScreenProps> = ({
                 {orders.map((ord) => {
                   const isExpanded = Boolean(expandedKeys[ord.key]);
                   const isRepeated = repeatedKey === ord.key;
+                  const eagerThumbs = orderCounter++ < 10;
                   return (
                     <article key={ord.key} className="card ord">
                       <div className="oh">
@@ -82,7 +100,7 @@ export const OrdersScreen: React.FC<OrdersScreenProps> = ({
                       >
                         <div className="thumbs">
                           {ord.lines.slice(0, 5).map((ln, i) => (
-                            <ProductPic key={i} photo={ln.photo} title={ln.name} />
+                            <ProductPic key={i} photo={ln.photo} title={ln.name} eager={eagerThumbs} />
                           ))}
                           {ord.lines.length > 5 && (
                             <span className="tm">+{ord.lines.length - 5}</span>
@@ -128,7 +146,19 @@ export const OrdersScreen: React.FC<OrdersScreenProps> = ({
                 })}
               </div>
             </section>
-          ))
+          ))}
+          {remainingOrders > 0 && (
+            <div style={{ display: 'flex', justifyContent: 'center', padding: '8px 0 16px' }}>
+              <button
+                type="button"
+                className="bt sm"
+                onClick={() => setVisibleLimit((n) => n + 20)}
+              >
+                Показать ещё ({remainingOrders})
+              </button>
+            </div>
+          )}
+          </>
         )}
       </div>
     </div>

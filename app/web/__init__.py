@@ -76,6 +76,14 @@ class _Session(SecureCookieSessionInterface):
     def get_cookie_secure(self, app: Flask) -> bool:
         return request.is_secure if has_request_context() else super().get_cookie_secure(app)
 
+    def save_session(self, app: Flask, session, response) -> None:
+        if has_request_context() and (
+            request.endpoint in ("api.spa_thumbnail", "static", "spa.assets")
+            or request.path.startswith("/api/catalog/images/")
+        ):
+            return
+        super().save_session(app, session, response)
+
 
 def _is_name_host(host: str) -> bool:
     """Хост запроса — имя, а не IP-адрес и не localhost. Порт и скобки IPv6 отбрасываются."""

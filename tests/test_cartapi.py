@@ -299,6 +299,24 @@ console.log(JSON.stringify([update(1, 1, far), update(2, 1, far), update(2, 2, h
 
 
 @pytest.mark.skipif(NODE is None, reason="node не установлен")
+def test_pyat_local_place_supports_nested_state_and_address_store():
+    states = _run_node_script("""
+global.localStorage = {
+  'cart-store': JSON.stringify({state: {orderId: 7, order: {id: 7, address: {lat: '60.05', lon: '30.33'}}}})
+};
+const home = {lat: 60.05, lon: 30.33};
+const s1 = api.pyatLocalPlace(home);
+global.localStorage = {
+  'cart-store': JSON.stringify({}),
+  'address-store': JSON.stringify({state: {address: {latitude: 55.757, longitude: 37.615}}})
+};
+const s2 = api.pyatLocalPlace(home);
+console.log(JSON.stringify([s1, s2]));
+""")
+    assert states == ["near", "far"]
+
+
+@pytest.mark.skipif(NODE is None, reason="node не установлен")
 def test_pyaterochka_takes_the_live_cart_when_the_site_lost_its_order_id():
     """Сайт потерял orderId из cart-store: берём действующую корзину, оплаченный заказ не трогаем."""
     out = _run_node_script(FAKE_XHR + """

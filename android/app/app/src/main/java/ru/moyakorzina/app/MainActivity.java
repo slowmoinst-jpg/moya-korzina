@@ -2062,6 +2062,12 @@ public class MainActivity extends Activity {
             String code = CHAINS[currentChain][1];
             JSONObject done = doneOf(code);
             if (done != null && done.optBoolean("needsAddress")) memory().edit().remove("done." + code).apply();
+            // Человек только что был в окне Пятёрочки (вошёл/выбрал адрес): кука защиты свежая —
+            // не стираем её сразу же в aheadHeal и не тратим 20+ с на повторную загрузку главной.
+            if ("pyaterochka".equals(code) && hasCookie(cartApiOrigin(code), PYAT_COOKIE)) {
+                memory().edit().putLong("warm." + code, homeSince).apply();
+                CookieManager.getInstance().flush();
+            }
         }
         if (cartRun != null) stopRun("Сборка остановлена: вы ушли со страницы сети.");
         currentChain = -1;
@@ -2639,10 +2645,8 @@ public class MainActivity extends Activity {
         r.view.evaluateJavascript(script, value -> {
             if (!alive(r)) return;
             String selected = unquote(value);
-            if ("far".equals(selected) || (r.slot == null && !"near".equals(selected))) {
-                String note = "far".equals(selected) ? "В Пятёрочке выбран другой адрес доставки."
-                        : "Не удалось проверить адрес доставки в Пятёрочке.";
-                note += " Выберите свой адрес в магазине.";
+            if ("far".equals(selected)) {
+                String note = "В Пятёрочке выбран другой адрес доставки. Выберите свой адрес в магазине.";
                 if (r.slot == null) {
                     sendEnd(r, "address", note);
                     failRun(r, note);

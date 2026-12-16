@@ -682,3 +682,25 @@ def test_login_sets_persistent_cookie_and_bearer_restores_session_for_device_api
         headers={"Authorization": f"Bearer {token}"},
     )
     assert ok_bearer.status_code == 200
+
+
+def test_spa_thumbnail_skips_workspace_open_and_vary_cookie(spa_client, monkeypatch):
+    """Публичная миниатюра /api/catalog/images/<digest>.webp не открывает SQLite пользователя и не шлёт Vary: Cookie."""
+    from app import users
+    from app.catalog import photos
+
+    client, _ = spa_client
+    client.post("/api/auth/login", json={"phone": "79995550194"})
+
+    digest = "a" * 64
+    p = photos.path_for(digest)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(b"RIFF\x00\x00\x00\x00WEBP")
+
+    opened = []
+    monkeypatch.setattr(users, "open_workspace", lambda phone: opened.append(phone))
+
+    resp = client.get(f"/api/catalog/images/{digest}.webp")
+    assert resp.status_code == 200
+    assert opened == []
+    assert "Cookie" not in (resp.headers.get("Vary") or "")
