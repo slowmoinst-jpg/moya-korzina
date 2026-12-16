@@ -19,7 +19,7 @@ import {
   signOutCookie,
   type AuthLocals,
 } from '../middleware/auth.js';
-import { SEARCH_URL_TEMPLATES } from '../shared/format.js';
+import { formatMeasure, SEARCH_URL_TEMPLATES } from '../shared/format.js';
 import type {
   Basket,
   BasketItem,
@@ -318,6 +318,31 @@ apiRouter.post('/sync', (req, res) => {
     ws.nextBasketId = Math.max(ws.nextBasketId, Math.trunc(body.nextBasketId));
   }
 
+  if (Array.isArray(body.products)) {
+    for (const raw of body.products as Product[]) {
+      const pid = Number(raw?.id);
+      if (!Number.isFinite(pid) || pid <= 0 || !raw?.name) continue;
+      if (!ws.products.has(pid)) {
+        ws.products.set(pid, {
+          id: pid,
+          name: String(raw.name).trim(),
+          title: raw.title ? String(raw.title).trim() : undefined,
+          brand: raw.brand ? String(raw.brand).trim() : null,
+          weight_g: typeof raw.weight_g === 'number' && Number.isFinite(raw.weight_g) ? raw.weight_g : null,
+          unit: raw.unit === 'kg' ? 'kg' : 'pcs',
+          category: raw.category ? String(raw.category).trim() : null,
+          active: raw.active !== false,
+          photo: raw.photo ? String(raw.photo) : null,
+        });
+        if (pid >= ws.nextProductId) ws.nextProductId = pid + 1;
+      }
+    }
+  }
+
+  if (typeof body.nextProductId === 'number' && Number.isFinite(body.nextProductId)) {
+    ws.nextProductId = Math.max(ws.nextProductId, Math.trunc(body.nextProductId));
+  }
+
   if (body.basketItems && typeof body.basketItems === 'object') {
     const nextMap = new Map<number, BasketItem[]>();
     for (const [k, list] of Object.entries(body.basketItems as Record<string, BasketItem[]>)) {
@@ -331,6 +356,12 @@ apiRouter.post('/sync', (req, res) => {
             basket_id: bid,
             product_id: Number(it.product_id),
             qty: Math.round(Number(it.qty) * 1000) / 1000,
+            ...(typeof it.preferred_store === 'string' && it.preferred_store.trim()
+              ? { preferred_store: it.preferred_store.trim() }
+              : {}),
+            ...(typeof it.fallback_product_id === 'number' && Number.isFinite(it.fallback_product_id)
+              ? { fallback_product_id: Math.trunc(it.fallback_product_id) }
+              : {}),
           }))
       );
     }
@@ -427,7 +458,14 @@ apiRouter.post('/sync', (req, res) => {
     }
   }
 
-  res.json({ ok: true, syncedAt: new Date().toISOString() });
+  const activeBid = ws.lastBasketId ?? ws.baskets[0]?.id ?? null;
+  const activeItems = activeBid !== null ? ws.basketItems.get(activeBid) || [] : [];
+  const basketStamp =
+    activeBid !== null && activeItems.length > 0
+      ? computePlanStamp(activeBid, activeItems, ws.address)
+      : '';
+
+  res.json({ ok: true, syncedAt: new Date().toISOString(), basketStamp });
 });
 
 apiRouter.get('/search', (req, res) => {
@@ -459,9 +497,7 @@ apiRouter.get('/search', (req, res) => {
     }
     if (store && !(pricesRec[store]?.in_stock && pricesRec[store].price > 0)) continue;
     const chainsCount = Object.values(pricesRec).filter(p => p.in_stock && p.price > 0).length;
-    const parts: string[] = [];
-    if (p.weight_g) parts.push(`${Math.round(p.weight_g)} г`);
-    else parts.push(p.unit === 'kg' ? 'на вес' : 'шт');
+    const parts: string[] = [formatMeasure(p.weight_g, p.unit, p.name)];
     if (p.brand) parts.push(p.brand);
     if (chainsCount > 0) parts.push(`в ${chainsCount} ${chainsCount === 1 ? 'сети' : 'сетях'}`);
     results.push({
@@ -588,6 +624,43 @@ apiRouter.post('/fns/disconnect', (_req, res) => {
   res.json({ ok: true, snapshot: serializeWorkspace(ws) });
 });
 
+apiRouter.get('/fns/status', (_req, res) => {
+  const auth = res.locals.auth as AuthLocals;
+  const ws = auth.workspace!;
+  res.json({
+    ok: true,
+    connected: ws.fnsConnected,
+    phone: ws.fnsPhone,
+    syncedAt: ws.fnsSyncedAt,
+  });
+});
+
+apiRouter.get('/receipts/other', (_req, res) => {
+  res.json({ ok: true, receipts: [] });
+});
+
+apiRouter.post('/receipts/other/repeat', (_req, res) => {
+  res.status(400).json({ ok: false, error: 'Не указан чек для повтора' });
+});
+
+function hashPricesMap(prices: Record<string, Record<string, StoreProductPrice>>): number {
+  let hash = 2166136261;
+  const pids = Object.keys(prices).sort();
+  for (const pid of pids) {
+    const stores = prices[pid];
+    const codes = Object.keys(stores).sort();
+    for (const code of codes) {
+      const s = stores[code];
+      const chunk = `${pid}|${code}|${s.price}|${s.in_stock ? 1 : 0}|${s.fetched_at || ''};`;
+      for (let i = 0; i < chunk.length; i++) {
+        hash ^= chunk.charCodeAt(i);
+        hash = Math.imul(hash, 16777619);
+      }
+    }
+  }
+  return hash >>> 0;
+}
+
 // Fast live status endpoint polled by window.kzRunsChanged() after Android background collection
 apiRouter.get('/runs', (req, res) => {
   const auth = res.locals.auth as AuthLocals;
@@ -607,7 +680,7 @@ apiRouter.get('/runs', (req, res) => {
     }
     prices = filtered;
   }
-  const pricesVersion = Object.keys(snap.prices).length;
+  const pricesVersion = hashPricesMap(prices || {});
   const rawPv = typeof req.query.pv === 'string' ? Number(req.query.pv) : NaN;
   if (Number.isFinite(rawPv) && rawPv === pricesVersion) {
     prices = null;

@@ -162,3 +162,76 @@ test('StoreCartSnapshot live min_order, service_fee, delivery=0, anti-double-dis
   // ВкусВилл со статусом source='ours' (MCP-оценка) не помечается live_verified
   assert.equal(vvVar.stores[0].live_verified, false);
 });
+
+test('computeLinePrice rounds weighed item in packs, Lenta portions, and computes shrinkflation adjust', async () => {
+  const { computeLinePrice } = await import('./engine');
+  const { formatMeasure } = await import('../src/shared/format');
+
+  // 0.7 kg of cheese sold in 400g packs at 300 ₽ -> 2 packs = 600 ₽
+  const packed = computeLinePrice(
+    { unit: 'kg', weight_g: null, qty: 0.7 },
+    {
+      store_code: 'magnit',
+      sku: '1',
+      raw_name: 'Сыр 400 г',
+      price: 300,
+      unit: 'pcs',
+      weight_g: 400,
+      price_per_kg: 750,
+      in_stock: true,
+      fetched_at: '2026-12-16T10:00:00Z',
+      source: 'live',
+    },
+    'magnit'
+  );
+  assert.ok(packed);
+  assert.equal(packed.value, 600);
+  assert.equal(packed.adjust, 0);
+
+  // Lenta portion rounding: 0.6 kg in 500g portions at 400 ₽/kg -> 2 portions = 1 kg = 400 ₽
+  const portion = computeLinePrice(
+    { unit: 'kg', weight_g: null, qty: 0.6 },
+    {
+      store_code: 'lenta',
+      sku: '2',
+      raw_name: 'Яблоки весовые',
+      price: 400,
+      unit: 'kg',
+      weight_g: 500,
+      price_per_kg: 400,
+      in_stock: true,
+      fetched_at: '2026-12-16T10:00:00Z',
+      source: 'live',
+    },
+    'lenta'
+  );
+  assert.ok(portion);
+  assert.equal(portion.value, 400);
+
+  // Piece item shrinkflation: ref 1000g vs pack 800g at 100 ₽ -> value=100, adjust=+25
+  const shrink = computeLinePrice(
+    { unit: 'pcs', weight_g: 1000, qty: 1 },
+    {
+      store_code: 'dixy',
+      sku: '3',
+      raw_name: 'Крупа 800г',
+      price: 100,
+      unit: 'pcs',
+      weight_g: 800,
+      price_per_kg: null,
+      in_stock: true,
+      fetched_at: '2026-12-16T10:00:00Z',
+      source: 'live',
+    },
+    'dixy'
+  );
+  assert.ok(shrink);
+  assert.equal(shrink.value, 100);
+  assert.equal(shrink.adjust, 25);
+
+  // formatMeasure detects liquid ml/l from name vs solid g/kg
+  assert.equal(formatMeasure(50, 'pcs', 'Сырное пюре 50 мл'), '50 мл');
+  assert.equal(formatMeasure(1000, 'pcs', 'Молоко 3,2% 1 л'), '1 л');
+  assert.equal(formatMeasure(450, 'pcs', 'Творог 9%'), '450 г');
+  assert.equal(formatMeasure(1500, 'pcs', 'Картофель мытый'), '1,5 кг');
+});

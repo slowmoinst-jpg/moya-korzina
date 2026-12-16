@@ -57,26 +57,24 @@ export const MissingIcon: React.FC<{ className?: string }> = ({ className = 'ub-
   </svg>
 );
 
-interface VariantPickerDropdownProps {
-  open: boolean;
+interface VariantListPanelProps {
   options: VariantOptionModel[];
   hasAnyBonuses: boolean;
   applyBonuses: boolean;
   onToggleApplyBonuses?: (next: boolean) => void;
   onSelect: (index: number) => void;
-  onClose: () => void;
+  onAfterSelect?: () => void;
 }
 
-export const VariantPickerDropdown: React.FC<VariantPickerDropdownProps> = ({
-  open,
+export const VariantListPanel: React.FC<VariantListPanelProps> = ({
   options,
   hasAnyBonuses,
   applyBonuses,
   onToggleApplyBonuses,
   onSelect,
-  onClose,
+  onAfterSelect,
 }) => {
-  if (!open || !options.length) return null;
+  if (!options.length) return null;
 
   const deliverable = options.filter((o) => o.minOrderShortfall === 0);
   const belowMin = options.filter((o) => o.minOrderShortfall > 0);
@@ -84,14 +82,35 @@ export const VariantPickerDropdown: React.FC<VariantPickerDropdownProps> = ({
 
   const renderRow = (opt: VariantOptionModel) => {
     const priceRatio = Math.max(32, Math.min(100, Math.round((opt.total / maxPrice) * 100)));
+    const fewerThanBest = opt.lack > opt.bestLack;
+    const diffClass = opt.isBest
+      ? ' is-best-lbl'
+      : opt.minOrderShortfall > 0 || fewerThanBest
+        ? ' is-warn'
+        : opt.diffFromBest < 0
+          ? ' is-ok'
+          : '';
+    const diffText = opt.isBest
+      ? 'Лучший'
+      : opt.minOrderShortfall > 0
+        ? `+${wholeText(opt.minOrderShortfall)} до мин.`
+        : fewerThanBest
+          ? `нет ${pluralGoodsGenitive(opt.lack)}`
+          : opt.diffFromBest < 0
+            ? `−${wholeText(Math.abs(opt.diffFromBest))}`
+            : opt.diffFromBest > 0
+              ? `+${wholeText(opt.diffFromBest)}`
+              : 'так же';
+
     return (
       <button
         key={opt.key}
         type="button"
         className={`ub-vrow${opt.isSelected ? ' is-selected' : ''}${opt.isBest ? ' is-best' : ''}${opt.minOrderShortfall > 0 ? ' is-below-min' : ''}`}
+        aria-pressed={opt.isSelected}
         onClick={() => {
           onSelect(opt.index);
-          onClose();
+          onAfterSelect?.();
         }}
       >
         <div className="ub-vrow-top">
@@ -113,29 +132,7 @@ export const VariantPickerDropdown: React.FC<VariantPickerDropdownProps> = ({
               <span className="ub-vrow-price num">
                 <MoneyWhole value={opt.total} />
               </span>
-              <span
-                className={`ub-vrow-diff num${
-                  opt.isBest
-                    ? ' is-best-lbl'
-                    : opt.minOrderShortfall > 0
-                      ? ' is-warn'
-                      : opt.diffFromBest < 0
-                        ? ' is-ok'
-                        : ''
-                }`}
-              >
-                {opt.isBest
-                  ? 'Лучший'
-                  : opt.minOrderShortfall > 0
-                    ? `+${wholeText(opt.minOrderShortfall)} до мин.`
-                    : opt.lack > 0
-                      ? `нет ${pluralGoodsGenitive(opt.lack)}`
-                      : opt.diffFromBest < 0
-                        ? `−${wholeText(Math.abs(opt.diffFromBest))}`
-                        : opt.diffFromBest > 0
-                          ? `+${wholeText(opt.diffFromBest)}`
-                          : 'так же'}
-              </span>
+              <span className={`ub-vrow-diff num${diffClass}`}>{diffText}</span>
             </div>
           </div>
         </div>
@@ -156,39 +153,85 @@ export const VariantPickerDropdown: React.FC<VariantPickerDropdownProps> = ({
           </div>
         </div>
 
-        <div className="ub-vrow-kpis">
-          <span className="ub-vrow-kpi">
-            <Icon name="bag" className="i ub-i-xs" />
-            <span>{pluralOrders(opt.storeCount)}</span>
-          </span>
-          <span className="ub-vrow-kpi">
-            <Icon name="truck" className="i ub-i-xs" />
-            <span className="num">
-              {opt.delivery > 0 ? wholeText(opt.delivery) : `0${NNBSP}₽`}
-            </span>
-          </span>
+        <div className="ub-vrow-meta num">
+          <span>{pluralOrders(opt.storeCount)}</span>
+          <span aria-hidden="true">·</span>
+          <span>доставка {opt.delivery > 0 ? wholeText(opt.delivery) : `0${NNBSP}₽`}</span>
           {opt.savingsTotal > 0 && (
-            <span className="ub-vrow-kpi is-ok">
-              <Icon name="tag" className="i ub-i-xs" />
-              <span className="num">−{wholeText(opt.savingsTotal)}</span>
-            </span>
+            <>
+              <span aria-hidden="true">·</span>
+              <span className="ub-vrow-meta-ok">скидка −{wholeText(opt.savingsTotal)}</span>
+            </>
           )}
           {opt.cashback > 0 && (
-            <span className="ub-vrow-kpi is-ok">
-              <span className="ub-cb-ic">%</span>
-              <span className="num">+{wholeText(opt.cashback)}</span>
-            </span>
+            <>
+              <span aria-hidden="true">·</span>
+              <span className="ub-vrow-meta-ok">кэшбэк +{wholeText(opt.cashback)}</span>
+            </>
           )}
           {opt.liveVerified && (
-            <span className="ub-vrow-kpi is-ok">
-              <Icon name="check" className="i ub-i-xs" />
-              <span>живые цены</span>
-            </span>
+            <>
+              <span aria-hidden="true">·</span>
+              <span className="ub-vrow-meta-ok">живые цены</span>
+            </>
           )}
         </div>
       </button>
     );
   };
+
+  return (
+    <>
+      {hasAnyBonuses && onToggleApplyBonuses && (
+        <button
+          type="button"
+          className={`ub-bonus-inline${applyBonuses ? ' is-on' : ''}`}
+          role="switch"
+          aria-checked={applyBonuses}
+          onClick={() => onToggleApplyBonuses(!applyBonuses)}
+        >
+          <span>Списывать бонусы магазинов</span>
+          <span className={`spa-switch${applyBonuses ? ' on' : ''}`} aria-hidden="true">
+            <i />
+          </span>
+        </button>
+      )}
+
+      <div className="ub-picker-list">
+        {deliverable.map(renderRow)}
+        {belowMin.length > 0 && (
+          <>
+            <div className="ub-picker-sep">
+              Нужно добавить до минимальной суммы · {belowMin.length}
+            </div>
+            {belowMin.map(renderRow)}
+          </>
+        )}
+      </div>
+    </>
+  );
+};
+
+interface VariantPickerDropdownProps {
+  open: boolean;
+  options: VariantOptionModel[];
+  hasAnyBonuses: boolean;
+  applyBonuses: boolean;
+  onToggleApplyBonuses?: (next: boolean) => void;
+  onSelect: (index: number) => void;
+  onClose: () => void;
+}
+
+export const VariantPickerDropdown: React.FC<VariantPickerDropdownProps> = ({
+  open,
+  options,
+  hasAnyBonuses,
+  applyBonuses,
+  onToggleApplyBonuses,
+  onSelect,
+  onClose,
+}) => {
+  if (!open || !options.length) return null;
 
   return (
     <div className="ub-picker-backdrop" onClick={onClose}>
@@ -202,7 +245,7 @@ export const VariantPickerDropdown: React.FC<VariantPickerDropdownProps> = ({
         <div className="ub-picker-head">
           <div>
             <div className="ub-picker-title">Варианты заказа · {options.length}</div>
-            <div className="ub-picker-sub">Цена, наличие, курьер, скидки и кэшбэк</div>
+            <div className="ub-picker-sub">Цена, наличие, доставка, скидки и кэшбэк</div>
           </div>
           <button
             type="button"
@@ -214,32 +257,14 @@ export const VariantPickerDropdown: React.FC<VariantPickerDropdownProps> = ({
           </button>
         </div>
 
-        {hasAnyBonuses && onToggleApplyBonuses && (
-          <button
-            type="button"
-            className={`ub-bonus-inline${applyBonuses ? ' is-on' : ''}`}
-            role="switch"
-            aria-checked={applyBonuses}
-            onClick={() => onToggleApplyBonuses(!applyBonuses)}
-          >
-            <span>Списывать бонусы магазинов</span>
-            <span className={`spa-switch${applyBonuses ? ' on' : ''}`} aria-hidden="true">
-              <i />
-            </span>
-          </button>
-        )}
-
-        <div className="ub-picker-list">
-          {deliverable.map(renderRow)}
-          {belowMin.length > 0 && (
-            <>
-              <div className="ub-picker-sep">
-                Нужно добавить до минимальной суммы · {belowMin.length}
-              </div>
-              {belowMin.map(renderRow)}
-            </>
-          )}
-        </div>
+        <VariantListPanel
+          options={options}
+          hasAnyBonuses={hasAnyBonuses}
+          applyBonuses={applyBonuses}
+          onToggleApplyBonuses={onToggleApplyBonuses}
+          onSelect={onSelect}
+          onAfterSelect={onClose}
+        />
       </div>
     </div>
   );

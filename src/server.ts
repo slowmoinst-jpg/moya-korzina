@@ -38,47 +38,68 @@ async function startServer() {
   }
 
   // Proxy-aware Origin & CORS handling (supports AI Studio / Cloud Run x-forwarded-host and Android APK WebView)
+  const isAllowedOrigin = (origin: string, req: express.Request): boolean => {
+    if (origin === 'null' || origin.startsWith('file://') || origin.startsWith('capacitor://')) {
+      return true;
+    }
+    const allowedHosts = new Set(
+      [
+        req.get('host'),
+        req.get('x-forwarded-host')?.split(',')[0]?.trim(),
+        req.hostname,
+      ].filter(Boolean) as string[]
+    );
+    const extraOrigins = (process.env.ALLOWED_ORIGINS || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (extraOrigins.includes(origin)) return true;
+    try {
+      const u = new URL(origin);
+      return (
+        allowedHosts.has(u.host) ||
+        allowedHosts.has(u.hostname) ||
+        u.hostname.endsWith('.run.app') ||
+        u.hostname === 'localhost' ||
+        u.hostname === '127.0.0.1'
+      );
+    } catch {
+      return false;
+    }
+  };
+
   app.use((req, res, next) => {
     const origin = req.get('origin');
     const isApi = req.path.startsWith('/api/') || req.path === '/api';
+    const isWrite = !['GET', 'HEAD', 'OPTIONS'].includes(req.method);
+    const hasBearer = /^Bearer\s+/i.test(req.get('authorization') || '');
 
-    if (origin && isApi) {
-      res.setHeader('Access-Control-Allow-Origin', origin);
-      res.setHeader('Vary', 'Origin');
-      res.setHeader('Access-Control-Allow-Credentials', 'true');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Accept');
-      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
-      if (req.method === 'OPTIONS') {
-        res.status(204).end();
-        return;
-      }
-    }
-
-    if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method) && !isApi) {
-      const allowedHosts = new Set(
-        [
-          req.get('host'),
-          req.get('x-forwarded-host')?.split(',')[0]?.trim(),
-          req.hostname,
-        ].filter(Boolean) as string[]
-      );
-      if (origin && origin !== 'null' && !origin.startsWith('file://') && allowedHosts.size > 0) {
-        try {
-          const u = new URL(origin);
-          const sameHost =
-            allowedHosts.has(u.host) ||
-            allowedHosts.has(u.hostname) ||
-            u.hostname.endsWith('.run.app') ||
-            u.hostname === 'localhost' ||
-            u.hostname === '127.0.0.1';
-          if (!sameHost) {
+    if (origin) {
+      const allowed = isAllowedOrigin(origin, req);
+      if (isApi) {
+        if (allowed) {
+          res.setHeader('Access-Control-Allow-Origin', origin);
+          res.setHeader('Vary', 'Origin');
+          res.setHeader('Access-Control-Allow-Credentials', 'true');
+          res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Accept');
+          res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+          if (req.method === 'OPTIONS') {
+            res.status(204).end();
+            return;
+          }
+        } else {
+          if (req.method === 'OPTIONS') {
+            res.status(403).end();
+            return;
+          }
+          if (isWrite && !hasBearer) {
             res.status(403).json({ ok: false, error: 'Forbidden cross-origin request' });
             return;
           }
-        } catch {
-          res.status(403).json({ ok: false, error: 'Forbidden' });
-          return;
         }
+      } else if (isWrite && !allowed) {
+        res.status(403).json({ ok: false, error: 'Forbidden cross-origin request' });
+        return;
       }
     }
     next();

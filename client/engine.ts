@@ -6,6 +6,7 @@ import {
   optimize,
 } from '../src/optimizer';
 import {
+  formatMeasure,
   humanDay,
   monthTitle,
   ORDERABLE_STORES,
@@ -18,6 +19,7 @@ import type {
   Offer,
   Product,
   StoreBreakdown,
+  StoreProductPrice,
   UnitType,
   Variant,
 } from '../src/types';
@@ -80,6 +82,92 @@ export function getActiveBasketItems(ws: WorkspaceSnapshot, basketId: number | n
   });
 }
 
+const PACK_SAME_TOLERANCE = 0.08;
+const PORTION_CHAINS = new Set(['lenta']);
+const SOLD_BY_WEIGHT_RE = /(?:весов|на\s+вес|развес|(?:^|\s)кг(?=$|[\s.,;)/]))/i;
+
+export interface ComputedLinePrice {
+  value: number;
+  adjust: number;
+  in_stock: boolean;
+  note: string | null;
+}
+
+/**
+ * Computes exact money cost (`value`) and comparison-only pack-size adjustment (`adjust`),
+ * matching `app/service.py:line_price()` and `app/purchase.py:pieces()`.
+ */
+export function computeLinePrice(
+  item: Pick<BasketItemView, 'unit' | 'weight_g' | 'qty'>,
+  snap: StoreProductPrice,
+  storeCode: string
+): ComputedLinePrice | null {
+  const price = Number(snap.price);
+  const qty = Number(item.qty);
+  if (!Number.isFinite(price) || price < 0 || !Number.isFinite(qty) || qty <= 0) {
+    return null;
+  }
+
+  const perKg = snap.price_per_kg && Number.isFinite(snap.price_per_kg) ? Number(snap.price_per_kg) : null;
+  const rate = perKg && perKg > 0 ? perKg : price;
+  const shopUnit = String(snap.unit || '').toLowerCase();
+  const packG = snap.weight_g && Number.isFinite(snap.weight_g) && snap.weight_g > 0 ? Number(snap.weight_g) : null;
+  const refG = item.weight_g && Number.isFinite(item.weight_g) && item.weight_g > 0 ? Number(item.weight_g) : null;
+  const weighed = item.unit === 'kg';
+
+  const packed = Boolean(packG) && shopUnit !== 'kg';
+  const shopByWeight = Boolean(perKg) || shopUnit === 'kg' || SOLD_BY_WEIGHT_RE.test(snap.raw_name || '');
+  const byWeight = !packed && shopByWeight;
+  const portion = byWeight && packG && PORTION_CHAINS.has(storeCode) ? packG : null;
+
+  let value = 0;
+  let adjust = 0;
+  let note: string | null = null;
+
+  if (weighed) {
+    if (packed && packG) {
+      const count = Math.max(1, Math.ceil((qty * 1000) / packG - 1e-9));
+      value = count * price;
+      if (Math.abs(count * packG - qty * 1000) > 1e-6) {
+        note = `${count} уп. по ${Math.round(packG)} г (${Math.round(price)} ₽/уп.)`;
+      }
+    } else if (portion) {
+      const count = Math.max(1, Math.ceil((qty * 1000) / portion - 1e-9));
+      value = (count * rate * portion) / 1000;
+      if (Math.abs(count * portion - qty * 1000) > 1e-6) {
+        note = `порциями по ${Math.round(portion)} г: ${count} порц.`;
+      }
+    } else if (byWeight) {
+      value = rate * qty;
+    } else if (shopUnit === 'pcs') {
+      return null;
+    } else {
+      value = price * qty;
+    }
+  } else {
+    const count = Math.max(1, Math.ceil(qty - 1e-9));
+    if (byWeight) {
+      const grams = portion || refG;
+      if (!grams) return null;
+      value = ((rate * grams) / 1000) * count;
+      note = `на вес: ${Math.round(rate)} ₽/кг, по ${Math.round(grams)} г`;
+    } else {
+      value = price * count;
+      if (refG && packG && Math.abs(packG - refG) / refG > PACK_SAME_TOLERANCE) {
+        adjust = price * (refG / packG - 1) * count;
+        note = `фасовка ${Math.round(packG)} г вместо ${Math.round(refG)} г`;
+      }
+    }
+  }
+
+  return {
+    value: Math.round(value * 100) / 100,
+    adjust: Math.round(adjust * 100) / 100,
+    in_stock: Boolean(snap.in_stock),
+    note,
+  };
+}
+
 export function buildBoardClient(
   ws: WorkspaceSnapshot,
   basketId: number | null,
@@ -139,10 +227,12 @@ export function buildBoardClient(
 
     for (const [code, snap] of Object.entries(storePrices)) {
       if (item.preferredStore && item.preferredStore !== code) continue;
-      prices[code] = Math.round(snap.price * item.qty * 100) / 100;
-      inStock[code] = snap.in_stock;
-      notes[code] = null;
-      adjust[code] = 0;
+      const computed = computeLinePrice(item, snap, code);
+      if (!computed) continue;
+      prices[code] = computed.value;
+      inStock[code] = computed.in_stock;
+      notes[code] = computed.note;
+      adjust[code] = computed.adjust;
     }
 
     const rPrice = receiptPriceByProduct.get(item.product_id);
@@ -491,9 +581,7 @@ export function localSearchProducts(ws: WorkspaceSnapshot, query: string, limit 
       : rawPrices;
     const chainsCount = Object.values(prices).filter(p => p.in_stock && p.price > 0).length;
     if (connected.length > 0 && Object.keys(rawPrices).length > 0 && chainsCount === 0) continue;
-    const parts: string[] = [];
-    if (p.weight_g) parts.push(`${Math.round(p.weight_g)} г`);
-    else parts.push(p.unit === 'kg' ? 'на вес' : 'шт');
+    const parts: string[] = [formatMeasure(p.weight_g, p.unit, p.name)];
     if (p.brand) parts.push(p.brand);
     if (chainsCount > 0) parts.push(`в ${chainsCount} ${chainsCount === 1 ? 'сети' : 'сетях'}`);
     out.push({
@@ -565,7 +653,9 @@ export function computeSingleStoreTotals(
     const pMap = ws.prices[String(it.product_id)] || {};
     for (const [code, snap] of Object.entries(pMap)) {
       if (!snap.in_stock) continue;
-      totals[code] = Math.round(((totals[code] || 0) + snap.price * it.qty) * 100) / 100;
+      const computed = computeLinePrice(it, snap, code);
+      if (!computed) continue;
+      totals[code] = Math.round(((totals[code] || 0) + computed.value) * 100) / 100;
     }
   }
   return totals;

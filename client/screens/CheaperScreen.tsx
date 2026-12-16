@@ -12,6 +12,7 @@ import { ChainMark, Icon, MoneyExact, MoneyWhole, ProductPic } from '../componen
 import { KorzinaBridge } from '../device';
 import { buildStorePartMeta, type StorePartMeta } from '../engine';
 import type { BoardPlace, ClientBoard, WorkspaceSnapshot } from '../types';
+import { getStoreTopupSuggestions } from '../utils/unifiedBasket';
 
 interface CheaperScreenProps {
   ws: WorkspaceSnapshot;
@@ -162,7 +163,6 @@ export const CheaperScreen: React.FC<CheaperScreenProps> = ({
     [ws, chosen, productsById]
   );
   const bestTotal = board.places.length > 0 ? board.places[0].total : null;
-
   const inBasketIds = useMemo(
     () =>
       new Set(
@@ -170,52 +170,19 @@ export const CheaperScreen: React.FC<CheaperScreenProps> = ({
       ),
     [ws.basketItems, basketId]
   );
-  const historyCounts = useMemo(() => {
-    const map = new Map<number, number>();
-    for (const row of ws.history) {
-      if (row.product_id != null) {
-        map.set(row.product_id, (map.get(row.product_id) || 0) + 1);
-      }
-    }
-    return map;
-  }, [ws.history]);
-
-  const getTopupSuggestions = (storeCode: string, shortfall: number) => {
-    const candidates: Array<{ id: number; name: string; price: number; score: number }> = [];
-    for (const prod of ws.products) {
-      if (!prod.active || inBasketIds.has(prod.id)) continue;
-      const sp = ws.prices[String(prod.id)]?.[storeCode];
-      if (!sp || sp.in_stock === false || !(sp.price > 0)) continue;
-      const times = historyCounts.get(prod.id) || 0;
-      const ratio = sp.price / Math.max(shortfall, 1);
-      // Prefer habitual items whose price closes or nearly closes shortfall without huge overspend
-      const coversBonus = sp.price >= shortfall && sp.price <= shortfall * 1.65 ? 30 : 0;
-      const nearBonus = Math.max(0, 20 - Math.abs(ratio - 1) * 18);
-      const habitBonus = times > 0 ? 50 + Math.min(times, 10) * 5 : 0;
-      const overspendPenalty = sp.price > shortfall * 2.5 ? 25 : 0;
-      candidates.push({
-        id: prod.id,
-        name: prod.name,
-        price: sp.price,
-        score: habitBonus + coversBonus + nearBonus - overspendPenalty,
-      });
-    }
-    candidates.sort((a, b) => b.score - a.score || a.price - b.price);
-    return candidates.slice(0, 3);
-  };
 
   const renderMinimumOrder = (
     part: StoreBreakdown,
     showStoreName = false,
     showTopups = false
   ) => {
-    const minimum = storesByCode.get(part.store_code)?.min_order;
+    const minimum = part.min_order_effective ?? storesByCode.get(part.store_code)?.min_order;
     if (!part.below_min_order || !minimum) return null;
     const shortfall = Math.round((minimum - part.subtotal) * 100) / 100;
     if (shortfall <= 0) return null;
     const topups =
       showTopups && onAddTopupProduct
-        ? getTopupSuggestions(part.store_code, shortfall)
+        ? getStoreTopupSuggestions(part.store_code, shortfall, ws, inBasketIds, 3)
         : [];
     return (
       <div key={part.store_code}>
@@ -398,8 +365,6 @@ export const CheaperScreen: React.FC<CheaperScreenProps> = ({
               {p.best ? (
                 hasShortfall ? (
                   <>добивка +<MoneyWhole value={p.minOrderShortfall} /></>
-                ) : board.baseline > p.total + 5 ? (
-                  <>−<MoneyWhole value={board.baseline - p.total} /></>
                 ) : (
                   'выгоднее всех'
                 )

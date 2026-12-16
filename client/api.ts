@@ -152,16 +152,24 @@ async function requestJson<T>(
   return data as T;
 }
 
+let authMeInFlight: Promise<AuthState & { apkUpdate?: ApkUpdate }> | null = null;
+
 export async function fetchAuthMe(): Promise<AuthState & { apkUpdate?: ApkUpdate }> {
-  const data = await requestJson<AuthState & { ok: boolean; apkUpdate?: ApkUpdate }>('/api/auth/me');
-  return {
-    authenticated: Boolean(data.authenticated),
-    phone: data.phone ?? null,
-    phoneLabel: data.phoneLabel || '',
-    isDemo: Boolean(data.isDemo),
-    pinRequired: Boolean(data.pinRequired),
-    apkUpdate: data.apkUpdate,
-  };
+  if (authMeInFlight) return authMeInFlight;
+  authMeInFlight = (async () => {
+    const data = await requestJson<AuthState & { ok: boolean; apkUpdate?: ApkUpdate }>('/api/auth/me');
+    return {
+      authenticated: Boolean(data.authenticated),
+      phone: data.phone ?? null,
+      phoneLabel: data.phoneLabel || '',
+      isDemo: Boolean(data.isDemo),
+      pinRequired: Boolean(data.pinRequired),
+      apkUpdate: data.apkUpdate,
+    };
+  })().finally(() => {
+    authMeInFlight = null;
+  });
+  return authMeInFlight;
 }
 
 export async function loginByPhone(

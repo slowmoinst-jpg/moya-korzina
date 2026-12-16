@@ -105,6 +105,7 @@ def _settled(db_path: str, store: str, product_id: int) -> bool:
 # 3,1–3,5 с вместо 0,4 с, и Магнит не уложился в 5 с от касания. Ответ помним: вопрос → (когда, ответ).
 _ANSWERS: dict[tuple, tuple[float, Any]] = {}
 _ANSWER_GATES: dict[tuple, threading.Lock] = {}
+_ANSWER_GATES_LOCK = threading.Lock()
 ANSWERS_KEEP = 2000
 ANSWER_WAIT_SECONDS = 3     # дольше чужой ответ не ждём: каталог завис — спрашиваем сами, как до этой памяти
 RESOLVE_SECONDS = 60        # опознание товара: на время одной правки, дальше его не зовёт пометка «спрошен»
@@ -115,17 +116,31 @@ def _asked_once(key: tuple, seconds: float, ask):
 
     Ответ общий для всех потоков и людей: менять его нельзя. Отказ каталога (исключение) не запоминается.
     """
-    gate = _ANSWER_GATES.setdefault(key, threading.Lock())
-    got = gate.acquire(timeout=ANSWER_WAIT_SECONDS)
-    try:
+    with _ANSWER_GATES_LOCK:
         hit = _ANSWERS.get(key)
         if hit and time.monotonic() - hit[0] < seconds:
             return hit[1]
-        if len(_ANSWER_GATES) > ANSWERS_KEEP:       # замок есть и у вопроса без ответа: считаем их
-            _ANSWERS.clear()
-            _ANSWER_GATES.clear()
+        gate = _ANSWER_GATES.setdefault(key, threading.Lock())
+    got = gate.acquire(timeout=ANSWER_WAIT_SECONDS)
+    try:
+        with _ANSWER_GATES_LOCK:
+            hit = _ANSWERS.get(key)
+            if hit and time.monotonic() - hit[0] < seconds:
+                return hit[1]
         answer = ask()
-        _ANSWERS[key] = (time.monotonic(), answer)
+        with _ANSWER_GATES_LOCK:
+            if len(_ANSWER_GATES) > ANSWERS_KEEP:
+                now_m = time.monotonic()
+                stale = [k for k, v in _ANSWERS.items() if now_m - v[0] >= seconds]
+                for k in stale:
+                    _ANSWERS.pop(k, None)
+                    if k != key:
+                        _ANSWER_GATES.pop(k, None)
+                if len(_ANSWER_GATES) > ANSWERS_KEEP:
+                    _ANSWERS.clear()
+                    _ANSWER_GATES.clear()
+                    _ANSWER_GATES[key] = gate
+            _ANSWERS[key] = (time.monotonic(), answer)
         return answer
     finally:
         if got:
