@@ -188,6 +188,29 @@ export function qtyLabel(qty: number | string | null | undefined, unit?: string 
   return `${num(qty)} ${unitLabel(unit)}`;
 }
 
+const VOLUME_RE = /(?:^|[\s,×x*()])\d+(?:[.,]\d+)?\s*(?:мл|л)(?=$|[\s.,;)/×x*])/i;
+
+export function formatMeasure(
+  weightG: number | null | undefined,
+  unit?: string | null,
+  name?: string | null
+): string {
+  if (weightG && Number.isFinite(weightG) && weightG > 0) {
+    const isVolume = Boolean(name && VOLUME_RE.test(name));
+    if (isVolume) {
+      if (weightG >= 1000 && Math.abs(weightG % 100) < 1e-6) {
+        return `${num(weightG / 1000, 2)} л`;
+      }
+      return `${Math.round(weightG)} мл`;
+    }
+    if (weightG >= 1000 && Math.abs(weightG % 100) < 1e-6) {
+      return `${num(weightG / 1000, 2)} кг`;
+    }
+    return `${Math.round(weightG)} г`;
+  }
+  return (unit || 'pcs') === 'kg' ? 'на вес' : 'шт';
+}
+
 export function stepForUnit(unit?: string | null): number {
   return unit === 'kg' ? 0.1 : 1;
 }

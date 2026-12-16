@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   buildStoreSearchUrl,
+  formatMeasure,
   goods,
   NNBSP,
   num,
@@ -22,10 +23,12 @@ import {
   CoverageRing,
   formatExactOrWhole,
   MissingIcon,
+  VariantListPanel,
   VariantPickerDropdown,
 } from '../components/BasketInfographics';
 import {
   ReceiptBottomSheet,
+  ReceiptBreakdownList,
   SearchOverlaySheet,
 } from '../components/BasketSheets';
 import { ChainMark, Icon, MoneyWhole, ProductPic } from '../components/Icons';
@@ -839,11 +842,7 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
       <div className="ub-split-rows">
         {storeItems.map(({ item, linePrice }) => {
           const isLastUnit = item.qty <= stepForUnit(item.unit) + 1e-9;
-          const weightText = item.weight_g
-            ? item.weight_g >= 1000
-              ? `${num(item.weight_g / 1000, 1)} кг`
-              : `${Math.round(item.weight_g)} г`
-            : unitLabel(item.unit);
+          const weightText = formatMeasure(item.weight_g, item.unit, item.name);
 
           return (
             <div key={item.product_id} className="ub-split-row">
@@ -906,11 +905,6 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
     );
   };
 
-  const savingsVsBaseline =
-    chosen && board.baseline > chosen.total + 5
-      ? Math.round(board.baseline - chosen.total)
-      : 0;
-
   const primaryCtaLabel = useMemo(() => {
     if (!parts.length) return 'Выбрать товары';
     if (parts.length === 1) {
@@ -923,12 +917,13 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
   }, [parts, orderedCodes]);
 
   const warnBadgeCount = unconfirmed.length;
+  const showDesktopSplit = isDesktop && items.length > 0 && Boolean(chosen);
 
   return (
     <div className="spa-screen ub-screen">
       {/* Compact Sticky Top Bar */}
       <header className="ub-compact-header">
-        {items.length > 0 && selectedOption ? (
+        {!isDesktop && items.length > 0 && selectedOption ? (
           <button
             type="button"
             className={`ub-variant-trigger${pickerOpen ? ' is-open' : ''}`}
@@ -1165,7 +1160,11 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
       </header>
 
       {/* Main Scrollable Workspace */}
-      <div className={`ph-body ub-body${items.length > 0 && chosen ? ' has-sticky-cta' : ''}`}>
+      <div
+        className={`ph-body ub-body${!isDesktop && items.length > 0 && chosen ? ' has-sticky-cta' : ''}${showDesktopSplit ? ' is-desk-split-body' : ''}`}
+      >
+        <div className={showDesktopSplit ? 'ub-desk-split' : ''}>
+          <div className={showDesktopSplit ? 'ub-desk-main' : ''}>
         {!ws.address && (
           <button type="button" className="spa-addr-prompt" onClick={onOpenSettings}>
             <Icon name="pin" />
@@ -1295,98 +1294,98 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
 
               return (
                 <section key={sb.store_code} className="ub-store-block">
-                  {/* Clean Store Header (no delivery/cashback/discount clutter!) */}
-                  <div className="ub-store-head">
-                    <div className="ub-store-head-top">
-                      <div className="ub-store-head-l">
-                        <ChainMark code={sb.store_code} name={sb.store_name} />
-                        <div className="ub-store-title-col">
-                          <div className="ub-store-name-row">
-                            <h2 className="ub-store-name">{sb.store_name}</h2>
-                            {!isSingleStore && (
-                              <span className="ub-store-idx">
-                                {gIdx + 1}/{chosen.stores.length}
-                              </span>
-                            )}
+                  {/* Show store header for multi-store splits; for single-store only show threshold banner when needed */}
+                  {(!isSingleStore || threshold) && (
+                    <div className={`ub-store-head${isSingleStore ? ' is-threshold-only' : ''}`}>
+                      {!isSingleStore && (
+                        <div className="ub-store-head-top">
+                          <div className="ub-store-head-l">
+                            <ChainMark code={sb.store_code} name={sb.store_name} />
+                            <div className="ub-store-title-col">
+                              <div className="ub-store-name-row">
+                                <h2 className="ub-store-name">{sb.store_name}</h2>
+                                <span className="ub-store-idx">
+                                  {gIdx + 1}/{chosen.stores.length}
+                                </span>
+                              </div>
+                              <div className="ub-store-sub-inline">
+                                {storeMissingCount > 0 ? (
+                                  <span className="ub-status-pill is-warn-txt">
+                                    <MissingIcon />
+                                    <span>нет {pluralGoodsGenitive(storeMissingCount)}</span>
+                                  </span>
+                                ) : (
+                                  <span className="ub-status-pill is-ok-txt">
+                                    <Icon name="check" className="i ub-i-xs" />
+                                    <span>собрано {pluralGoods(sb.lines.length)}</span>
+                                  </span>
+                                )}
+                              </div>
+                            </div>
                           </div>
-                          <div className="ub-store-sub-inline">
-                            {storeMissingCount > 0 ? (
-                              <span className="ub-status-pill is-warn-txt">
-                                <MissingIcon />
-                                <span>нет {pluralGoodsGenitive(storeMissingCount)}</span>
-                              </span>
-                            ) : (
-                              <span className="ub-status-pill is-ok-txt">
-                                <Icon name="check" className="i ub-i-xs" />
-                                <span>собрано {pluralGoods(sb.lines.length)}</span>
-                              </span>
-                            )}
-                          </div>
-                        </div>
-                      </div>
 
-                      <div className="ub-store-head-r">
-                        <CoverageRing
-                          have={sb.lines.length}
-                          total={totalStorePositions}
-                          size={44}
-                        />
-                        <div className="ub-store-price num">
-                          <MoneyWhole value={sb.total} />
+                          <div className="ub-store-head-r">
+                            <CoverageRing
+                              have={sb.lines.length}
+                              total={totalStorePositions}
+                              size={44}
+                            />
+                            <div className="ub-store-price num">
+                              <MoneyWhole value={sb.total} />
+                            </div>
+                            <button
+                              type="button"
+                              className="ub-store-fold"
+                              aria-label={isCollapsed ? 'Развернуть состав' : 'Свернуть состав'}
+                              aria-expanded={!isCollapsed}
+                              onClick={() => toggleStoreCollapse(sb.store_code)}
+                            >
+                              <Icon name={isCollapsed ? 'down' : 'next'} className="i ub-i-xs" />
+                            </button>
+                          </div>
                         </div>
-                        {!isSingleStore && (
-                          <button
-                            type="button"
-                            className="ub-store-fold"
-                            aria-label={isCollapsed ? 'Развернуть состав' : 'Свернуть состав'}
-                            aria-expanded={!isCollapsed}
-                            onClick={() => toggleStoreCollapse(sb.store_code)}
-                          >
-                            <Icon name={isCollapsed ? 'down' : 'next'} className="i ub-i-xs" />
-                          </button>
-                        )}
-                      </div>
+                      )}
+
+                      {/* Inline threshold progress bar (only when below min order or free delivery) */}
+                      {!isCollapsed && threshold && (
+                        <div className={`ub-inline-threshold${threshold.type === 'min' ? ' is-min' : ''}`}>
+                          <div className="ub-th-row">
+                            <span>
+                              {threshold.type === 'min'
+                                ? 'До минимального заказа '
+                                : 'До бесплатной доставки '}
+                              <strong className="num">
+                                {formatExactOrWhole(threshold.shortfall)}
+                              </strong>
+                            </span>
+                            <span className="ub-th-pct num">{threshold.pct}%</span>
+                          </div>
+                          <div className="ub-progress">
+                            <div
+                              className="ub-progress-fill"
+                              style={{ width: `${threshold.pct}%` }}
+                            />
+                          </div>
+                          {topups.length > 0 && onAddTopupProduct && (
+                            <div className="ub-topups">
+                              {topups.map((t) => (
+                                <button
+                                  key={t.id}
+                                  type="button"
+                                  className="ub-topup-btn"
+                                  onClick={() => onAddTopupProduct(t.id, t.name)}
+                                >
+                                  <span>+</span>
+                                  <span>{t.name}</span>
+                                  <span className="ub-topup-p num">{wholeText(t.price)}</span>
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
                     </div>
-
-                    {/* Inline threshold progress bar (only when below min order or free delivery) */}
-                    {!isCollapsed && threshold && (
-                      <div className={`ub-inline-threshold${threshold.type === 'min' ? ' is-min' : ''}`}>
-                        <div className="ub-th-row">
-                          <span>
-                            {threshold.type === 'min'
-                              ? 'До минимального заказа '
-                              : 'До бесплатной доставки '}
-                            <strong className="num">
-                              {formatExactOrWhole(threshold.shortfall)}
-                            </strong>
-                          </span>
-                          <span className="ub-th-pct num">{threshold.pct}%</span>
-                        </div>
-                        <div className="ub-progress">
-                          <div
-                            className="ub-progress-fill"
-                            style={{ width: `${threshold.pct}%` }}
-                          />
-                        </div>
-                        {topups.length > 0 && onAddTopupProduct && (
-                          <div className="ub-topups">
-                            {topups.map((t) => (
-                              <button
-                                key={t.id}
-                                type="button"
-                                className="ub-topup-btn"
-                                onClick={() => onAddTopupProduct(t.id, t.name)}
-                              >
-                                <span>+</span>
-                                <span>{t.name}</span>
-                                <span className="ub-topup-p num">{wholeText(t.price)}</span>
-                              </button>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
+                  )}
 
                   {/* Store Items Body */}
                   {!isCollapsed && (
@@ -1530,10 +1529,61 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
             </div>
           </section>
         )}
+          </div>
+
+          {showDesktopSplit && chosen && selectedOption && (
+            <aside className="ub-desk-aside" aria-label="Варианты и расчёт заказа">
+              <section className="ub-desk-summary">
+                <div className="ub-desk-summary-head">
+                  <div className="ub-desk-summary-l">
+                    <span className="ub-mark-stack">
+                      {selectedOption.codes.map((c) => (
+                        <ChainMark key={c} code={c} />
+                      ))}
+                    </span>
+                    <div className="ub-desk-summary-titles">
+                      <h2>{selectedOption.title}</h2>
+                      <span>
+                        {selectedOption.liveVerified ? '✓ Живые цены' : 'Пересчитано'} · {board.when}
+                      </span>
+                    </div>
+                  </div>
+                  <CoverageRing have={selectedOption.have} total={selectedOption.of} size={42} />
+                </div>
+
+                <ReceiptBreakdownList variant={chosen} applyBonuses={applyBonuses} />
+
+                <button
+                  type="button"
+                  className="ub-cta-lime ub-desk-cta"
+                  onClick={handlePrimaryCta}
+                >
+                  {primaryCtaLabel}
+                </button>
+              </section>
+
+              {variantOptions.length > 0 && (
+                <section className="ub-desk-variants">
+                  <div className="ub-desk-variants-head">
+                    <h3>Варианты заказа</h3>
+                    <span className="cnt">{variantOptions.length}</span>
+                  </div>
+                  <VariantListPanel
+                    options={variantOptions}
+                    hasAnyBonuses={hasAnyBonuses}
+                    applyBonuses={applyBonuses}
+                    onToggleApplyBonuses={onToggleApplyBonuses}
+                    onSelect={onPickPlace}
+                  />
+                </section>
+              )}
+            </aside>
+          )}
+        </div>
       </div>
 
-      {/* Pinned Bottom Checkout Bar */}
-      {items.length > 0 && chosen && (
+      {/* Pinned Bottom Checkout Bar (Mobile) */}
+      {!isDesktop && items.length > 0 && chosen && (
         <div className="ub-bottom-bar">
           <button
             type="button"
@@ -1550,7 +1600,11 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
             </span>
             <span className="ub-total-sub">
               <span>Расчёт</span>
-              {savingsVsBaseline > 0 && <span>· −{wholeText(savingsVsBaseline)}</span>}
+              {selectedOption && (
+                <span>
+                  · доставка {selectedOption.delivery > 0 ? wholeText(selectedOption.delivery) : `0${NNBSP}₽`}
+                </span>
+              )}
               <Icon name="down" className="i ub-i-xs" />
             </span>
           </button>

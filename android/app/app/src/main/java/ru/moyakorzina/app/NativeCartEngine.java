@@ -30,6 +30,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.regex.Matcher;
@@ -81,7 +82,9 @@ final class NativeCartEngine {
     private final Handler mainHandler;
     private final ExecutorService pool = Executors.newFixedThreadPool(5);
     private final ConcurrentHashMap<String, Pacer> pacers = new ConcurrentHashMap<>();
+    private static final int MAX_SUPERSEDED_KEYS = 500;
     private final Set<String> supersededKeys = Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private final ConcurrentLinkedQueue<String> supersededOrder = new ConcurrentLinkedQueue<>();
     private final ConcurrentHashMap<String, String> samokatSlugs = new ConcurrentHashMap<>();
 
     private volatile String samokatToken = "";
@@ -99,8 +102,13 @@ final class NativeCartEngine {
     }
 
     void markSuperseded(String key) {
-        if (key != null && !key.isEmpty()) {
-            supersededKeys.add(key);
+        if (key != null && !key.isEmpty() && supersededKeys.add(key)) {
+            supersededOrder.offer(key);
+            while (supersededKeys.size() > MAX_SUPERSEDED_KEYS) {
+                String oldest = supersededOrder.poll();
+                if (oldest == null) break;
+                supersededKeys.remove(oldest);
+            }
         }
     }
 

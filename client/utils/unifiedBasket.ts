@@ -12,8 +12,8 @@ export const STORE_COLOR: Record<string, string> = {
   metro: '#1F3A93',
   perekrestok: '#0E7C66',
   fixprice: '#5B6573',
-  vprok: '#0E7C66',
-  monetka: '#D8452B',
+  vprok: '#2E8B57',
+  monetka: '#D9232E',
 };
 
 export function pluralGoods(n: number): string {
@@ -49,6 +49,7 @@ export interface VariantOptionModel {
   have: number;
   of: number;
   lack: number;
+  bestLack: number;
   total: number;
   diffFromBest: number;
   isBest: boolean;
@@ -89,32 +90,42 @@ function buildSegments(stores: StoreBreakdown[]): VariantSegment[] {
 }
 
 function buildShortTitle(variant: Variant): string {
-  if (variant.stores.length === 1) {
-    return variant.stores[0].store_name;
-  }
-  const names = variant.stores.map((s) => s.store_name).join(' + ');
-  return `${pluralOrders(variant.stores.length)} · ${names}`;
+  return variant.stores.map((s) => s.store_name).join(' + ');
 }
 
 function buildWhyLine(
   variant: Variant,
   isBest: boolean,
   lack: number,
+  bestLack: number,
   minOrderShortfall: number,
-  bestHasMultiple: boolean
+  bestHasMultiple: boolean,
+  sameCoveragePeers: number,
+  cheaperSameCoverageExists: boolean
 ): string {
   if (minOrderShortfall > 0) {
     return 'Нужно добавить товары до минимального заказа';
   }
   if (isBest) {
     if (lack === 0 && variant.stores.length === 1) return 'Все товары в одном заказе по лучшей цене';
-    if (lack === 0) return `Самый выгодный вариант за все товары`;
+    if (lack === 0) return 'Самый выгодный вариант за все товары';
+    if (cheaperSameCoverageExists && variant.stores.length === 1) {
+      return `Один заказ без деления · нет ${pluralGoodsGenitive(lack)}`;
+    }
+    if (sameCoveragePeers > 0) {
+      return `Лучшая цена за этот состав · нет ${pluralGoodsGenitive(lack)}`;
+    }
     return `Наиболее полная корзина · нет ${pluralGoodsGenitive(lack)}`;
+  }
+  if (lack > bestLack) {
+    return variant.stores.length === 1
+      ? `Один заказ · нет ${pluralGoodsGenitive(lack)} ${where(variant.stores[0].store_code, variant.stores[0].store_name)}`
+      : `${pluralOrders(variant.stores.length)} · можно подобрать замену`;
   }
   if (lack > 0) {
     return variant.stores.length === 1
-      ? `Один заказ · нет ${pluralGoodsGenitive(lack)} ${where(variant.stores[0].store_code, variant.stores[0].store_name)}`
-      : `Нет ${pluralGoodsGenitive(lack)} — можно подобрать замену`;
+      ? `Один заказ · нет ${pluralGoodsGenitive(lack)}`
+      : `${pluralOrders(variant.stores.length)} · нет ${pluralGoodsGenitive(lack)}`;
   }
   if (variant.stores.length === 1 && bestHasMultiple) {
     return 'Один курьер и один пакет без деления';
@@ -134,6 +145,7 @@ export function buildVariantOptions(
 
   const bestVariant = board.allVariants[board.bestIndex] || board.allVariants[0];
   const bestTotal = bestVariant ? bestVariant.total : 0;
+  const bestLack = bestVariant ? bestVariant.missing_products.length : 0;
   const bestHasMultiple = Boolean(bestVariant && bestVariant.stores.length > 1);
 
   const orderedIndices: number[] = [];
@@ -150,6 +162,15 @@ export function buildVariantOptions(
       orderedIndices.push(i);
     }
   }
+
+  const deliverableSameCoverage = orderedIndices.filter((idx) => {
+    const v = board.allVariants[idx];
+    return v && v.missing_products.length === bestLack && !v.stores.some((s) => s.below_min_order);
+  });
+  const sameCoveragePeers = Math.max(0, deliverableSameCoverage.length - 1);
+  const cheaperSameCoverageExists = deliverableSameCoverage.some(
+    (idx) => idx !== board.bestIndex && board.allVariants[idx].total < bestTotal - 1
+  );
 
   return orderedIndices.map((idx) => {
     const v = board.allVariants[idx];
@@ -174,22 +195,29 @@ export function buildVariantOptions(
 
     const isBest = idx === board.bestIndex;
     const isSelected = idx === board.onIndex;
-    const title =
-      v.stores.length === 1
-        ? v.stores[0].store_name
-        : `${pluralOrders(v.stores.length)} · ${v.stores.map((s) => s.store_name).join(' + ')}`;
+    const title = buildShortTitle(v);
 
     return {
       index: idx,
       key: v.stores.map((s) => s.store_code).join('+'),
       title,
-      shortBarTitle: buildShortTitle(v),
-      why: buildWhyLine(v, isBest, lack, minOrderShortfall, bestHasMultiple),
+      shortBarTitle: title,
+      why: buildWhyLine(
+        v,
+        isBest,
+        lack,
+        bestLack,
+        minOrderShortfall,
+        bestHasMultiple,
+        sameCoveragePeers,
+        cheaperSameCoverageExists
+      ),
       codes: v.stores.map((s) => s.store_code),
       storeCount: v.stores.length,
       have,
       of: totalItems,
       lack,
+      bestLack,
       total: v.total,
       diffFromBest: isBest ? 0 : Math.round(v.total - bestTotal),
       isBest,

@@ -328,13 +328,16 @@ def cart_link(items, location: Location | None = None) -> str | None:
     for item in items[:CART_LIMIT]:
         sku, qty = item[0], item[1]
         unit = item[2] if len(item) > 2 else None
+        sku_id = _code(sku)
+        if sku_id is None or sku_id <= 0:
+            continue
         try:
             amount = float(qty)
         except (TypeError, ValueError):
             continue
         count = max(int(math.ceil(amount)), 1)
         if str(unit or "").lower() in ("kg", "кг"):
-            rules = _weight_rules(int(sku), location)
+            rules = _weight_rules(sku_id, location)
             if rules and rules["weight"] and rules["pack_g"]:
                 pack = rules["pack_g"]
                 count = max(int(math.ceil(amount * 1000 / pack)), rules["min"] or 1)
@@ -342,7 +345,7 @@ def cart_link(items, location: Location | None = None) -> str | None:
                     log.info("lenta: %s — %g кг это %d фасовок по %d г, а сеть даёт максимум %d",
                              sku, amount, count, pack, rules["max"])
                     count = rules["max"]
-        products.append({"id": int(sku), "quantity": count})
+        products.append({"id": sku_id, "quantity": count})
     if not products:
         return None
     if len(items) > CART_LIMIT:

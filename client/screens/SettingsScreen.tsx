@@ -1,4 +1,3 @@
-import { loadBasketLayout, saveBasketLayout, type BasketLayout } from '../storage';
 import { getFnsStatus } from '../api';
 import React, { useEffect, useState } from 'react';
 import {
@@ -66,10 +65,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   initialAuthStore,
   onClearInitialAuthStore,
 }) => {
-  const [layout, setLayout] = useState(loadBasketLayout);
-  const updateLayout = (next: BasketLayout) => { setLayout(next); saveBasketLayout(next); };
   const [authStoreCode, setAuthStoreCode] = useState<string | null>(null);
-  const [storeSessionInput, setStoreSessionInput] = useState('');
   const [perkLabel, setPerkLabel] = useState('');
   const [perkPct, setPerkPct] = useState('');
   const [perkRub, setPerkRub] = useState('');
@@ -95,7 +91,6 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
         KorzinaBridge.login(initialAuthStore);
       } else {
         setAuthStoreCode(initialAuthStore);
-        setStoreSessionInput('');
         populatePerkForm(initialAuthStore);
       }
       onClearInitialAuthStore?.();
@@ -201,13 +196,12 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
 
   const openStoreModal = (code: string) => {
     setAuthStoreCode(code);
-    setStoreSessionInput('');
     populatePerkForm(code);
   };
 
   const handleStoreTap = (code: string, isConnected: boolean) => {
     if (!isConnected && isAndroidApp) {
-      // Native Android APK: open real store login directly inside WebView — no cookie modal!
+      // Native Android APK: open real store login directly inside WebView
       KorzinaBridge.login(code);
       return;
     }
@@ -216,7 +210,6 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
 
   const closeStoreModal = () => {
     setAuthStoreCode(null);
-    setStoreSessionInput('');
   };
 
   const handleSaveStoreModal = (connectNow: boolean) => {
@@ -230,8 +223,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
       bonus_max_pct: Number(perkBonusMaxPct.replace(',', '.')) || 30,
     });
     if (connectNow && !ws.connections[authStoreCode]?.connected) {
-      const hasSession = isAndroidApp || storeSessionInput.trim().length > 0;
-      onToggleStore(authStoreCode, true, hasSession ? 'session' : 'manual');
+      onToggleStore(authStoreCode, true, isAndroidApp ? 'session' : 'manual');
     }
     closeStoreModal();
   };
@@ -260,39 +252,9 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
           <h1>Настройки</h1>
         </header>
 
-        <section className="sec basket-layout">
-          <div className="sh"><h2>Вид корзины</h2></div>
-          <div className="card">
-            <div className="layout-setting" role="radiogroup" aria-labelledby="basket-panel-title">
-              <h3 id="basket-panel-title">Панель «Где дешевле»</h3>
-              <div className="layout-options">
-                {(['top', 'bottom'] as const).map(value => (
-                  <label key={value}>
-                    <input type="radio" name="basket-panel" checked={layout.panel === value}
-                      onChange={() => updateLayout({ ...layout, panel: value })} />
-                    <span>{value === 'top' ? 'Над списком' : 'Под списком'}</span>
-                  </label>
-                ))}
-              </div>
-            </div>
-            <div className="layout-setting" role="radiogroup" aria-labelledby="basket-add-title">
-              <h3 id="basket-add-title">Строка «Добавить товар»</h3>
-              <div className="layout-options">
-                {(['first', 'last'] as const).map(value => (
-                  <label key={value}>
-                    <input type="radio" name="basket-add" checked={layout.add === value}
-                      onChange={() => updateLayout({ ...layout, add: value })} />
-                    <span>{value === 'first' ? 'В начале группы' : 'В конце группы'}</span>
-                  </label>
-                ))}
-              </div>
-            </div>
-          </div>
-        </section>
-
         {ws.isDemo && (
           <div className="note spa-demo-note">
-            Вы в демо-режиме: все правки работают мгновенно прямо в браузере, но не отправляются на сервер. Войдите по своему номеру, чтобы синхронизировать корзину между устройствами.
+            Демо-режим: изменения сохраняются локально. Войдите по номеру для синхронизации между устройствами.
           </div>
         )}
 
@@ -308,8 +270,8 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                 <div className="n">{connectedCount} из {totalChains}</div>
                 <div className="sub">
                   {isAndroidApp
-                    ? 'Нажмите на сеть, чтобы войти прямо в приложении — сессия сохранится на телефоне, и корзины будут собираться в фоне'
-                    : 'Все 11 сетей участвуют в сравнении. Нажмите на магазин, чтобы задать спецпредложения, бонусы или статус входа'}
+                    ? 'Войдите в сети — корзины и цены будут обновляться в фоне'
+                    : 'Нажмите на сеть, чтобы настроить акции, бонусы и статус входа'}
                 </div>
               </div>
             </div>
@@ -652,7 +614,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               {isAndroidApp ? (
                 <div className="spa-store-auth-box">
                   <p className="spa-modal-desc">
-                    Сессия хранится на вашем телефоне. После входа приложение само собирает корзину в фоне при каждом изменении, проверяет наличие по адресу, доставку, скидки и бонусы.
+                    Сессия хранится на телефоне для фоновой проверки цен, наличия и доставки.
                   </p>
                   <button
                     type="button"
@@ -673,7 +635,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               ) : (
                 <div className="spa-store-auth-box">
                   <p className="spa-modal-desc">
-                    На телефоне (в Android-приложении) вход в {authStore?.name || authStoreCode} проходит напрямую в один клик, а сессия хранится в защищённом хранилище для фоновой сборки корзин. В браузерной версии вы можете сразу настроить спецпредложения и бонусы сети ниже.
+                    Фоновая сборка корзин работает в Android-приложении. Здесь можно задать акции и бонусы сети.
                   </p>
                   <a
                     href={authStoreLoginUrl}
@@ -746,20 +708,6 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                   </label>
                 </div>
               </div>
-
-              {!isAndroidApp && (
-                <details className="spa-details">
-                  <summary>Дополнительно: передать токен сессии вручную</summary>
-                  <label className="spa-field spa-mt">
-                    <textarea
-                      rows={2}
-                      placeholder="Необязательно — для отладки на компьютере"
-                      value={storeSessionInput}
-                      onChange={(e) => setStoreSessionInput(e.target.value)}
-                    />
-                  </label>
-                </details>
-              )}
 
               <div className="spa-modal-actions">
                 {ws.connections[authStoreCode]?.connected ? (

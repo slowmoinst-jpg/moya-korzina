@@ -1740,8 +1740,6 @@ def register_routes(bp: Blueprint) -> None:
         if not grouped:
             return _json({"ok": False, "error": "В этом чеке нет продуктовых позиций для повтора"}, 400)
 
-        stores = repo.list_stores()
-        store_by_code = {s.code: int(s.id) for s in stores if s.id is not None}
         from app.catalog import store as catalog_store
 
         basket_items: dict[int, float] = {}
@@ -1765,10 +1763,9 @@ def register_routes(bp: Blueprint) -> None:
                     except Exception:  # noqa: BLE001
                         hits = []
                     if hits and hits[0].get("id"):
-                        pid = _materialize_catalog_product(
+                        pid = _import_catalog_product(
                             int(hits[0]["id"]),
                             {"name": hits[0].get("name") or raw_name},
-                            store_by_code,
                         )
                 if pid is None:
                     is_weight = (qty % 1 != 0) or bool(re.search(r"\bвес\b|\bкг\b", raw_name.casefold()))
@@ -1790,7 +1787,7 @@ def register_routes(bp: Blueprint) -> None:
         bid = repo.create_basket(basket_name, source="history")
         for pid, qty in basket_items.items():
             repo.set_basket_item(bid, pid, qty)
-        repo.set_setting("last_basket_id", str(bid))
+        repo.set_setting(SETTING_LAST_BASKET, str(bid))
         return _json({
             "ok": True,
             "basketId": int(bid),

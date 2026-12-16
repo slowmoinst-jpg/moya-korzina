@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef } from 'react';
 import {
+  formatMeasure,
   num,
   rub,
   stepForUnit,
@@ -139,7 +140,7 @@ export const SearchOverlaySheet: React.FC<SearchOverlaySheetProps> = ({
             chainsCount: Object.values(prices).filter(
               (p) => p.in_stock && p.price > 0 && (!strictStore || !allowedCodes || allowedCodes.includes(p.store_code))
             ).length,
-            small: prod.weight_g ? `${Math.round(prod.weight_g)} г` : prod.unit === 'kg' ? 'на вес' : 'шт',
+            small: formatMeasure(prod.weight_g, prod.unit, prod.name),
           });
           if (list.length >= 8) break;
         }
@@ -407,6 +408,82 @@ interface ReceiptBottomSheetProps {
   onClose: () => void;
 }
 
+export const ReceiptBreakdownList: React.FC<{
+  variant: Variant;
+  applyBonuses: boolean;
+}> = ({ variant, applyBonuses }) => {
+  const totalDelivery = variant.stores.reduce((s, b) => s + (b.delivery || 0), 0);
+  const totalService = variant.stores.reduce((s, b) => s + (b.service_fee || 0), 0);
+  const totalPromo = variant.stores.reduce((s, b) => s + (b.promo_discount || 0), 0);
+  const totalBonus = variant.stores.reduce((s, b) => s + (b.bonus_applied || 0), 0);
+  const totalBonusAvail = variant.stores.reduce((s, b) => s + (b.bonus_available || 0), 0);
+  const totalCashback = variant.stores.reduce((s, b) => s + (b.discount || 0), 0);
+
+  return (
+    <div className="ub-receipt">
+      {variant.stores.map((sb) => (
+        <div key={sb.store_code} className="ub-rc-row">
+          <span>
+            {sb.store_name} ({pluralGoods(sb.lines.length)})
+          </span>
+          <span className="num">
+            <MoneyExact value={sb.subtotal} />
+          </span>
+        </div>
+      ))}
+
+      <div className="ub-rc-row">
+        <span>Доставка</span>
+        <span className="num">
+          {totalDelivery > 0 ? <MoneyExact value={totalDelivery} /> : 'Бесплатно'}
+        </span>
+      </div>
+
+      {totalService > 0 && (
+        <div className="ub-rc-row">
+          <span>Сервисный сбор</span>
+          <span className="num">
+            <MoneyExact value={totalService} />
+          </span>
+        </div>
+      )}
+
+      {totalPromo > 0 && (
+        <div className="ub-rc-row is-ok">
+          <span>Скидки и акции сетей</span>
+          <span className="num">{rub(-totalPromo)}</span>
+        </div>
+      )}
+
+      {totalBonus > 0 ? (
+        <div className="ub-rc-row is-ok">
+          <span>Бонусы магазинов</span>
+          <span className="num">{rub(-totalBonus)}</span>
+        </div>
+      ) : totalBonusAvail > 0 && !applyBonuses ? (
+        <div className="ub-rc-row">
+          <span>Бонусы магазинов (выкл.)</span>
+          <span className="num">до {rub(totalBonusAvail)}</span>
+        </div>
+      ) : null}
+
+      {totalCashback > 0 && (
+        <div className="ub-rc-row is-ok">
+          <span>Кэшбэк по картам</span>
+          <span className="num">{rub(-totalCashback)}</span>
+        </div>
+      )}
+
+      <div className="ub-rc-total">
+        <span>Итого с выгодой</span>
+        <span className="num">
+          <MoneyWhole value={variant.total} big />
+        </span>
+      </div>
+    </div>
+  );
+};
+
 export const ReceiptBottomSheet: React.FC<ReceiptBottomSheetProps> = ({
   open,
   variant,
@@ -420,12 +497,6 @@ export const ReceiptBottomSheet: React.FC<ReceiptBottomSheetProps> = ({
 }) => {
   if (!open || !variant) return null;
 
-  const totalDelivery = variant.stores.reduce((s, b) => s + (b.delivery || 0), 0);
-  const totalService = variant.stores.reduce((s, b) => s + (b.service_fee || 0), 0);
-  const totalPromo = variant.stores.reduce((s, b) => s + (b.promo_discount || 0), 0);
-  const totalBonus = variant.stores.reduce((s, b) => s + (b.bonus_applied || 0), 0);
-  const totalBonusAvail = variant.stores.reduce((s, b) => s + (b.bonus_available || 0), 0);
-  const totalCashback = variant.stores.reduce((s, b) => s + (b.discount || 0), 0);
   const liveCount = variant.stores.filter((b) => b.live_verified).length;
 
   return (
@@ -456,67 +527,7 @@ export const ReceiptBottomSheet: React.FC<ReceiptBottomSheetProps> = ({
           </button>
         </div>
 
-        <div className="ub-receipt">
-          {variant.stores.map((sb) => (
-            <div key={sb.store_code} className="ub-rc-row">
-              <span>
-                {sb.store_name} ({pluralGoods(sb.lines.length)})
-              </span>
-              <span className="num">
-                <MoneyExact value={sb.subtotal} />
-              </span>
-            </div>
-          ))}
-
-          <div className="ub-rc-row">
-            <span>Доставка</span>
-            <span className="num">
-              {totalDelivery > 0 ? <MoneyExact value={totalDelivery} /> : 'Бесплатно'}
-            </span>
-          </div>
-
-          {totalService > 0 && (
-            <div className="ub-rc-row">
-              <span>Сервисный сбор</span>
-              <span className="num">
-                <MoneyExact value={totalService} />
-              </span>
-            </div>
-          )}
-
-          {totalPromo > 0 && (
-            <div className="ub-rc-row is-ok">
-              <span>Скидки и акции сетей</span>
-              <span className="num">{rub(-totalPromo)}</span>
-            </div>
-          )}
-
-          {totalBonus > 0 ? (
-            <div className="ub-rc-row is-ok">
-              <span>Бонусы магазинов</span>
-              <span className="num">{rub(-totalBonus)}</span>
-            </div>
-          ) : totalBonusAvail > 0 && !applyBonuses ? (
-            <div className="ub-rc-row">
-              <span>Бонусы магазинов (выкл.)</span>
-              <span className="num">до {rub(totalBonusAvail)}</span>
-            </div>
-          ) : null}
-
-          {totalCashback > 0 && (
-            <div className="ub-rc-row is-ok">
-              <span>Кэшбэк по картам</span>
-              <span className="num">{rub(-totalCashback)}</span>
-            </div>
-          )}
-
-          <div className="ub-rc-total">
-            <span>Итого с выгодой</span>
-            <span className="num">
-              <MoneyWhole value={variant.total} big />
-            </span>
-          </div>
-        </div>
+        <ReceiptBreakdownList variant={variant} applyBonuses={applyBonuses} />
 
         {hasAnyBonuses && onToggleApplyBonuses && (
           <button

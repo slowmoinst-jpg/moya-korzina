@@ -1,13 +1,14 @@
 interface RawKorzinaBridge {
   info?: () => string;
   updateApp?: () => boolean;
-  openStore?: (code: string) => boolean;
+  openStore?: (code: string, linesJson?: string) => boolean;
   login?: (code: string) => boolean;
   openApp?: (path: string) => void;
   receiptStatus?: (phone: string) => string;
   leaveReceiptProfile?: () => void;
   openFns?: () => boolean;
   collect?: (json: string) => string;
+  change?: (json: string) => void;
   busy?: () => string;
   ordered?: (json: string) => boolean;
 }
@@ -29,7 +30,9 @@ export const KorzinaBridge = {
   },
 
   supportsInAppUpdate(): boolean {
-    return typeof rawBridge()?.updateApp === 'function';
+    if (typeof rawBridge()?.updateApp !== 'function') return false;
+    const meta = this.info();
+    return meta?.canUpdate !== false;
   },
 
   updateApp(): boolean {
@@ -40,21 +43,23 @@ export const KorzinaBridge = {
     }
   },
 
-  info(): { version?: string; server?: string } | null {
+  info(): { version?: string; server?: string; canUpdate?: boolean } | null {
     const k = rawBridge();
     if (!k || typeof k.info !== 'function') return null;
     try {
-      return JSON.parse(k.info()) as { version?: string; server?: string };
+      return JSON.parse(k.info()) as { version?: string; server?: string; canUpdate?: boolean };
     } catch {
       return null;
     }
   },
 
-  openStore(code: string): boolean {
+  openStore(code: string, linesJson?: string): boolean {
     const k = rawBridge();
     if (!k || typeof k.openStore !== 'function') return false;
     try {
-      return Boolean(k.openStore(String(code || '')));
+      return linesJson !== undefined
+        ? Boolean(k.openStore(String(code || ''), linesJson))
+        : Boolean(k.openStore(String(code || '')));
     } catch {
       return false;
     }
@@ -103,6 +108,23 @@ export const KorzinaBridge = {
       return JSON.parse(k.collect(JSON.stringify(payload || {})));
     } catch {
       return null;
+    }
+  },
+
+  change(payload: {
+    basket: number;
+    pid: number;
+    verb: 'plus' | 'minus' | 'remove';
+    from: string;
+    stamp: string;
+  }): boolean {
+    const k = rawBridge();
+    if (!k || typeof k.change !== 'function') return false;
+    try {
+      k.change(JSON.stringify(payload));
+      return true;
+    } catch {
+      return false;
     }
   },
 

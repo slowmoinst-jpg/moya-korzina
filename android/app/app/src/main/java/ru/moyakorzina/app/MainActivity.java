@@ -1327,6 +1327,7 @@ public class MainActivity extends Activity {
                 return new JSONObject()
                     .put("version", BuildConfig.VERSION_NAME)
                     .put("server", SERVER)
+                    .put("canUpdate", BuildConfig.DEBUG && SERVER.startsWith("https://"))
                     .toString();
             } catch (Exception e) {
                 return "{}";

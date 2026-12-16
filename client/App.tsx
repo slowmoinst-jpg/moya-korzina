@@ -79,6 +79,7 @@ function readScreenFromLocation(): SpaScreen {
     window.location.protocol === 'file:'
       ? window.location.hash.replace(/^#/, '')
       : window.location.pathname;
+  if (raw.includes('/cheaper')) return 'cheaper';
   if (raw.includes('/orders')) return 'orders';
   if (raw.includes('/baskets')) return 'baskets';
   if (raw.includes('/prices')) return 'prices';
@@ -210,9 +211,10 @@ export const App: React.FC = () => {
     pushScreenToHistory(next);
   }, []);
 
-  // Background server hydration & reconciliation on mount (never blocks cached UI!)
+  // Background server hydration & reconciliation on mount (never blocks cached UI or clobbers local edits!)
   useEffect(() => {
     let active = true;
+    const mountEditedAt = editedAtRef.current;
     (async () => {
       try {
         const { apkUpdate: update, ...me } = await fetchAuthMe();
@@ -224,29 +226,59 @@ export const App: React.FC = () => {
           const cached = loadCachedSnapshot(me.phone);
           if (cached && isSyncDirty(me.phone) && !me.isDemo) {
             try {
-              await pushSyncSnapshot(cached);
-              setSyncDirty(me.phone, false);
+              await syncWorkspace(cached);
+              if (editedAtRef.current === mountEditedAt) {
+                setSyncDirty(me.phone, false);
+              }
             } catch {
               // still offline or failed; keep local dirty state
             }
           }
           const fresh = await fetchSyncSnapshot();
           if (!active) return;
-          setWs(fresh);
-          saveCachedSnapshot(fresh);
+          if (editedAtRef.current !== mountEditedAt || isSyncDirty(me.phone)) {
+            // Preserve local basket/settings edits while adopting fresh server quotes/prices/history
+            setWs((prev) => {
+              if (!prev || prev.phone !== fresh.phone) {
+                saveCachedSnapshot(fresh);
+                return fresh;
+              }
+              const merged: WorkspaceSnapshot = {
+                ...prev,
+                stores: fresh.stores,
+                prices: fresh.prices,
+                storeQuotes: fresh.storeQuotes,
+                connections: fresh.connections,
+                history: fresh.history,
+                receipts: fresh.receipts,
+                otherReceipts: fresh.otherReceipts,
+                fnsConnected: fresh.fnsConnected,
+                fnsPhone: fresh.fnsPhone,
+                fnsSyncedAt: fresh.fnsSyncedAt,
+                syncedAt: fresh.syncedAt,
+              };
+              saveCachedSnapshot(merged);
+              return merged;
+            });
+          } else {
+            setWs(fresh);
+            saveCachedSnapshot(fresh);
+          }
         } else {
           // If user already has a valid Local-First session in localStorage, silently restore server session token so API calls never 401
           const cachedAuth = loadCachedAuth();
           const cachedWs = cachedAuth?.phone ? loadCachedSnapshot(cachedAuth.phone) : null;
           if (cachedAuth?.authenticated && cachedWs) {
             setAuth(cachedAuth);
-            setWs(cachedWs);
+            setWs((prev) => prev || cachedWs);
             if (!cachedAuth.isDemo && !me.pinRequired && cachedAuth.phone) {
               try {
                 await loginByPhone(cachedAuth.phone, '');
                 if (isSyncDirty(cachedAuth.phone)) {
-                  await pushSyncSnapshot(cachedWs);
-                  setSyncDirty(cachedAuth.phone, false);
+                  await syncWorkspace(cachedWs);
+                  if (editedAtRef.current === mountEditedAt) {
+                    setSyncDirty(cachedAuth.phone, false);
+                  }
                 }
               } catch {
                 // offline or proxy-redirected; stay in Local-First mode seamlessly
@@ -278,7 +310,7 @@ export const App: React.FC = () => {
       active = false;
       document.removeEventListener('visibilitychange', checkUpdateOnReturn);
     };
-  }, []);
+  }, [syncWorkspace]);
 
   // Auto-flush dirty offline edits when network returns
   useEffect(() => {
@@ -697,14 +729,32 @@ export const App: React.FC = () => {
       commitWorkspace((prev) => {
         const { next, basketId } = ensureBasket(prev);
         const key = String(basketId);
-        const list = [...(next.basketItems[key] || [])];
+        const prevList = next.basketItems[key] || [];
+        const list = [...prevList];
         const idx = list.findIndex((i) => i.product_id === productId);
+        const prevQty = idx !== -1 ? list[idx].qty : 0;
         if (nextQty <= 0) {
           if (idx !== -1) list.splice(idx, 1);
         } else if (idx !== -1) {
           list[idx] = { ...list[idx], qty: nextQty };
         } else {
           list.push({ basket_id: basketId, product_id: productId, qty: nextQty });
+        }
+        if (KorzinaBridge.available() && !next.isDemo) {
+          const fromStamp =
+            next.basketStamp ||
+            serverBasketStampRef.current ||
+            computeBasketStamp(basketId, prevList, next.address);
+          const nextStamp = computeBasketStamp(basketId, list, next.address);
+          const verb: 'plus' | 'minus' | 'remove' =
+            nextQty <= 0 ? 'remove' : nextQty > prevQty ? 'plus' : 'minus';
+          KorzinaBridge.change({
+            basket: basketId,
+            pid: productId,
+            verb,
+            from: fromStamp,
+            stamp: nextStamp,
+          });
         }
         return {
           ...next,
@@ -1303,7 +1353,13 @@ export const App: React.FC = () => {
             </nav>
 
             <div className="spa-desk-user">
-              <span>{ws.phoneLabel}</span>
+              {ws.isDemo ? (
+                <button type="button" className="bt sm" onClick={handleLogout}>
+                  Войти по номеру
+                </button>
+              ) : (
+                <span>{ws.phoneLabel}</span>
+              )}
             </div>
           </div>
         </header>
