@@ -45,6 +45,7 @@ from __future__ import annotations
 import ipaddress
 import logging
 import os
+from datetime import timedelta
 from urllib.parse import urlsplit
 
 from flask import Flask, has_request_context, redirect, request
@@ -137,6 +138,7 @@ def create_app() -> Flask:
     flask_app.config.update(
         SESSION_COOKIE_HTTPONLY=True,       # куку не должен читать сторонний скрипт
         SESSION_COOKIE_SAMESITE="Lax",      # чужая страница не сделает запрос от имени человека
+        PERMANENT_SESSION_LIFETIME=timedelta(days=30),  # совпадает с TOKEN_MAX_AGE SPA-токена
         MAX_CONTENT_LENGTH=32 * 1024 * 1024,  # чеки и прайсы бывают большими, но не безразмерными
         JSON_AS_ASCII=False,
     )

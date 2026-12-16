@@ -367,6 +367,7 @@ public class MainActivity extends Activity {
       + "try{a=sessionStorage.getItem('__kzRec')||'[]';sessionStorage.removeItem('__kzRec');}catch(e){}return a;})()";
 
     static final String SERVER = BuildConfig.KORZINA_SERVER.replaceAll("/+$", "");
+    private static volatile String apiBearerToken = "";
     private final ApkUpdater apkUpdater = new ApkUpdater(this);
 
     /**
@@ -1413,8 +1414,23 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public void setAuthToken(String token) {
+            if (!bridgeAllowed()) return;
+            if (currentChain >= 0) return;
+            final String clean = token == null ? "" : token.trim();
+            apiBearerToken = clean;
+            handler.post(() -> {
+                if (clean.isEmpty()) memory().edit().remove("auth.bearer").apply();
+                else memory().edit().putString("auth.bearer", clean).apply();
+                CookieManager.getInstance().flush();
+            });
+        }
+
+        @JavascriptInterface
         public void leaveReceiptProfile() {
             if (!bridgeAllowed()) return;
+            apiBearerToken = "";
+            handler.post(() -> memory().edit().remove("auth.bearer").apply());
             ReceiptSync.logout(MainActivity.this);
         }
 
@@ -1604,6 +1620,7 @@ public class MainActivity extends Activity {
         // создаётся вместе с содержимым. До него PhoneWindow.getInsetsController()
         // падал с NullPointerException (замер на эмуляторе 19.10.2026).
         paintSystemBars();
+        apiBearerToken = memory().getString("auth.bearer", "");
         setUpWeb();
         openOurApp("/");
         ReceiptSync.resume(this);
@@ -8329,6 +8346,7 @@ public class MainActivity extends Activity {
 
     static void requestApp(String session, String path, JSONObject body, Reply reply) {
         final boolean post = body != null;
+        final String bearer = apiBearerToken;
         android.os.Handler handler = new android.os.Handler(android.os.Looper.getMainLooper());
         new Thread(() -> {
             int code = 0;
@@ -8344,6 +8362,7 @@ public class MainActivity extends Activity {
                     conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
                 }
                 if (session != null) conn.setRequestProperty("Cookie", session);
+                if (bearer != null && !bearer.isEmpty()) conn.setRequestProperty("Authorization", "Bearer " + bearer);
                 if (post) {
                     try (OutputStream os = conn.getOutputStream()) {
                         os.write(body.toString().getBytes(StandardCharsets.UTF_8));
@@ -8888,6 +8907,7 @@ public class MainActivity extends Activity {
     private void post(String path, JSONObject body, String number, String what, String words) {
         setChainButtons(false);
         final String session = CookieManager.getInstance().getCookie(SERVER);
+        final String bearer = apiBearerToken;
         new Thread(() -> {
             int code;
             String text = "";
@@ -8900,6 +8920,7 @@ public class MainActivity extends Activity {
                 conn.setInstanceFollowRedirects(false);
                 conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
                 if (session != null) conn.setRequestProperty("Cookie", session);
+                if (bearer != null && !bearer.isEmpty()) conn.setRequestProperty("Authorization", "Bearer " + bearer);
                 try (OutputStream os = conn.getOutputStream()) {
                     os.write(body.toString().getBytes(StandardCharsets.UTF_8));
                 }

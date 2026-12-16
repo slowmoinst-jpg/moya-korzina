@@ -638,3 +638,47 @@ def test_cartrun_accept_preserves_existing_mcp_link_for_same_stamp(spa_client):
         assert updated.total is not None and updated.total.sum == 150.0
     finally:
         users.deactivate()
+
+
+def test_login_sets_persistent_cookie_and_bearer_restores_session_for_device_api(spa_client):
+    """После перезапуска Android WebView кука сессии не пропадает (permanent), а если пропала —
+    восстанавливается по Bearer-токену при первом SPA-запросе, чтобы /api/device/* не давал 401."""
+    client, app = spa_client
+    phone = "79995550193"
+
+    # 1. Вход ставит постоянную куку сессии (Expires / Max-Age) и выдаёт Bearer-токен
+    r = client.post("/api/auth/login", json={"phone": phone})
+    assert r.status_code == 200
+    token = r.get_json()["token"]
+    assert token
+    set_cookie = "\n".join(r.headers.getlist("Set-Cookie"))
+    assert "Expires=" in set_cookie or "Max-Age=" in set_cookie
+
+    # 2. Имитируем чистый клиент после перезапуска WebView (куки стёрты, остался только Bearer)
+    fresh = app.test_client()
+    # Без куки и без Bearer /api/device/cartplans отказывает 401
+    denied = fresh.post("/api/device/cartplans", json={"stores": ["pyaterochka", "magnit"]})
+    assert denied.status_code == 401
+
+    # Запрос SPA /api/auth/me с Bearer-токеном возвращает токен и восстанавливает постоянную куку сессии
+    me = fresh.get("/api/auth/me", headers={"Authorization": f"Bearer {token}"})
+    assert me.status_code == 200
+    me_data = me.get_json()
+    assert me_data["authenticated"] is True
+    assert me_data["phone"] == phone
+    assert me_data["token"]
+    restored_cookie = "\n".join(me.headers.getlist("Set-Cookie"))
+    assert "Expires=" in restored_cookie or "Max-Age=" in restored_cookie
+
+    # Теперь нативный запрос Android (/api/device/cartplans) с одной только кукой (как в APK 1.90) проходит!
+    ok_cookie = fresh.post("/api/device/cartplans", json={"stores": ["pyaterochka", "magnit"]})
+    assert ok_cookie.status_code == 200
+
+    # 3. И нативный запрос с Authorization: Bearer вообще без куки (как в APK 1.91+) тоже проходит!
+    bare = app.test_client()
+    ok_bearer = bare.post(
+        "/api/device/cartplans",
+        json={"stores": ["pyaterochka", "magnit"]},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert ok_bearer.status_code == 200

@@ -153,7 +153,10 @@ async function requestJson<T>(
 }
 
 export async function fetchAuthMe(): Promise<AuthState & { apkUpdate?: ApkUpdate }> {
-  const data = await requestJson<AuthState & { ok: boolean; apkUpdate?: ApkUpdate }>('/api/auth/me');
+  const data = await requestJson<AuthState & { ok: boolean; token?: string; apkUpdate?: ApkUpdate }>('/api/auth/me');
+  if (data.authenticated && data.token) {
+    saveSessionToken(data.token);
+  }
   return {
     authenticated: Boolean(data.authenticated),
     phone: data.phone ?? null,

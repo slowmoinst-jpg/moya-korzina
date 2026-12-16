@@ -1,3 +1,4 @@
+import { KorzinaBridge } from './device';
 import type { AuthState, WorkspaceSnapshot } from './types';
 
 const SNAPSHOT_PREFIX = 'korzina.spa.ws.v1.';
@@ -21,6 +22,7 @@ export function saveSessionToken(token: string | null): void {
   } catch {
     // ignore
   }
+  KorzinaBridge.setAuthToken(token);
 }
 
 export function loadCachedAuth(): AuthState | null {

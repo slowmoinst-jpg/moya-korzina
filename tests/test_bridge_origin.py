@@ -40,6 +40,7 @@ SAFE = {
     "login": "return false;",
     "openApp": "return;",
     "receiptStatus": 'return "{}";',
+    "setAuthToken": "return;",
     "leaveReceiptProfile": "return;",
     "openFns": "return;",
     "collect": 'return "{}";',

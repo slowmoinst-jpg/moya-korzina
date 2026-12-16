@@ -233,11 +233,16 @@ def install(flask_app: Flask) -> None:
 
 
 def sign_in(phone: str) -> None:
-    """Запомнить в куке, кто вошёл. Сессию заводим заново — от подмены."""
+    """Запомнить в куке, кто вошёл. Сессию заводим заново — от подмены.
+
+    permanent = True (30 дней, совпадает с Bearer-токеном SPA): без Max-Age
+    Android WebView сбрасывает куку при перезапуске/обновлении APK, и нативные
+    запросы (/api/device/*) начинают получать 401, пока SPA живёт по Bearer.
+    """
     session.clear()
     session[KEY_PHONE] = phone
     session[KEY_SINCE] = datetime.now().isoformat(timespec="seconds")
-    session.permanent = False
+    session.permanent = True
 
 
 def sign_out() -> None:

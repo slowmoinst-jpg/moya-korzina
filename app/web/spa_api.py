@@ -88,8 +88,19 @@ def phone_from_bearer() -> str | None:
 
 
 def current_spa_phone() -> str | None:
-    """Кто пришёл в SPA API: кука сессии или Bearer-токен."""
-    return auth.current_phone() or phone_from_bearer()
+    """Кто пришёл в SPA API: кука сессии или Bearer-токен.
+
+    Если SPA вошла по Bearer-токену, а сессионная кука пропала (например, после
+    перезапуска Android WebView или обновления APK), восстанавливаем постоянную
+    куку сессии, чтобы нативные запросы телефона (/api/device/*) не получали 401.
+    """
+    cookie_phone = auth.current_phone()
+    if cookie_phone:
+        return cookie_phone
+    bearer_phone = phone_from_bearer()
+    if bearer_phone:
+        auth.sign_in(bearer_phone)
+    return bearer_phone
 
 
 def _json(payload: dict, status: int = 200):
@@ -1365,6 +1376,8 @@ def register_routes(bp: Blueprint) -> None:
     def spa_auth_me():
         phone = current_spa_phone()
         payload = {"ok": True, **_auth_payload(phone)}
+        if phone:
+            payload["token"] = issue_token(phone)
         update = apk.update_for(device.app_version())
         if update and apk.fresh_path():
             payload["apkUpdate"] = {
