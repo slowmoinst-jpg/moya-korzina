@@ -1008,7 +1008,7 @@ public class MainActivity extends Activity {
      * Такую куку лечим до запроса, пока отказа нет (aheadHeal, 1.57). Сколько кука живёт у узла, неизвестно: по телефону
      * больше 80 с (удача 14.11 в 23:42) и меньше 6 мин (отказы в 22:27 и 23:49) — берём 150 с, хроника 1.57 уточнит.
      */
-    private static final long PYAT_STALE_MS = 150000;
+    private static final long PYAT_STALE_MS = 300000;
     /** Заранее лечим не чаще: каждое лечение — стёртая кука и новая загрузка главной у защиты (см. HEAL_GAP_MS). */
     private static final long AHEAD_GAP_MS = 4L * 60 * 1000;
     private static final int AHEAD_PER_HOUR = 4;
@@ -2628,6 +2628,10 @@ public class MainActivity extends Activity {
             loadLedger(r);
             say(Sign.GOING, "0/" + r.lines.length(), r.name, r.name + ": позиций " + r.lines.length() + ", начинаю");
             beat(r, true);
+            if ("pyaterochka".equals(r.code) && r.rules.optBoolean("api", false) && cartApiOrigin(r.code) != null) {
+                cartApi(r);
+                return;
+            }
             nextLine(r);
         }));
     }
@@ -6923,12 +6927,29 @@ public class MainActivity extends Activity {
 
         ensureView(r);
 
-        // Только готовая robots.txt: страница сети, брошенная хвостом, могла ещё уходить по
+        // Ручная «Собрать» (r.slot == null): работаем прямо на видимой странице сети, не уводя человека на robots.txt.
+        if (r.slot == null) {
+            r.view.evaluateJavascript("(location.origin===" + JSONObject.quote(origin)
+                    + "&&!window.__kzStale&&document.readyState!=='loading')?'1'"
+                    + ":location.origin+' '+document.readyState", currentVal -> {
+                if (!alive(r)) return;
+                if ("1".equals(unquote(currentVal))) {
+                    runCartApiPayload(r, origin, rest, skippedLines, skippedReasons, linesInput, inputLinesBySku);
+                } else {
+                    nextLine(r);
+                }
+            });
+            return;
+        }
+
+        // Только готовая robots.txt (или уже готовая главная Пятёрочки): страница сети, брошенная хвостом, могла ещё уходить по
         // loadUrl, и скрипт адаптера пропал бы вместе с ней (ждали бы CARTAPI_WAIT_MS).
         final String robots = origin + "/robots.txt";
+        final boolean acceptHome = "pyaterochka".equals(r.code);
         final long asked = SystemClock.uptimeMillis();
-        r.view.evaluateJavascript("(location.href===" + JSONObject.quote(robots)
-                + "&&!window.__kzStale&&document.readyState==='complete')?'1'"
+        r.view.evaluateJavascript("((location.href===" + JSONObject.quote(robots)
+                + (acceptHome ? "||(location.origin===" + JSONObject.quote(origin) + "&&location.pathname==='/')" : "")
+                + ")&&!window.__kzStale&&document.readyState==='complete')?'1'"
                 + ":location.host+location.pathname.slice(0,24)+' '+document.readyState+(window.__kzStale?' брошена':'')",
                 currentVal -> {
             if (!alive(r)) return;
@@ -6974,6 +6995,10 @@ public class MainActivity extends Activity {
         if (collectionBudgetExpired(r)) return;
         Log.i(TAG, r.name + ": запросом не вышло (" + why + ")" + (blocked(r.code) ? "" : ", касаниями — после отчёта"));
         if (endBlocked(r)) return;
+        if (r.slot == null) {
+            nextLine(r);
+            return;
+        }
         // Класть нечего, только снять своё: отчёта без позиций не бывает, идём прежней дорогой.
         if (r.lines.length() == 0 && r.later.length() == 0) {
             begin(r);
@@ -7217,6 +7242,11 @@ public class MainActivity extends Activity {
                 return;
             }
 
+            if ("address".equals(stage) && r.slot == null) {
+                sendEnd(r, "address", why);
+                failRun(r, why);
+                return;
+            }
             if ("address".equals(stage) || ("dixy".equals(r.code) && "auth".equals(stage))) {
                 for (int i = 0; i < skippedLines.size(); i++) {
                     JSONObject sLine = skippedLines.get(i);
@@ -7511,6 +7541,12 @@ public class MainActivity extends Activity {
             + " (запросов " + res.optInt("requests", 0) + ", ждали темпа " + res.optLong("paced_ms", 0) + " мс;"
             + " от запуска: наряд " + (r.planAt - r.startedAt) + " мс, запросы с " + (r.apiAt - r.startedAt) + " мс)");
 
+        if (r.slot == null && rest.length() > 0) {
+            r.lines = rest;
+            r.at = 0;
+            nextLine(r);
+            return;
+        }
         toTail(r, rest);   // что запросом не кладётся (весовое): отчёт о положенном их не ждёт
         finishRun(r, cartObj, "");
     }
@@ -7554,7 +7590,7 @@ public class MainActivity extends Activity {
             // узел корзин без новой куки. Ждём конца лечения, а после чтения заранее — и паузы узла (HEAL_QUIET_MS):
             // по стене правка ушла бы касаниями (десятки секунд и капча вместо одного запроса).
             // Кука Пятёрочки старая — первый запрос получил бы отказ, а отказ запирает узел на минуту: лечим до него (1.57).
-            if (aheadDue(r.slot)) aheadHeal(r.slot, "перед сборкой");
+            if (r.deadline == 0 && aheadDue(r.slot)) aheadHeal(r.slot, "перед сборкой");
             noteHeal(r);
             if (healing(r.slot)) {
                 handler.postDelayed(() -> {
@@ -7766,13 +7802,27 @@ public class MainActivity extends Activity {
         Log.i(TAG, CHAINS[s.chain][0] + ": подогрев — открываю главную; " + cookieNote(cartApiOrigin(s.code), PYAT_COOKIE)
                 + "; прошлый подогрев " + agoSince(memory().getLong("warm." + s.code, 0)));
         memory().edit().putLong("warm." + s.code, System.currentTimeMillis()).apply();
-        s.view.loadUrl(cartApiOrigin(s.code) + "/");
-        s.keepAlive = () -> {
-            s.keepAlive = null;
-            Log.i(TAG, CHAINS[s.chain][0] + ": подогрев кончен; " + cookieNote(cartApiOrigin(s.code), PYAT_COOKIE));
-            // Обратно на robots.txt сразу, без паузы rest: пока окно на главной, правка ждёт его загрузки.
-            if (s.run == null && s.view != null) s.view.loadUrl(cartApiOrigin(s.code) + "/robots.txt");
-            rest(s);
+        final String origin = cartApiOrigin(s.code);
+        final long warmStart = SystemClock.uptimeMillis();
+        s.view.loadUrl(origin + "/");
+        s.keepAlive = new Runnable() {
+            @Override
+            public void run() {
+                if (away || s.run != null || s.view == null || healing(s)) {
+                    s.keepAlive = null;
+                    return;
+                }
+                if ("pyaterochka".equals(s.code) && !hasCookie(origin, PYAT_COOKIE)
+                        && SystemClock.uptimeMillis() - warmStart < 10000) {
+                    handler.postDelayed(this, 1500);
+                    return;
+                }
+                s.keepAlive = null;
+                Log.i(TAG, CHAINS[s.chain][0] + ": подогрев кончен; " + cookieNote(origin, PYAT_COOKIE));
+                // Обратно на robots.txt сразу, без паузы rest: пока окно на главной, правка ждёт его загрузки.
+                if (s.run == null && s.view != null) s.view.loadUrl(origin + "/robots.txt");
+                rest(s);
+            }
         };
         handler.postDelayed(s.keepAlive, 3500);
     }

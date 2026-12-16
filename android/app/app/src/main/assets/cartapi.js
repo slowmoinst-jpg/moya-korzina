@@ -310,9 +310,24 @@ var KZ_CARTAPI = (function () {
     }
 
     var meta = {};
-    var minPyat = parseFloat(b.min_order_sum != null ? b.min_order_sum : b.minimal_sum);
+    var minPyat = parseFloat(b.min_order_sum != null ? b.min_order_sum
+      : (b.minimal_sum != null ? b.minimal_sum : b.minimal_items_price));
     if (isFinite(minPyat) && minPyat > 0) meta.min_order = minPyat;
     var freePyat = parseFloat(b.free_delivery_threshold != null ? b.free_delivery_threshold : b.free_delivery_sum);
+    if (!(isFinite(freePyat) && freePyat > 0) && Array.isArray(json.delivery_by_basket_amount)) {
+      for (var ti = 0; ti < json.delivery_by_basket_amount.length; ti++) {
+        var tier = json.delivery_by_basket_amount[ti];
+        if (tier && Number(tier.delivery_price) === 0 && Number(tier.min_basket_amount) > 0) {
+          freePyat = Number(tier.min_basket_amount);
+          break;
+        }
+      }
+    }
+    if (!(isFinite(freePyat) && freePyat > 0) && json.delivery_cost_ranges
+        && Number(json.delivery_cost_ranges.min_delivery_cost) === 0
+        && Number(json.delivery_cost_ranges.min_basket_amount) > 0) {
+      freePyat = Number(json.delivery_cost_ranges.min_basket_amount);
+    }
     if (isFinite(freePyat) && freePyat > 0) meta.free_delivery_from = freePyat;
 
     return { cart: cart, items: items, total: total, meta: meta };
@@ -728,12 +743,70 @@ var KZ_CARTAPI = (function () {
   // Адрес корзины сети дальше этого от адреса человека в приложении — другое место (как у Самоката).
   var PYAT_NEAR_M = 5000;
 
-  function pyatAddress(order) {
-    var a = order && order.address;
+  function pyatPoint(a) {
     if (!a) return null;
+    if (Array.isArray(a) && a.length >= 2) {
+      var aLat = Number(a[0]);
+      var aLon = Number(a[1]);
+      return aLat && aLon && Math.abs(aLat) <= 90 && Math.abs(aLon) <= 180 ? { lat: aLat, lon: aLon } : null;
+    }
+    if (typeof a !== 'object') return null;
+    if (Array.isArray(a.coordinates)) {
+      var cp = pyatPoint(a.coordinates);
+      if (cp) return cp;
+    }
     var lat = Number(a.lat != null ? a.lat : a.latitude);
     var lon = Number(a.lon != null ? a.lon : a.longitude);
     return lat && lon && Math.abs(lat) <= 90 && Math.abs(lon) <= 180 ? { lat: lat, lon: lon } : null;
+  }
+
+  function pyatAddress(order) {
+    if (!order || typeof order !== 'object') return null;
+    return pyatPoint(order.address)
+      || pyatPoint(order.selectedAddress)
+      || pyatPoint(order.filterData)
+      || pyatPoint(order);
+  }
+
+  function pyatCleanStr(v) {
+    return typeof v === 'string' ? v.replace(/^"|"$/g, '').trim() : '';
+  }
+
+  function pyatDeliveryPanel() {
+    try {
+      var raw = typeof localStorage !== 'undefined' ? localStorage['DeliveryPanelStore'] : null;
+      return raw ? (JSON.parse(raw) || null) : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  var PYAT_AUTH_TTL_MS = 60 * 1000;
+
+  async function pyatAuthToken(forceRefresh) {
+    if (typeof fetch !== 'function' || typeof location === 'undefined' || location.origin !== 'https://5ka.ru') {
+      return '';
+    }
+    var w = typeof window !== 'undefined' ? window : null;
+    if (!forceRefresh && w && w.__kz5kaAuth && Date.now() - w.__kz5kaAuth.at < PYAT_AUTH_TTL_MS) {
+      return w.__kz5kaAuth.token || '';
+    }
+    var ac = typeof AbortController === 'function' ? new AbortController() : null;
+    var timer = ac ? setTimeout(function () { try { ac.abort(); } catch (e) { } }, 3000) : null;
+    try {
+      var opts = { credentials: 'include' };
+      if (ac) opts.signal = ac.signal;
+      var resp = await fetch('https://5ka.ru/api/authV2/session', opts);
+      if (!resp || !resp.ok) return '';
+      var json = await resp.json();
+      var tok = (json && json.user && typeof json.user.token === 'string') ? json.user.token.trim() : '';
+      if (w) w.__kz5kaAuth = { token: tok, at: Date.now() };
+      return tok;
+    } catch (e) {
+      return '';
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   function pyatCartStore() {
@@ -812,20 +885,27 @@ var KZ_CARTAPI = (function () {
         }
       } catch (e) { }
     }
-    var dev = (typeof localStorage !== 'undefined' && (localStorage.deviceId || localStorage['x-device-id'] || localStorage['X-DEVICE-ID'])) || '';
+    var dev = pyatCleanStr(typeof localStorage !== 'undefined' && (localStorage.deviceId || localStorage['x-device-id'] || localStorage['X-DEVICE-ID']));
     if (!dev) {
       return makeFail('read', 0, 'Пятёрочка: сайт ещё не подготовил корзину');
     }
+    var atrs = pyatCleanStr(typeof localStorage !== 'undefined' && localStorage.atrs);
+    var authToken = await pyatAuthToken(false);
+    var tzHours = 0;
+    try { tzHours = Math.round(-new Date().getTimezoneOffset() / 60); } catch (e) { }
+    var tzStr = (tzHours >= 0 ? '+' : '') + tzHours;
 
     function headers(hasBody) {
       var h = {
         'X-PLATFORM': 'webapp',
         'X-APP-VERSION': '0.1.1.dev',
         'X-TENANT-ID': 'TC5',
-        'x-capabilities': 'tenant=ts5;clientVersion=0.1.1;timezone=+0;OS=webapp/;teamId=x5m;',
+        'x-capabilities': 'tenant=ts5;clientVersion=0.1.1;timezone=' + tzStr + ';OS=webapp/;teamId=x5m;',
         'X-DEVICE-ID': dev,
         'Accept': 'application/json'
       };
+      if (authToken) h['X-AUTHORIZATION'] = authToken;
+      if (atrs) h['X-SESSION-ID'] = atrs;
       if (hasBody) h['Content-Type'] = 'application/json';
       return h;
     }
@@ -918,6 +998,7 @@ var KZ_CARTAPI = (function () {
           { retryAt: res.retryAt });
       }
       if (failure) {
+        if (status === 401 && typeof window !== 'undefined') delete window.__kz5kaAuth;
         if (status === 401 || status === 403 || status === 429) forget();
         throw new CartRunFailure(failure);
       }
@@ -994,6 +1075,45 @@ var KZ_CARTAPI = (function () {
           return input.place && point && samokatApart(point, input.place) <= PYAT_NEAR_M;
         }) || drafts[0];
         oid = act && act.id;
+        // Если действующей корзины нет совсем (новая или пустая) и есть координаты человека — создаём черновик заказа.
+        var homeCreate = input.place && input.place.lat && input.place.lon ? input.place : null;
+        if (!oid && !drafts.length && homeCreate && !input.peek) {
+          var panel = pyatDeliveryPanel();
+          var sel = panel && panel.selectedAddress;
+          var selPt = pyatAddress(sel);
+          var sapCode = (sel && sel.sapCode && selPt && samokatApart(selPt, homeCreate) <= PYAT_NEAR_M)
+            ? String(sel.sapCode) : '';
+          var userAddr = (sel && sel.value && sel.value.userAddress && selPt && samokatApart(selPt, homeCreate) <= PYAT_NEAR_M)
+            ? Object.assign({}, sel.value.userAddress) : {};
+          if (!sapCode) {
+            await pace(pauseMs, burst);
+            var storeUrl = 'https://5d.5ka.ru/api/orders/v1/orders/stores/?lon='
+              + encodeURIComponent(String(homeCreate.lon)) + '&lat=' + encodeURIComponent(String(homeCreate.lat));
+            var storeRes = await read(storeUrl, false);
+            if (storeRes.status >= 200 && storeRes.status < 300 && storeRes.json && storeRes.json.sap_code
+                && storeRes.json.has_delivery !== false) {
+              sapCode = String(storeRes.json.sap_code);
+            }
+          }
+          if (sapCode) {
+            userAddr.lat = Number(homeCreate.lat);
+            userAddr.lon = Number(homeCreate.lon);
+            await pace(pauseMs, burst);
+            var createBody = JSON.stringify({
+              address: userAddr,
+              is_active: true,
+              type: 'delivery',
+              sap_code: sapCode,
+              replacement: 'delete'
+            });
+            var crRes = await httpReq('POST', 'https://5d.5ka.ru/api/orders/v12/orders/', headers(true), createBody, true, true);
+            checkResponse(crRes);
+            if (crRes.status >= 200 && crRes.status < 300 && crRes.json && crRes.json.id) {
+              oid = String(crRes.json.id);
+              try { localStorage[PYAT_ORDER] = JSON.stringify({ id: oid, at: Date.now() }); } catch (e) { }
+            }
+          }
+        }
         found = true;
       }
       if (!oid) {
