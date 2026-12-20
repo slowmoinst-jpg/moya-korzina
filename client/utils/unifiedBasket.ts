@@ -119,14 +119,6 @@ function buildSegments(stores: StoreBreakdown[]): VariantSegment[] {
   }));
 }
 
-function buildShortTitle(variant: Variant): string {
-  if (variant.stores.length === 1) {
-    return variant.stores[0].store_name;
-  }
-  const names = variant.stores.map((s) => s.store_name).join(' + ');
-  return `${pluralOrders(variant.stores.length)} · ${names}`;
-}
-
 function buildWhyLine(
   variant: Variant,
   isBest: boolean,
@@ -205,16 +197,13 @@ export function buildVariantOptions(
 
     const isBest = idx === board.bestIndex;
     const isSelected = idx === board.onIndex;
-    const title =
-      v.stores.length === 1
-        ? v.stores[0].store_name
-        : `${pluralOrders(v.stores.length)} · ${v.stores.map((s) => s.store_name).join(' + ')}`;
+    const title = v.stores.map((s) => s.store_name).join(' + ');
 
     return {
       index: idx,
       key: v.stores.map((s) => s.store_code).join('+'),
       title,
-      shortBarTitle: buildShortTitle(v),
+      shortBarTitle: v.stores.length === 1 ? title : `${pluralOrders(v.stores.length)} · ${title}`,
       why: buildWhyLine(v, isBest, lack, minOrderShortfall, bestHasMultiple),
       codes: v.stores.map((s) => s.store_code),
       storeCount: v.stores.length,

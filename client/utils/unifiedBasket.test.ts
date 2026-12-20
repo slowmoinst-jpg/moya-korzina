@@ -132,6 +132,10 @@ test('buildVariantOptions aggregates delivery, discounts, cashback, segments, an
   assert.equal(opts.length, 2);
 
   assert.equal(opts[0].isBest, true);
+  assert.equal(opts[0].title, 'Магнит + Пятёрочка');
+  assert.equal(opts[0].shortBarTitle, '2 заказа · Магнит + Пятёрочка');
+  assert.equal(opts[1].title, 'Пятёрочка');
+  assert.equal(opts[1].shortBarTitle, 'Пятёрочка');
   assert.equal(opts[0].why, 'Все товары в нескольких заказах');
   assert.equal(opts[0].have, 5);
   assert.equal(opts[0].delivery, 118); // 99 + 19 service_fee

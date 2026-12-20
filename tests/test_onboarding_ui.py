@@ -162,6 +162,47 @@ def test_prices_shortcut_matches_available_stores(browser, spa_server, demo):
         context.close()
 
 
+def test_demo_order_options_keep_both_store_names_and_price_visible(browser, spa_server):
+    context, page = page_at(browser, spa_server, bridge=True)
+    try:
+        page.set_viewport_size({"width": 360, "height": 752})
+        page.route("**/*", block_external)
+        page.goto(spa_server, wait_until="domcontentloaded")
+        page.get_by_role("button", name="Посмотреть демо-корзину").click()
+        page.locator(".ub-variant-trigger").click()
+        dialog = page.get_by_role("dialog", name="Варианты заказа")
+        dialog.locator(".ub-vrow.is-selected").wait_for(timeout=6000)
+        pairs = dialog.locator(".ub-vrow").filter(has=page.locator(".ub-vrow-title").filter(has_text="+"))
+        assert pairs.count() > 0
+        assert dialog.locator('.ub-vrow.is-selected[aria-pressed="true"]').count() == 1
+        assert dialog.locator(".ub-vrow-diff.is-ok").filter(has_text="нет").count() == 0
+        page.evaluate("document.fonts.ready")
+        for width in (360, 320, 390, 520):
+            page.set_viewport_size({"width": width, "height": 752})
+            assert page.locator(".ub-vt-meta").evaluate("e => e.scrollWidth <= e.clientWidth + 1")
+            clipped = dialog.evaluate("""panel => [...panel.querySelectorAll('.ub-vrow')].flatMap(row => {
+                const bounds = row.getBoundingClientRect();
+                const parts = row.querySelectorAll('.ub-vrow-title, .ub-vrow-price, .ub-vrow-diff, .ub-vrow-kpi');
+                const bad = [...parts].some(el => {
+                    const box = el.getBoundingClientRect();
+                    return box.left < bounds.left || box.right > bounds.right ||
+                        box.width <= 0 || el.scrollWidth > el.clientWidth + 1;
+                });
+                return bad ? [row.querySelector('.ub-vrow-title').textContent] : [];
+            })""")
+            assert not clipped, (width, clipped)
+            assert dialog.evaluate("panel => panel.scrollWidth <= panel.clientWidth + 1")
+        pair = pairs.first
+        title = pair.locator(".ub-vrow-title").inner_text()
+        pair.click()
+        dialog.wait_for(state="hidden")
+        page.set_viewport_size({"width": 360, "height": 752})
+        page.locator(".ub-variant-trigger").click()
+        assert dialog.locator('.ub-vrow[aria-pressed="true"] .ub-vrow-title').inner_text() == title
+    finally:
+        context.close()
+
+
 def test_connected_store_can_be_opened_without_redistributing_baskets(browser, spa_server):
     context, page = page_at(browser, spa_server, bridge=True)
 
