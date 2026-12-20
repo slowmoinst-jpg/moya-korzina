@@ -9,6 +9,7 @@ import type {
   Variant,
   VariantLine,
 } from './types.js';
+import { isAvailableStore } from './shared/storeAvailability.js';
 
 const MIN_ORDER_FINE = 1e9;
 const BRUTE_FORCE_LIMIT = 20;
@@ -27,7 +28,6 @@ export const KIND_BY_STORE: Record<string, 'link' | 'items' | 'search' | 'list'>
   metro: 'items',
   perekrestok: 'items',
   fixprice: 'items',
-  vprok: 'items',
   monetka: 'items',
 };
 
@@ -51,7 +51,9 @@ function cents(value: number): number {
 }
 
 function round2(n: number): number {
-  return Math.round((n + Number.EPSILON) * 100) / 100;
+  const magnitude = Math.abs(n);
+  const rounded = Math.round((magnitude + Number.EPSILON * Math.max(1, magnitude) * 2) * 100) / 100;
+  return n < 0 ? -rounded : rounded;
 }
 
 export function isOfferValid(offer: Offer, day?: string): boolean {
@@ -63,7 +65,7 @@ export function isOfferValid(offer: Offer, day?: string): boolean {
 }
 
 export function offerCapLeft(offer: Offer): number {
-  return Math.max(0, offer.cap_rub - offer.cap_used);
+  return Math.max(0, round2(offer.cap_rub - offer.cap_used));
 }
 
 export function offerDiscount(subtotal: number, offer: Offer | null): number {
@@ -189,7 +191,7 @@ function computeStorePromoAndBonus(
 
   let bonusApplied = 0;
   if (applyBonuses && bonusAvailable > 0 && afterPromo > 0) {
-    const maxPct = perk && perk.bonus_max_pct > 0 ? perk.bonus_max_pct : 50;
+    const maxPct = Math.max(0, perk?.bonus_max_pct ?? 50);
     const maxByPct = round2((afterPromo * Math.min(100, maxPct)) / 100);
     const maxByQuote =
       quote && quote.bonus_max_use > 0 ? round2(quote.bonus_max_use) : Number.POSITIVE_INFINITY;
@@ -249,7 +251,8 @@ function makeCostFn(
     let discount = 0;
     for (const a of active) {
       if (payableCents >= a.minCheck) {
-        const d = Math.min(payableCents * a.rate, a.capLeft);
+        const unrounded = Math.min(payableCents * a.rate, a.capLeft);
+        const d = Math.round(unrounded + Number.EPSILON * Math.max(1, unrounded) * 2);
         if (d > discount) discount = d;
       }
     }
@@ -569,7 +572,12 @@ function buildVariant(
     const subtotal = round2(idxs.reduce((acc, i) => acc + lines[i].prices[store.code], 0));
     const quote = storeQuotes ? storeQuotes[store.code] ?? null : null;
     const perk = storePerks ? storePerks[store.code] ?? null : null;
-    const ex = computeStorePromoAndBonus(subtotal, { quote, perk, applyBonuses });
+    const networkTotal = quote?.source === 'network' && quote.store_total != null && quote.store_total > 0
+      ? round2(quote.store_total) : null;
+    // В итоге сети скидки, доставка и уже выбранные в сети бонусы включены.
+    const ex = computeStorePromoAndBonus(subtotal, networkTotal !== null
+      ? { quote: null, perk: null, applyBonuses: false }
+      : { quote, perk, applyBonuses });
 
     const minOrderEff = effectiveMinOrder(store, quote);
     const freeDeliveryEff = effectiveFreeDeliveryFrom(store, quote);
@@ -578,15 +586,26 @@ function buildVariant(
         ? { ...store, free_delivery_from: freeDeliveryEff }
         : store;
     const payableBeforeCashback = Math.max(0, round2(subtotal - ex.promoDiscount - ex.bonusApplied));
-    const [offer] = bestOffer(payableBeforeCashback, offers.get(store.id) || []);
-    const [defaultDelivery, discount] = storeTotal(payableBeforeCashback, effectiveStore, offer);
-    const delivery = ex.deliveryOverride !== null ? ex.deliveryOverride : defaultDelivery;
-    const total = round2(
-      Math.max(0, subtotal + delivery + ex.serviceFee - ex.promoDiscount - ex.bonusApplied - discount)
-    );
+    // В итоге сети скидки и бонусы уже учтены. На кэшбэк идёт стоимость товаров,
+    // а не доставка и сервис; она не может быть выше нашего subtotal.
+    const cashbackBase = networkTotal !== null
+      ? Math.min(subtotal, Math.max(0, round2(networkTotal - Math.max(0, quote?.delivery_fee ?? 0)
+          - Math.max(0, quote?.service_fee ?? 0))))
+      : payableBeforeCashback;
+    const [offer] = bestOffer(cashbackBase, offers.get(store.id) || []);
+    // Как и в поиске раскладки и в Python-решателе, порог относится к сумме товаров.
+    // Кэшбэк и бонусы не должны менять сумму, с которой сравнивается порог.
+    const [defaultDelivery] = storeTotal(subtotal, effectiveStore, null);
+    const [, rawDiscount] = storeTotal(cashbackBase, effectiveStore, offer);
+    const delivery = networkTotal !== null ? (quote?.delivery_fee ?? 0)
+      : ex.deliveryOverride !== null ? ex.deliveryOverride : defaultDelivery;
+    const beforeCashback = networkTotal !== null ? networkTotal
+      : Math.max(0, subtotal + delivery + ex.serviceFee - ex.promoDiscount - ex.bonusApplied);
+    const discount = Math.min(rawDiscount, beforeCashback);
+    const total = round2(beforeCashback - discount);
     const cardName = offer ? (() => {
       const card = cardsById.get(offer.card_id);
-      return card ? `${card.bank} · ${card.name} (−${Math.round(offer.percent)}%)` : null;
+      return card ? `${card.bank} · ${card.name} (−${String(offer.percent).replace('.', ',')}%)` : null;
     })() : null;
 
     const vlines: VariantLine[] = idxs.map((i) => {
@@ -618,11 +637,12 @@ function buildVariant(
       store_name: store.name,
       subtotal,
       delivery,
-      service_fee: ex.serviceFee,
+      service_fee: networkTotal !== null ? quote?.service_fee ?? 0 : ex.serviceFee,
       promo_discount: ex.promoDiscount,
       promo_label: ex.promoLabel,
       bonus_applied: ex.bonusApplied,
-      bonus_available: ex.bonusAvailable,
+      bonus_available: networkTotal !== null
+        ? Math.max(quote?.bonus_balance ?? 0, perk?.bonus_balance ?? 0) : ex.bonusAvailable,
       discount,
       total,
       card_id: offer ? offer.card_id : null,
@@ -633,7 +653,9 @@ function buildVariant(
       min_order_effective: minOrderEff,
       free_delivery_from_effective: freeDeliveryEff,
       address_checked: quote?.address ?? null,
-      live_verified: Boolean(quote && quote.status === 'ready' && quote.source !== 'ours'),
+      live_verified: networkTotal !== null,
+      network_total: networkTotal,
+      delivery_known: networkTotal === null || quote?.delivery_fee != null,
     });
   }
 
@@ -716,12 +738,13 @@ export function optimize(params: {
   handover?: Record<string, number>;
   baselineLines?: Record<number, number> | null;
   storeQuotes?: Record<string, StoreCartQuote> | null;
+  basketStamp?: string | null;
   storePerks?: Record<string, StorePerk> | null;
   applyBonuses?: boolean;
 }): Variant[] {
   const {
     lines,
-    stores,
+    stores: requestedStores,
     offers,
     cards,
     baseline,
@@ -731,9 +754,11 @@ export function optimize(params: {
     handover = handoverByStore(),
     baselineLines = null,
     storeQuotes = null,
+    basketStamp = null,
     storePerks = null,
     applyBonuses = true,
   } = params;
+  const stores = requestedStores.filter((store) => isAvailableStore(store.code));
   if (!lines.length || !stores.length) return [];
 
   const cardsById = new Map(cards.map((c) => [c.id, c]));
@@ -742,7 +767,6 @@ export function optimize(params: {
     costsByStore.set(
       s.code,
       makeCostFn(s, offers.get(s.id) || [], handover[s.code] ?? 0, {
-        quote: storeQuotes ? storeQuotes[s.code] ?? null : null,
         perk: storePerks ? storePerks[s.code] ?? null : null,
         applyBonuses,
       })
@@ -754,7 +778,20 @@ export function optimize(params: {
 
   for (let size = 1; size <= limit; size++) {
     for (const combo of combinations(stores, size)) {
-      const costs = combo.map((s) => costsByStore.get(s.code)!);
+      // Итог сети относится к одной конкретной полной корзине. В сплите или при
+      // пропавшей позиции его доставка и скидка уже не описывают этот состав.
+      const store = combo[0];
+      const quote = size === 1 ? storeQuotes?.[store.code] : null;
+      const currentQuote = quote && quote.totals_usable === true && basketStamp && quote.status === 'ready' &&
+        quote.stamp === basketStamp && quote.total_count === lines.length &&
+        quote.available_count === lines.length && quote.missing_names.length === 0 &&
+        lines.every((line) => isAvailable(line, store)) ? quote : null;
+      const applicableQuotes = currentQuote ? { [store.code]: currentQuote } : null;
+      const costs = currentQuote
+        ? [makeCostFn(store, offers.get(store.id) || [], handover[store.code] ?? 0, {
+            quote: currentQuote, perk: storePerks?.[store.code] ?? null, applyBonuses,
+          })]
+        : combo.map((s) => costsByStore.get(s.code)!);
       const found = bestAssignment(lines, combo, costs, penaltyCents);
       if (!found) continue;
       const variant = buildVariant(
@@ -768,7 +805,7 @@ export function optimize(params: {
         penalty,
         handover,
         baselineLines,
-        storeQuotes,
+        applicableQuotes,
         storePerks,
         applyBonuses
       );

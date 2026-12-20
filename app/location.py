@@ -35,6 +35,7 @@ nearest_store). Подобранный код и формат точки ухо�
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any
 
 from app import repo
@@ -46,15 +47,16 @@ KEY_ADDRESS = "address"        # адрес клиента, общий для в
 # Когда адрес сменился в последний раз. Снимки цен сетей с ценами по точке, снятые
 # раньше, — цены ПРЕЖНЕГО адреса (service.line_price помечает их как несвежие).
 KEY_MOVED = "address.changed_at"
-# Точка, которую человек поставил пином на карте: «широта,долгота». Это НЕ источник
-# цен — цены считаются по адресу; точка нужна, чтобы карта открылась там же, где
-# человек её оставил, и чтобы обратный геокод было с чем сверить.
+# Точка, которую человек поставил пином на карте: «широта,долгота». Лента
+# использует её вместе с адресом для выбора магазина и цен.
 KEY_POINT = "address.point"
+# Меняется при каждом изменении места, чтобы прежний отчёт не ожил при возврате.
+KEY_DESTINATION_REV = "address.revision"
 
 # Сети, чьи цены считаются по адресу клиента. Остальные берут своё место из
 # config.yaml — то есть показывают всем одну и ту же точку.
 #
-# Лента разбирает адрес сама: отдаёт хаб доставки, и коннектор уходит его кодом.
+# Ленте нужны координаты выбранного адреса; если пин не сохранён, адрес геокодируем.
 # Магнит адресов не понимает вовсе, ему нужен код магазина. Поэтому для него
 # ступеней две: адрес переводится в точку на карте (app/geo.py, coords), а по
 # точке спрашивается справочник магазинов (app/connectors/magnit.py, nearest_store).
@@ -86,10 +88,16 @@ def save_address(value: str | None) -> bool:
     адреса — обычное дело (человек открыл панель и закрыл), и превращать его в
     новый обход незачем; обновление по расписанию всё равно придёт.
     """
-    previous = address()
-    repo.set_setting(KEY_ADDRESS, value)
+    previous = (address() or "").strip().casefold()
     fresh = (value or "").strip()
-    if not fresh or fresh == (previous or "").strip():
+    repo.set_setting(KEY_ADDRESS, value)
+    if fresh.casefold() == previous:
+        return False
+    # Прежний пин относится к прежнему адресу. При совместной отправке нового
+    # адреса и координат обработчик сохранит новый пин следующим вызовом.
+    repo.set_setting(KEY_POINT, None)
+    repo.set_setting(KEY_DESTINATION_REV, str(time.time_ns()))
+    if not fresh:
         return False
     # Отметка смены: цены, снятые по прежнему адресу, остаются в базе, и без неё
     # «Результат» показывал бы их как свежие — чужую точку, а то и чужой город.
@@ -116,9 +124,9 @@ def point() -> tuple[float, float] | None:
     """Точка, поставленная пином: (широта, долгота). None — точки нет или она битая.
 
     Зачем хранить. Экран настроек открывает карту заново после каждого захода;
-    без сохранённой точки она каждый раз прыгала бы в центр города, а человек
-    искал бы свой дом заново. Адрес при этом остаётся главным: цены считаются по
-    нему, и точка их не подменяет (см. начало модуля).
+    без сохранённой точки она каждый раз прыгала бы в центр города. Для Ленты
+    точка передаётся вместе с выбранным адресом; при смене адреса старый пин
+    сбрасывается, а при его отсутствии адрес переводится в координаты.
     """
     raw = (repo.get_setting(KEY_POINT) or "").strip()
     if not raw:
@@ -159,9 +167,16 @@ def save_point(lat: Any, lon: Any) -> bool:
     value = _as_point(lat, lon)
     if value is None:
         if lat is None and lon is None:
-            repo.set_setting(KEY_POINT, None)
+            if repo.get_setting(KEY_POINT):
+                repo.set_setting(KEY_POINT, None)
+                repo.set_setting(KEY_DESTINATION_REV, str(time.time_ns()))
         return False
-    repo.set_setting(KEY_POINT, f"{value[0]:.6f},{value[1]:.6f}")
+    normalized = f"{value[0]:.6f},{value[1]:.6f}"
+    previous = point()
+    old = f"{previous[0]:.6f},{previous[1]:.6f}" if previous else None
+    if normalized != old:
+        repo.set_setting(KEY_POINT, normalized)
+        repo.set_setting(KEY_DESTINATION_REV, str(time.time_ns()))
     return True
 
 
@@ -235,6 +250,10 @@ def for_store(store_code: str) -> Location | None:
         return None
     if store_code == "magnit":
         return _magnit_place(addr)
+    if store_code == "lenta":
+        saved = point()
+        if saved:
+            return Location(address=addr, latitude=saved[0], longitude=saved[1])
     return Location(address=addr)
 
 

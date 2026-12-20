@@ -1,7 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  buildStoreSearchUrl,
-  goods,
   NNBSP,
   num,
   qtyLabel,
@@ -9,10 +7,10 @@ import {
   STORE_HOME_URLS,
   unitLabel,
   where,
-  whom,
   wholeText,
 } from '../../src/shared/format';
 import { purchasedProducts, rankProducts } from '../../src/shared/searchRank';
+import { searchPrice } from '../../src/shared/searchPrice';
 import {
   confirmReplacement,
   searchReplacements,
@@ -51,17 +49,18 @@ import {
 import { getUnconfirmedStores, reportTime } from '../utils/unconfirmed';
 import {
   buildVariantOptions,
+  chargedQuantity,
   getStoreThresholdInfo,
   getStoreTopupSuggestions,
   pluralGoods,
   pluralGoodsGenitive,
   pluralOrders,
+  type TopupSuggestion,
 } from '../utils/unifiedBasket';
 
 interface BasketScreenProps {
   ws: WorkspaceSnapshot;
-  basketId: number | null;
-  basketStamp?: string | null;
+  onCheckout: () => void;
   basketName: string;
   items: BasketItemView[];
   habits: HabitItem[];
@@ -79,7 +78,7 @@ interface BasketScreenProps {
   onToggleApplyBonuses?: (next: boolean) => void;
   onAddFromSearch: (item: SearchResultItem, store?: string, replaceId?: number) => void;
   onAddHabit: (habit: HabitItem) => void;
-  onAddTopupProduct?: (productId: number, productName: string) => void;
+  onAddTopupProduct?: (item: TopupSuggestion, storeCode: string) => void;
   onClearBasket?: () => void;
   onRefreshLive?: () => void;
   onOpenOrders: () => void;
@@ -92,8 +91,7 @@ interface BasketScreenProps {
 
 export const BasketScreen: React.FC<BasketScreenProps> = ({
   ws,
-  basketId,
-  basketStamp,
+  onCheckout,
   basketName,
   items,
   habits,
@@ -121,7 +119,15 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
   onConnectStore,
   onNotify,
 }) => {
-  const [pickerOpen, setPickerOpen] = useState(false);
+  const [pickerOpen, setPickerOpen] = useState(() =>
+    new URLSearchParams(window.location.search).get('choose') === '1'
+  );
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    if (url.searchParams.get('choose') !== '1') return;
+    url.searchParams.delete('choose');
+    window.history.replaceState(window.history.state, '', url.href);
+  }, []);
   const [receiptOpen, setReceiptOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchTargetStore, setSearchTargetStore] = useState<string | null>(null);
@@ -131,7 +137,6 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
   const [catalog, setCatalog] = useState<string | null>(null);
   const [collapsedStores, setCollapsedStores] = useState<Record<string, boolean>>({});
   const [openTileKey, setOpenTileKey] = useState<string | null>(null);
-  const [orderedCodes, setOrderedCodes] = useState<Record<string, boolean>>({});
 
   // Search & replacement state
   const [query, setQuery] = useState('');
@@ -151,9 +156,6 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
   const workspace = useRef(ws);
   workspace.current = ws;
 
-  useEffect(() => {
-    setOrderedCodes({});
-  }, [basketId, basketStamp]);
 
   useEffect(() => {
     return () => {
@@ -305,14 +307,15 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
     [ws.storePerks, ws.storeQuotes, parts]
   );
 
-  const minPriceInfo = (pid: number): { price: number; storeName: string } | null => {
+  const minPriceInfo = (pid: number): { price: number; storeName: string; perKg: boolean } | null => {
     const pMap = ws.prices[String(pid)];
     if (!pMap) return null;
-    let best: { price: number; storeName: string } | null = null;
+    let best: { price: number; storeName: string; perKg: boolean } | null = null;
     for (const [code, snap] of Object.entries(pMap)) {
-      if (!snap.in_stock) continue;
-      if (!best || snap.price < best.price) {
-        best = { price: snap.price, storeName: storeNameByCode.get(code) || code };
+      const displayed = searchPrice(snap);
+      if (!snap.in_stock || !displayed) continue;
+      if (!best || displayed.value < best.price) {
+        best = { price: displayed.value, perKg: displayed.perKg, storeName: storeNameByCode.get(code) || code };
       }
     }
     return best;
@@ -395,6 +398,11 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
     let current = true;
     setSearching(true);
     const timer = window.setTimeout(async () => {
+      const matchesTargetStore = (row: SearchResultItem) => {
+        if (!searchTargetStore) return true;
+        const offer = row.prices[searchTargetStore];
+        return Boolean(offer?.in_stock && searchPrice(offer));
+      };
       try {
         let rows: SearchResultItem[];
         if (replacing) {
@@ -407,7 +415,7 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
               .map((r) => {
                 const prices = Object.fromEntries(
                   Object.entries(r.prices).filter(
-                    ([code, p]) => stores.includes(code) && p.in_stock && p.price > 0
+                    ([code, p]) => stores.includes(code) && p.in_stock && searchPrice(p)
                   )
                 );
                 return { ...r, prices, available: true };
@@ -437,7 +445,7 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
                 .map((r) => {
                   const prices = Object.fromEntries(
                     Object.entries(r.prices).filter(
-                      ([code, p]) => stores.includes(code) && p.in_stock && p.price > 0
+                      ([code, p]) => stores.includes(code) && p.in_stock && searchPrice(p)
                     )
                   );
                   return { ...r, prices, available: true, small: 'По прошлым ценам' };
@@ -460,10 +468,10 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
             }
           }
         } else {
-          rows = await searchServerCatalog(q, searchTargetStore || undefined);
+          rows = (await searchServerCatalog(q, searchTargetStore || undefined)).filter(matchesTargetStore);
           if (snapshot.isDemo || rows.length === 0) {
             const seen = new Set(rows.map((r) => r.product.id));
-            const local = localSearchProducts(snapshot, q).filter((r) => !seen.has(r.product.id));
+            const local = localSearchProducts(snapshot, q, Infinity).filter((r) => !seen.has(r.product.id) && matchesTargetStore(r));
             rows = rankProducts([...rows, ...local], purchasedProducts(snapshot.history), undefined, q).slice(0, 30);
           }
         }
@@ -473,7 +481,9 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
         if (replacing) {
           setSearchError('Не удалось проверить наличие. Попробуйте ещё раз.');
         } else {
-          setSearchResults(localSearchProducts(snapshot, q));
+          const saved = localSearchProducts(snapshot, q, Infinity).filter(matchesTargetStore).slice(0, 30);
+          setSearchResults(saved);
+          setSearchError(saved.length ? 'Нет связи с каталогом. Показываем сохранённые товары.' : 'Не удалось загрузить каталог. Проверьте соединение.');
         }
       } finally {
         if (current && request === searchRequestRef.current) setSearching(false);
@@ -540,99 +550,6 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
       applying.current = false;
       setConfirmingId(null);
     }
-  };
-
-  // Real order execution (Android WebView KorzinaBridge OR Web cart_link / clipboard)
-  const handleOrderPart = (part: StorePartMeta) => {
-    if (KorzinaBridge.available()) {
-      if (part.needsLogin) {
-        KorzinaBridge.login(part.code);
-        onNotify(`Открываем вход ${part.where}…`);
-        return;
-      }
-      if (orderedCodes[part.code]) {
-        KorzinaBridge.openStore(part.code);
-        return;
-      }
-
-      const storesMap: Record<
-        string,
-        Array<{ product_id: number; name: string; qty: number; unit: string }>
-      > = {};
-      for (const p of parts) {
-        storesMap[p.code] = p.breakdown.lines.map((ln) => ({
-          product_id: ln.product_id,
-          name: ln.product_name,
-          qty: ln.qty,
-          unit: ln.unit,
-        }));
-      }
-
-      const accepted = KorzinaBridge.ordered({
-        stamp: basketStamp || '',
-        basket: basketId,
-        stores: storesMap,
-      });
-
-      const quote = ws.storeQuotes?.[part.code];
-      const alreadyReadySingle =
-        parts.length === 1 &&
-        quote?.status === 'ready' &&
-        (!basketStamp || !quote.stamp || quote.stamp === basketStamp);
-
-      if (!accepted || alreadyReadySingle) {
-        KorzinaBridge.openStore(part.code);
-      }
-
-      setOrderedCodes((prev) => ({ ...prev, [part.code]: true }));
-      onNotify(
-        accepted
-          ? parts.length > 1
-            ? `Заказ передан: собираем долю в ${part.name} и убираем лишнее в других сетях`
-            : `Заказ передан в ${part.name}, лишнее в других сетях убираем`
-          : `Открываем ${part.name}…`
-      );
-      return;
-    }
-
-    if (part.needsLogin) {
-      if (onConnectStore) onConnectStore(part.code);
-      else onOpenSettings();
-      return;
-    }
-
-    const cartLink = ws.storeQuotes?.[part.code]?.cart_link || null;
-    setOrderedCodes((prev) => ({ ...prev, [part.code]: true }));
-
-    if (navigator.clipboard?.writeText) {
-      const summary = part.breakdown.lines
-        .map((l) => `${l.product_name} — ${qtyLabel(l.qty, l.unit)}`)
-        .join('\n');
-      void navigator.clipboard.writeText(summary).catch(() => {});
-    }
-
-    if (cartLink) {
-      const a = document.createElement('a');
-      a.href = cartLink;
-      a.target = '_blank';
-      a.rel = 'noopener noreferrer';
-      a.click();
-      onNotify(`Открываем корзину ${part.where} (${goods(part.count)})`);
-      return;
-    }
-
-    onNotify(`Список для ${part.name} скопирован (${goods(part.count)})`);
-  };
-
-  const handlePrimaryCta = () => {
-    if (!parts.length) return;
-    if (parts.length === 1) {
-      handleOrderPart(parts[0]);
-      return;
-    }
-    // For multi-store orders, open the first non-ordered store (or first store)
-    const nextPart = parts.find((p) => !orderedCodes[p.code]) || parts[0];
-    handleOrderPart(nextPart);
   };
 
   const toggleStoreCollapse = (code: string) => {
@@ -707,10 +624,12 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
                       </div>
                       <div className="ub-sug-price num">
                         <MoneyWhole value={suggestion.lineTotal} />
-                        {item.qty > 1 && (
+                        {suggestion.packNote ? (
+                          <span className="ub-pack-note">{suggestion.packNote}</span>
+                        ) : item.qty > 1 && Math.abs(suggestion.unitPrice * item.qty - suggestion.lineTotal) < 0.005 && (
                           <span className="ub-sug-unit">
                             {' '}
-                            ({wholeText(suggestion.unitPrice)} × {num(item.qty)})
+                            ({formatExactOrWhole(suggestion.unitPrice)} × {num(item.qty)})
                           </span>
                         )}
                       </div>
@@ -767,13 +686,13 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
   };
 
   const renderStoreItems = (
-    storeItems: Array<{ item: BasketItemView; linePrice?: number }>,
+    storeItems: Array<{ item: BasketItemView; linePrice?: number; note?: string | null }>,
     storeCode: string | null
   ) => {
     if (viewMode === 'grid') {
       return (
         <div className="ub-grid">
-          {storeItems.map(({ item, linePrice }) => {
+          {storeItems.map(({ item, linePrice, note }) => {
             const tileKey = `${storeCode || 'all'}:${item.product_id}`;
             const isOverlay = openTileKey === tileKey;
             const isLastUnit = item.qty <= stepForUnit(item.unit) + 1e-9;
@@ -817,6 +736,7 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
                   </div>
                 )}
                 <div className="ub-tile-name">{item.name}</div>
+                {note && <div className="ub-pack-note">{note}</div>}
               </div>
             );
           })}
@@ -837,14 +757,8 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
 
     return (
       <div className="ub-split-rows">
-        {storeItems.map(({ item, linePrice }) => {
+        {storeItems.map(({ item, linePrice, note }) => {
           const isLastUnit = item.qty <= stepForUnit(item.unit) + 1e-9;
-          const weightText = item.weight_g
-            ? item.weight_g >= 1000
-              ? `${num(item.weight_g / 1000, 1)} кг`
-              : `${Math.round(item.weight_g)} г`
-            : unitLabel(item.unit);
-
           return (
             <div key={item.product_id} className="ub-split-row">
               <div className="ub-split-thumb">
@@ -858,11 +772,12 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
                       <span className="ub-row-price num">
                         <MoneyWhole value={linePrice} />
                       </span>
-                      <span>·</span>
+                      {!note && <span>за {chargedQuantity(item)}</span>}
                     </>
                   )}
-                  <span>{weightText}</span>
+                  {!note && linePrice === undefined && <span>{qtyLabel(item.qty, item.unit)}</span>}
                 </div>
+                {note && <div className="ub-pack-note">{note}</div>}
               </div>
               <div className="ub-mini-step">
                 <button
@@ -906,21 +821,8 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
     );
   };
 
-  const savingsVsBaseline =
-    chosen && board.baseline > chosen.total + 5
-      ? Math.round(board.baseline - chosen.total)
-      : 0;
-
-  const primaryCtaLabel = useMemo(() => {
-    if (!parts.length) return 'Выбрать товары';
-    if (parts.length === 1) {
-      const p = parts[0];
-      if (orderedCodes[p.code]) return `✓ Открыть ${p.name}`;
-      if (p.needsLogin) return `Подключить ${p.whom}`;
-      return `Заказать ${p.where} →`;
-    }
-    return `Оформить ${pluralOrders(parts.length)} →`;
-  }, [parts, orderedCodes]);
+  const primaryCtaLabel = ws.isDemo ? 'Демо · Войти' :
+    parts.length > 1 ? 'К магазинам →' : 'К оформлению →';
 
   const warnBadgeCount = unconfirmed.length;
 
@@ -958,7 +860,7 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
                 </span>
                 <span aria-hidden="true">·</span>
                 <span className="ub-vt-del">
-                  <svg
+                  {selectedOption.includesService ? <span>Сборы</span> : <svg
                     className="ub-vt-truck"
                     viewBox="0 0 24 24"
                     fill="none"
@@ -972,8 +874,8 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
                     <path d="M16 8h4l3 3v5h-7V8z" />
                     <circle cx="5.5" cy="18.5" r="2.2" />
                     <circle cx="18.5" cy="18.5" r="2.2" />
-                  </svg>
-                  {selectedOption.delivery > 0 ? wholeText(selectedOption.delivery) : `0${NNBSP}₽`}
+                  </svg>}
+                  {selectedOption.deliveryKnown === false ? 'в итоге' : selectedOption.delivery > 0 ? wholeText(selectedOption.delivery) : `0${NNBSP}₽`}
                 </span>
               </span>
             </span>
@@ -1090,7 +992,7 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
                   }}
                 >
                   <Icon name="bag" />
-                  <span>Мои корзины ({goods(items.length)})</span>
+                  <span>Мои корзины ({ws.baskets.length})</span>
                 </button>
                 {onRefreshLive && items.length > 0 && (
                   <button
@@ -1213,6 +1115,7 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
                       type="button"
                       className="bt sm"
                       onClick={() => {
+                        if (ws.isDemo) { onCheckout(); return; }
                         if (store.action === 'login') {
                           if (onConnectStore) onConnectStore(store.storeCode);
                           else onOpenSettings();
@@ -1286,12 +1189,9 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
               const storeItems = sb.lines
                 .map((ln) => {
                   const item = byId.get(ln.product_id);
-                  return item ? { item, linePrice: ln.price } : null;
+                  return item ? { item, linePrice: ln.price, note: ln.note } : null;
                 })
-                .filter((x): x is { item: BasketItemView; linePrice: number } => Boolean(x));
-
-              const cartLink = ws.storeQuotes?.[sb.store_code]?.cart_link || null;
-              const done = Boolean(orderedCodes[sb.store_code]);
+                .filter((x): x is { item: BasketItemView; linePrice: number; note: string | null } => Boolean(x));
 
               return (
                 <section key={sb.store_code} className="ub-store-block">
@@ -1316,9 +1216,8 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
                                 <span>нет {pluralGoodsGenitive(storeMissingCount)}</span>
                               </span>
                             ) : (
-                              <span className="ub-status-pill is-ok-txt">
-                                <Icon name="check" className="i ub-i-xs" />
-                                <span>собрано {pluralGoods(sb.lines.length)}</span>
+                              <span className="ub-status-pill">
+                                <span>в списке {pluralGoods(sb.lines.length)}</span>
                               </span>
                             )}
                           </div>
@@ -1375,11 +1274,11 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
                                 key={t.id}
                                 type="button"
                                 className="ub-topup-btn"
-                                onClick={() => onAddTopupProduct(t.id, t.name)}
+                                onClick={() => onAddTopupProduct(t, sb.store_code)}
                               >
                                 <span>+</span>
                                 <span>{t.name}</span>
-                                <span className="ub-topup-p num">{wholeText(t.price)}</span>
+                                <span className="ub-topup-p num">{t.quantityLabel} · {formatExactOrWhole(t.price)}</span>
                               </button>
                             ))}
                           </div>
@@ -1402,31 +1301,15 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
                           <button
                             type="button"
                             className="ub-store-order-btn"
-                            onClick={() => handleOrderPart(part)}
+                            onClick={onCheckout}
                           >
                             <span>
-                              {done
-                                ? `✓ Открыть ${part.name}`
-                                : part.needsLogin
-                                  ? `Подключить ${part.whom}`
-                                  : `Открыть ${part.where}`}
+                              {ws.isDemo ? 'Демо · Войти' : 'К магазинам'}
                             </span>
                             <span className="num">
                               <MoneyWhole value={part.total} /> →
                             </span>
                           </button>
-                          {!KorzinaBridge.available() && !part.needsLogin && (
-                            <a
-                              href={cartLink || buildStoreSearchUrl(part.code, part.breakdown.lines)}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="ub-ext-link"
-                              aria-label={`Открыть сайт ${part.name}`}
-                              title={`Открыть сайт ${part.name}`}
-                            >
-                              <Icon name="out" className="i ub-i-xs" />
-                            </a>
-                          )}
                         </div>
                       )}
                     </div>
@@ -1450,17 +1333,19 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
                 <div className="ub-store-head-l">
                   <div className="ub-store-title-col">
                     <h2 className="ub-store-name">{basketName}</h2>
-                    <div className="ub-store-sub-inline">{pluralGoods(items.length)} · ждём цены сетей</div>
+                    <div className="ub-store-sub-inline">{pluralGoods(items.length)} · нет цен для расчёта</div>
                   </div>
                 </div>
               </div>
             </div>
             <div className="ub-store-body">
+              <div className="ub-no-price">
+                <p>Магазины пока не подтвердили цену. Найдите другой товар с ценой или обновите данные.</p>
+                <button className="bt" onClick={() => openAddSearch(null)}>Найти другой товар</button>
+                {onRefreshLive && !ws.isDemo && <button className="bt" onClick={onRefreshLive}>Обновить цены</button>}
+              </div>
               {renderStoreItems(
-                items.map((item) => {
-                  const info = minPriceInfo(item.product_id);
-                  return { item, linePrice: info ? info.price * item.qty : undefined };
-                }),
+                items.map((item) => ({ item })),
                 null
               )}
             </div>
@@ -1514,7 +1399,7 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
                       <span className="hc-price">
                         {info ? (
                           <>
-                            от <MoneyWhole value={info.price} />
+                            от <MoneyWhole value={info.price} />{info.perKg ? ' /кг' : ''}
                           </>
                         ) : (
                           unitLabel(h.unit)
@@ -1550,7 +1435,6 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
             </span>
             <span className="ub-total-sub">
               <span>Расчёт</span>
-              {savingsVsBaseline > 0 && <span>· −{wholeText(savingsVsBaseline)}</span>}
               <Icon name="down" className="i ub-i-xs" />
             </span>
           </button>
@@ -1558,7 +1442,7 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
           <button
             type="button"
             className="ub-cta-lime"
-            onClick={handlePrimaryCta}
+            onClick={onCheckout}
           >
             {primaryCtaLabel}
           </button>

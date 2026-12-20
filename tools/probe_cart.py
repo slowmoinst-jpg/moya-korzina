@@ -39,14 +39,6 @@ PROBES: dict[str, list[tuple[str, str]]] = {
         ("корзина", "https://www.perekrestok.ru/api/customer/1.4/basket"),
         ("кто я", "https://www.perekrestok.ru/api/customer/1.4/user/current"),
     ],
-    "vprok": [
-        ("витрина", "https://www.vprok.ru/"),
-        ("корзина", "https://www.vprok.ru/web/api/v1/cart"),
-        ("кто я", "https://www.vprok.ru/web/api/v1/user/current"),
-        # Сторож для 401: если ерунда отвечает тем же кодом, значит 401 говорит не
-        # «маршрут есть, нужен вход», а «сюда вообще не ходят», и вывод был бы ложным.
-        ("выдуманный адрес", "https://www.vprok.ru/web/api/v1/net-takogo-metoda"),
-    ],
     "monetka": [
         ("витрина", "https://monetka.ru/"),
         ("карточка", "https://monetka.ru/product/sok-dobryjj-yabloko-1l-rossiya-810000639/"),

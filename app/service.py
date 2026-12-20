@@ -187,6 +187,10 @@ def line_price(product_id: int, store: Store, qty: float, unit: str,
                 note = (f"фасовка {pack_g:g} г вместо {ref_g:g} г: для сравнения цена "
                         f"приведена к {ref_g:g} г ({price * ref_g / pack_g:.2f} ₽ за штуку)")
 
+    # Ноль в снимке не подтверждает бесплатный товар; при цене за кг расчёт
+    # выше всё ещё может дать положительную сумму для развеса.
+    if not math.isfinite(value) or round(value, 2) <= 0:
+        return None
     return {
         "value": round(value, 2),
         "adjust": round(adjust, 2),
@@ -581,7 +585,8 @@ def _cart_builder(store_code: str):
     return None
 
 
-def cart_link(store_code: str, lines) -> str | None:
+def cart_link(store_code: str, lines, *, strict: bool = False,
+              mappings: dict[int, dict] | None = None) -> str | None:
     """Ссылка, по которой человек откроет этот чек уже собранным в магазине.
 
     Работает там, где сеть сама такое предлагает: ВкусВилл (vkusvill_cart_link_create)
@@ -589,11 +594,22 @@ def cart_link(store_code: str, lines) -> str | None:
     этом не трогаем — ссылка открывается в его браузере, дальше его аккаунт, его
     карта, его адрес.
 
+    В строгом режиме mappings может содержать снимок подтверждённых сопоставлений,
+    прочитанный сервером до вызова. Он исключает повторное чтение между проверкой
+    состава и передачей товаров сети.
+
     None означает «этот магазин так не умеет» и это нормальный ответ, а не ошибка:
     интерфейс тогда показывает список позиций, а не кнопку.
     """
     if store_code not in CART_LINK_STORES:
         return None
+    if strict:
+        from app.connectors import lenta, vkusvill
+
+        lines = list(lines or [])
+        limit = lenta.CART_LIMIT if store_code == "lenta" else vkusvill.CART_LIMIT
+        if not lines or len(lines) > limit:
+            return None
     build = _cart_builder(store_code)
     if build is None:
         return None
@@ -611,22 +627,46 @@ def cart_link(store_code: str, lines) -> str | None:
     # штуками и упаковками: 0,7 кг сыра упаковками по 400 г — две, а не «0,7»
     # (ВкусВилл) и не одна (Лента), как было, пока ссылка брала количество корзины.
     items: list[tuple[int, float, str | None]] = []
+    seen_skus: set[int] = set()
     for line in lines or []:
         product_id = getattr(line, "product_id", 0)
-        mapping = repo.confirmed_mapping(product_id, store.id)
+        mapping = (mappings.get(product_id) if strict and mappings is not None
+                   else repo.confirmed_mapping(product_id, store.id))
         sku = (mapping or {}).get("sku")
-        if not sku or not str(sku).isdigit():
+        sku_text = str(sku or "")
+        if not sku or not sku_text.isdigit():
+            if strict:
+                return None
             continue
-        qty = float(getattr(line, "qty", 1) or 1)
+        if strict and (not sku_text.isascii() or len(sku_text) > 32 or int(sku_text) <= 0):
+            return None
+        if strict and int(sku_text) in seen_skus:
+            return None
+        if strict:
+            seen_skus.add(int(sku_text))
+        qty = float(getattr(line, "qty", 1) if strict else (getattr(line, "qty", 1) or 1))
+        if strict and (not math.isfinite(qty) or qty <= 0):
+            return None
         shop_unit = ((mapping or {}).get("unit") or "").lower() or None
-        per = "kg" if _weighed_line(product_id) else "pcs"
+        line_unit = getattr(line, "unit", None)
+        if strict and line_unit not in ("kg", "pcs"):
+            return None
+        per = line_unit if strict else ("kg" if _weighed_line(product_id) else "pcs")
         if per == "kg" and shop_unit == "kg":
+            if strict and store_code == "vkusvill" and (
+                qty < vkusvill.MIN_QTY or qty > vkusvill.MAX_QTY or abs(qty - round(qty, 2)) > 1e-9
+            ):
+                return None
             items.append((int(sku), qty, "kg"))
             continue
         pack = _grams((mapping or {}).get("weight_g")) if shop_unit != "kg" else None
+        if strict and per == "kg" and (not pack or not math.isfinite(pack)):
+            return None
         # Без нашего потолка в 30 нажатий: ссылку собирает сеть, и свои пределы
         # (saleLimit Ленты, MAX_QTY ВкусВилла) она держит сама.
         count, _ = purchase.pieces(qty, shop_unit, pack, per, limit=None)
+        if strict and store_code == "vkusvill" and count > vkusvill.MAX_QTY:
+            return None
         items.append((int(sku), float(count), None))
     if not items:
         return None
@@ -634,7 +674,10 @@ def cart_link(store_code: str, lines) -> str | None:
         # Адрес нужен Ленте, чтобы спросить у себя размер фасовки развесного товара
         # (её карточка отвечает только по точке). Без него количество считается
         # по-старому, одной фасовкой на килограмм, — работает, но грубее.
-        return build(items, location.for_store(store_code))
+        place = location.for_store(store_code)
+        if strict and store_code == "lenta":
+            return build(items, place, strict=True)
+        return build(items, place)
     except Exception as exc:  # noqa: BLE001  — магазин недоступен, это не повод ронять экран
         log.warning("Ссылку на корзину %s получить не удалось: %s", store_code, exc)
         return None

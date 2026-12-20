@@ -437,10 +437,6 @@ ADD_TO_CART = {
         "button[data-testid*='cart']",
         "button[aria-label*='корзин' i]",
     ],
-    "vprok": [
-        "button[data-testid*='cart']",
-        "button[aria-label*='корзин' i]",
-    ],
     "monetka": [
         "button[aria-label*='корзин' i]",
     ],

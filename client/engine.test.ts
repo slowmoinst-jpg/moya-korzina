@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildBoardClient } from './engine';
+import { buildBoardClient, computeSingleStoreTotals } from './engine';
 import type { WorkspaceSnapshot } from './types';
 
 test('buildBoardClient demotes below-min-order variants out of Top-3 when deliverable options exist', () => {
@@ -62,11 +62,34 @@ test('buildBoardClient demotes below-min-order variants out of Top-3 when delive
   assert.equal(metroVariant.minOrderShortfall, 1150);
 });
 
+test('весовой сыр из упаковок учитывается в сумме, доставке и минимальном заказе', () => {
+  const ws = {
+    phone: 'demo', isDemo: true, address: null, point: null,
+    stores: [{id: 1, code: 'magnit', name: 'Магнит', delivery_fee: 100,
+      free_delivery_from: 500, min_order: 500, connector_type: 'magnit'}],
+    products: [{id: 1, name: 'Сыр тест', title: 'Сыр тест', unit: 'kg', weight_g: null, active: true}],
+    prices: {'1': {magnit: {store_code: 'magnit', sku: '101', raw_name: 'Сыр 400 г', price: 300,
+      unit: 'pcs', weight_g: 400, price_per_kg: 750, in_stock: true, source: 'live', fetched_at: '2026-12-20'}}},
+    baskets: [{id: 1, name: 'Корзина', created_at: '2026-12-20', source: 'manual'}],
+    basketItems: {'1': [{basket_id: 1, product_id: 1, qty: 0.7}]},
+    lastBasketId: 1, history: [], offers: [], cards: [], connections: {}, storePerks: {}, storeQuotes: {},
+  } as unknown as WorkspaceSnapshot;
+  const board = buildBoardClient(ws, 1, null);
+  const part = board.chosenVariant!.stores[0];
+  assert.equal(part.lines[0].price, 600);
+  assert.equal(part.subtotal, 600);
+  assert.equal(part.below_min_order, false);
+  assert.equal(part.delivery, 0);
+  assert.equal(part.total, 600);
+  assert.equal(computeSingleStoreTotals(ws, 1).magnit, 600);
+});
+
 test('StoreCartSnapshot live min_order, service_fee, delivery=0, anti-double-discount, and source=ours', () => {
   const ws = {
     phone: '+79000000000',
     phoneLabel: '+7 900',
     isDemo: false,
+    basketStamp: 'abc123',
     address: 'Москва',
     point: [55.75, 37.61],
     stores: [
@@ -80,8 +103,8 @@ test('StoreCartSnapshot live min_order, service_fee, delivery=0, anti-double-dis
     prices: {
       '1': {
         // Уже со скидкой из корзины (800 ₽ вместо 1000 ₽)
-        magnit: { store_code: 'magnit', sku: '1', raw_name: 'Молоко', price: 800, unit: 'pcs', weight_g: 1000, price_per_kg: null, in_stock: true, fetched_at: '2026-12-15T10:00:00Z', source: 'live', from_cart: true },
-        vkusvill: { store_code: 'vkusvill', sku: '2', raw_name: 'Молоко', price: 850, unit: 'pcs', weight_g: 1000, price_per_kg: null, in_stock: true, fetched_at: '2026-12-15T10:00:00Z', source: 'live' },
+        magnit: { store_code: 'magnit', sku: '1', raw_name: 'Молоко', price: 800, unit: 'pcs', weight_g: 1000, price_per_kg: null, in_stock: true, fetched_at: '2026-12-15T10:00:00Z', expires_at_ms: Date.now() + 60_000, source: 'live', from_cart: true },
+        vkusvill: { store_code: 'vkusvill', sku: '2', raw_name: 'Молоко', price: 850, unit: 'pcs', weight_g: 1000, price_per_kg: null, in_stock: true, fetched_at: '2026-12-15T10:00:00Z', expires_at_ms: Date.now() + 60_000, source: 'live' },
       },
     },
     storeQuotes: {
@@ -104,6 +127,7 @@ test('StoreCartSnapshot live min_order, service_fee, delivery=0, anti-double-dis
         bonus_balance: 0,
         bonus_max_use: 0,
         store_total: 839,
+        totals_usable: true,
         source: 'network',
         note: null,
       },
@@ -124,6 +148,7 @@ test('StoreCartSnapshot live min_order, service_fee, delivery=0, anti-double-dis
         bonus_balance: 0,
         bonus_max_use: 0,
         store_total: null,
+        totals_usable: false,
         source: 'ours',
         note: null,
         cart_link: 'https://vkusvill.ru/mobile?basket&share=1',
@@ -161,4 +186,44 @@ test('StoreCartSnapshot live min_order, service_fee, delivery=0, anti-double-dis
   assert.equal(mag.live_verified, true);
   // ВкусВилл со статусом source='ours' (MCP-оценка) не помечается live_verified
   assert.equal(vvVar.stores[0].live_verified, false);
+});
+
+test('расчёт и итог магазина не берут ноль, справочную и истёкшую цену из кэша', () => {
+  const snapshot = {
+    store_code: 'magnit', sku: '1', raw_name: 'Молоко', price: 100, unit: 'pcs',
+    weight_g: null, price_per_kg: null, in_stock: true, source: 'live',
+    fetched_at: new Date().toISOString(), expires_at_ms: Date.now() + 60_000,
+  };
+  const make = (price: Record<string, unknown>, isDemo = false) => ({
+    phone: isDemo ? 'demo' : '79990000000', isDemo, address: null, point: null,
+    stores: [{id: 1, code: 'magnit', name: 'Магнит', delivery_fee: 0,
+      free_delivery_from: 0, min_order: 0, connector_type: 'magnit'}],
+    products: [{id: 1, name: 'Молоко', unit: 'pcs', weight_g: null, active: true}],
+    prices: {'1': {magnit: {...snapshot, ...price}}},
+    baskets: [{id: 1, name: 'Корзина', source: 'manual'}],
+    basketItems: {'1': [{basket_id: 1, product_id: 1, qty: 1}]},
+    lastBasketId: 1, history: [{product_id: 1, unit_price: 130, date: '2020-01-01'}],
+    offers: [], cards: [], connections: {}, storeQuotes: {},
+  } as unknown as WorkspaceSnapshot);
+  for (const changed of [
+    {price: 0}, {source: 'fallback'}, {expires_at_ms: Date.now() - 1}, {expires_at_ms: null},
+  ]) {
+    const ws = make(changed);
+    const board = buildBoardClient(ws, 1, null);
+    assert.equal(board.chosenVariant, null);
+    assert.deepEqual(computeSingleStoreTotals(ws, 1), {});
+    // Старая покупка — историческая база сравнения, а не цена предложения.
+    assert.equal(board.baseline, 130);
+  }
+  const live = make({});
+  live.offers = [{id: 1, card_id: 1, store_id: 1, percent: 10, cap_rub: 100, cap_used: 0, min_check_rub: 0,
+    valid_from: null, valid_to: null, requires_activation: false, activated: false}];
+  assert.equal(buildBoardClient(live, 1, null).chosenVariant?.total, 100);
+  live.offers[0].activated = true;
+  assert.equal(buildBoardClient(live, 1, null).chosenVariant?.total, 90);
+  live.offers = [];
+  assert.equal(computeSingleStoreTotals(live, 1).magnit, 100);
+  const demo = make({source: 'fallback', expires_at_ms: 0}, true);
+  assert.equal(buildBoardClient(demo, 1, null).chosenVariant?.total, 100);
+  assert.equal(buildBoardClient(make({price: 0}, true), 1, null).chosenVariant, null);
 });

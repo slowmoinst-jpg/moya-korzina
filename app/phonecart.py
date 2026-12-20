@@ -53,7 +53,7 @@ import time
 from datetime import datetime
 from typing import Any
 
-from app import cartrecord, config, repo
+from app import cartrecord, chains, config, repo
 
 log = logging.getLogger(__name__)
 
@@ -169,14 +169,14 @@ CART_PAGES: dict[str, tuple[str, ...]] = {
     "lenta": ("https://lenta.com/basket/",),
     "pyaterochka": ("https://5ka.ru/cart/",),
     "samokat": ("https://samokat.ru/cart",),
-    "dixy": ("https://dixy.ru/cart/",),
+    # На мобильной витрине кнопка «Корзина» открывает панель. /cart/ даёт 404.
+    "dixy": ("https://dixy.ru/",),
     "metro": ("https://online.metro-cc.ru/cart",),
     "perekrestok": ("https://www.perekrestok.ru/cart",),
     # Замер владельца 17.10.2026 в 1.6: кнопка «Корзина» нижнего меню ведёт на
     # magnit.ru/ecom/cart. Сначала приложение всё равно касается кнопки.
     "magnit": ("https://magnit.ru/ecom/cart",),
     "fixprice": ("https://fix-price.com/cart",),
-    "vprok": ("https://www.vprok.ru/cart",),
     "monetka": ("https://monetka.ru/cart",),
 }
 
@@ -233,7 +233,6 @@ GLUED_PAGES: tuple[str, ...] = ("pyaterochka",)
 FULL_CART: dict[str, tuple[str, ...]] = {
     "magnit": ("/webgate/v1/carts/lite", "/webgate/v1/checkout/preview"),
     "metro": ("/graphql",),
-    "vprok": ("/web/api/v1/checkout/positionV2", "/web/api/v1/checkout/dropDownV2"),
 }
 
 # Сети, чей запрос записи корзины СТАВИТ количество, а не прибавляет: повтор с тем же
@@ -241,19 +240,16 @@ FULL_CART: dict[str, tuple[str, ...]] = {
 # числом. Магнит, замер на эмуляторе 18.10.2026: «В корзину» шлёт PUT carts/lite с одной
 # позицией и qnty 1, а «+» на карточке, где Алёнки лежало 2, — ВСЮ корзину с qnty 3 у
 # Алёнки и прежними числами у остальных; в ответе Алёнки 3, прочие на месте. METRO
-# (GraphQL saveOrderDraft) и Впрок (PUT /web/api/v1/checkout/positionV2) проверены живьём:
-# ставят количество пачкой и не трогают неперечисленные позиции.
-QTY_SETS: tuple[str, ...] = ("magnit", "metro", "vprok")
+# (GraphQL saveOrderDraft) ставит количество пачкой и не трогает остальные позиции.
+QTY_SETS: tuple[str, ...] = ("magnit", "metro")
 
-# Телефон кладёт эти сети запросами из cartapi.js (APK 1.24, Магнит — с 1.26, METRO — с 1.27, Самокат — с 1.29,
-# Впрок — с 1.62: старые версии адреса их окна не знают и кладут касаниями); убрать сеть из кортежа — вернуть
-# её на касания без выпуска APK.
-API_CARTS: tuple[str, ...] = ("perekrestok", "pyaterochka", "dixy", "magnit", "metro", "samokat", "vprok")
+# Для этих сетей в телефоне работает адаптер запросов из cartapi.js.
+API_CARTS: tuple[str, ...] = ("perekrestok", "pyaterochka", "dixy", "magnit", "metro", "samokat")
 
 # С какой версии приложения адаптер сети в cartapi.js годен. Самокат из 1.28 брал витрину по точке
 # из кода и считал копейки сети рублями: до 1.29 сеть остаётся на касаниях. Версию приложение шлёт
-# в запросе наряда с 1.29, у прежних её там нет. Впрок: окно сети с запросами появилось в 1.62.
-API_SINCE: dict[str, tuple[int, ...]] = {"samokat": (1, 29), "vprok": (1, 62)}
+# в запросе наряда с 1.29, у прежних её там нет.
+API_SINCE: dict[str, tuple[int, ...]] = {"samokat": (1, 29)}
 
 # Корзина сети пуста — так пишут её страницы. Если приложение помнит, что клало сюда,
 # а сеть показывает пустую корзину, человек оформил заказ или очистил её сам.
@@ -327,6 +323,7 @@ def rules(store: str, app_version: str | None = None) -> dict:
     """Чем телефон отличает кнопку товара и с каким темпом жмёт — из серверных правил."""
     from app.shopbrowser import cart, signals
 
+    store = _store({"store": store})
     return {
         "add_name": signals.ADD_NAME,
         "plus_name": signals.PLUS_NAME,
@@ -597,7 +594,9 @@ def _check_pause_ms() -> int:
 # Наряды-близнецы. Приложение с 1.44 повторяет запрос наряда, не дождавшись ответа за 1,8 с (новое соединение
 # изредка открывается 3–17 с), и помечает оба запроса одним числом ask. Если медлит не дорога, а сервер,
 # повтор ждёт ответ первого: наряд не считается второй раз рядом с первым, и новый товар не ищется в сети
-# дважды. (база, сеть, ask) → [готово, ответ] наряда, который считается сейчас.
+# дважды. ask — время с запуска устройства, оно может совпасть у двух телефонов
+# в одном профиле. Объединяем только равные запросы в одной базе, включая состав,
+# номер корзины, попытку заказа и список товаров к удалению. Поля входа сняты в _device_call.
 _TWINS: dict[tuple, list] = {}
 TWIN_WAIT_SEC = 3.0                 # дольше повтор не ждёт: первый завис — считает сам
 
@@ -606,7 +605,8 @@ def plan(body: dict, shared: dict | None = None) -> dict:
     """Наряд для телефона (собирает _plan). Пока он считается, фоновый счёт ждёт: wait_for_plans."""
     began = time.monotonic()
     ask = body.get("ask")               # время работы телефона в мс: _count отбросил бы всё больше 1e9
-    key = (str(config.db_path()), str(body.get("store")), ask) if isinstance(ask, int) else None
+    key = ((str(config.db_path()), json.dumps(body, sort_keys=True, ensure_ascii=False, separators=(",", ":")))
+           if type(ask) is int else None)
     mine: list = [threading.Event(), None]
     joined = False
     with _PLANS_LOCK:
@@ -660,7 +660,7 @@ def _plan(body: dict, shared: dict | None = None) -> dict:
     built = cartplan.build(store, lines, force=True)
     rows = []
     by_sku: dict[str, dict] = {}
-    for line in built.lines[:cart.LINE_LIMIT]:
+    for line in built.lines:
         clicks, rounded = cart.pieces_of(line)
         row = line.as_dict()
         row.update(clicks=int(clicks), rounding=rounded)
@@ -670,7 +670,11 @@ def _plan(body: dict, shared: dict | None = None) -> dict:
         # бы число второй строки вместо суммы: замер на эмуляторе 18.10.2026, Алёнка 3 + 2.
         same = by_sku.get(sku_key) if sku_key else None
         if same is not None:
-            same["clicks"] += row["clicks"]
+            merged = same["clicks"] + row["clicks"]
+            same["clicks"] = min(merged, cart.QTY_LIMIT)
+            if merged > cart.QTY_LIMIT:
+                same["rounding"] = (f"Телефон добавляет до {cart.QTY_LIMIT} штук одного товара. "
+                                    "Остальные добавьте в магазине.")
             same["qty"] = round(float(same.get("qty") or 0) + float(row.get("qty") or 0), 3)
             if row.get("price") is not None:
                 same["price"] = round(float(same.get("price") or 0) + float(row["price"]), 2)
@@ -680,7 +684,14 @@ def _plan(body: dict, shared: dict | None = None) -> dict:
         if sku_key:
             by_sku[sku_key] = row
         rows.append(row)
+    # Ограничиваем число позиций после склейки, иначе дубли из конца
+    # корзины потеряются, даже если артикул уже вошёл в первые 60 строк.
+    skipped_names = [r["name"] for r in rows[cart.LINE_LIMIT:]]
+    rows = rows[:cart.LINE_LIMIT]
     note = built.note
+    if skipped_names:
+        note = (f"{note or ''} Телефон передаёт до {cart.LINE_LIMIT} позиций за раз. "
+                f"Добавьте остальные в магазине ({len(skipped_names)}).").strip()
     if not rows:
         # Пустой наряд должен сказать, ЧТО искали: в окне телефона это единственная
         # подсказка, почему класть нечего (замер владельца 17.10.2026 без неё не читался).
@@ -737,7 +748,7 @@ def _plan(body: dict, shared: dict | None = None) -> dict:
                 if getattr(line, "product_id", None) and line.product_id not in told
                 and _settled(db_path, store, line.product_id)
                 and not repo.confirmed_mapping(line.product_id, shop.id, real_only=True)]
-    res = {"ok": True, "store": store, "lines": rows, "unknown": list(built.unknown), "rest": rest,
+    res = {"ok": True, "store": store, "lines": rows, "unknown": [*built.unknown, *skipped_names], "rest": rest,
            "total": built.total, "note": note, "linked": found["linked"],
            "rules": rules(store, body.get("app_version")),
            # Позиции, которых сеть не знает: пусть их найдёт телефон поиском самой сети
@@ -779,13 +790,21 @@ def _plan(body: dict, shared: dict | None = None) -> dict:
             if sp and sp.get("url"):
                 item["url"] = sp["url"]
             res["drop"].append(item)
+    if not _report_basket_current(body) or not _report_order_current(body):
+        raise ValueError("Корзина изменилась. Обновите данные и повторите.")
+    full_stamp = _full_plan_stamp(picked, lines, body.get("basket_stamp"))
+    if not _report_basket_current(body) or not _report_order_current(body):
+        raise ValueError("Корзина изменилась. Обновите данные и повторите.")
+    if full_stamp:
+        res["stamp"] = full_stamp
+        res["basket_complete"] = True
     return res
 
 
 def plans(body: dict) -> dict:
     """Пакетный наряд сразу для нескольких сетей за один HTTP-запрос телефона.
 
-    Вместо 4–11 последовательных POST /api/device/cartplan при каждой правке корзины
+    Вместо нескольких последовательных POST /api/device/cartplan при каждой правке корзины
     телефон забирает все нужные наряды одним раундтрипом.
     """
     raw_stores = body.get("stores")
@@ -794,7 +813,8 @@ def plans(body: dict) -> dict:
 
     stores_clean: list[str] = []
     seen: set[str] = set()
-    for raw in raw_stores[:len(CHAINS)]:
+    # В пакете от старого телефона закрытая сеть может стоять до Монетки.
+    for raw in raw_stores[:len(CHAINS) + len(chains.INACTIVE)]:
         code = str(raw or "").strip().lower()
         if code in CHAINS and code not in seen:
             seen.add(code)
@@ -811,7 +831,7 @@ def plans(body: dict) -> dict:
     basket_id = None
     stamp = ""
     # Общий кэш на весь пакет сетей: корзина, товары и resolve в catalog.db читаются
-    # один раз на позицию вместо 4–11 повторных проходов по каждой сети.
+    # один раз на позицию вместо повторных проходов по каждой сети.
     shared: dict[str, Any] = {
         "baskets": None,
         "items_by_basket": {},
@@ -1185,6 +1205,51 @@ def _stamp(basket_id: int | None, custom_lines: list | None = None) -> str:
     return cartrun.stamp_of(basket_id) if basket_id is not None else ""
 
 
+def _full_plan_stamp(picked: dict, prepared_lines: list, expected: object) -> str | None:
+    """Подтвердить полную корзину только для неизменного снимка и без подмены строк."""
+    from decimal import Decimal, InvalidOperation
+    from app import cartrun
+
+    raw = picked.get("lines")
+    raw_basket = picked.get("basket")
+    if not isinstance(raw, list) or not raw or isinstance(raw_basket, bool):
+        return None
+    if not isinstance(expected, str) or not expected:
+        return None
+    try:
+        basket_id = int(raw_basket)
+        if basket_id <= 0:
+            return None
+
+        def by_id(rows):
+            result = {}
+            for row in rows:
+                get = row.get if isinstance(row, dict) else lambda key: getattr(row, key, None)
+                pid, unit, quantity = get("product_id"), get("unit"), get("qty")
+                if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0 or pid in result:
+                    return None
+                if unit not in ("pcs", "kg") or isinstance(quantity, bool):
+                    return None
+                amount = Decimal(str(quantity))
+                if not amount.is_finite() or amount <= 0:
+                    return None
+                result[pid] = (unit, amount)
+            return result or None
+
+        before = cartrun.stamp_of(basket_id)
+        if before != expected:
+            return None
+        requested = by_id(raw)
+        basket = by_id(repo.basket_items(basket_id))
+        prepared = by_id(prepared_lines)
+        if requested is None or requested != basket or prepared != basket:
+            return None
+        # Состав или адрес могли измениться, пока строился наряд.
+        return before if cartrun.stamp_of(basket_id) == before else None
+    except (ArithmeticError, InvalidOperation, TypeError, ValueError):
+        return None
+
+
 def _ask_later(product_ids: list[int], store: str) -> None:
     """Спросить живой поиск сети в фоне, не задерживая наряд.
 
@@ -1475,6 +1540,27 @@ def _call(value: str) -> str:
     return " ".join(parts)[:120]
 
 
+def _page_kind(kind: str, label: Any) -> str:
+    """Старые APK считали итогом любую строку, начинающуюся с «Сумма» или «Всего»."""
+    if kind != "total":
+        return kind
+    text = " ".join(_text(label, 80).lower().split())
+    part = re.match(r"^(?:(?:общая|итоговая) сумма|сумма|всего|итого?) (.+)", text)
+    if part:
+        tail = part[1]
+        if tail.startswith(("сборк", "сбора", "упаковк", "сервисн")):
+            return "service"
+        if tail.startswith("доставк"):
+            return "delivery"
+        if tail.startswith("товар"):
+            return "goods"
+        if tail.startswith(("скид", "выгод", "экономи", "промокод")):
+            return "discount"
+        if tail.startswith(("бонус", "балл")):
+            return "points"
+    return kind
+
+
 def _label(value: Any) -> str:
     """Подпись строки итога. С цифрами не храним: так выглядят адреса и номера."""
     text = _text(value, 30)
@@ -1526,8 +1612,19 @@ def _card_name(raw: Any) -> str:
 
 
 def accept_report(body: dict, device: str = "") -> dict:
+    if "order_run" in body:
+        from app import cartrun
+
+        with cartrun.checkout_lock(_count(body.get("basket"))):
+            return _accept_report(body, device)
+    return _accept_report(body, device)
+
+
+def _accept_report(body: dict, device: str = "") -> dict:
     """Принять отчёт телефона о собранной корзине и сохранить последний по сети."""
     store = _store(body)
+    if not _report_basket_current(body) or not _report_order_current(body):
+        return {"ok": True, "stale": True, "store": store}
     items = []
     for raw in (body.get("items") or [])[:ITEMS_LIMIT]:
         if not isinstance(raw, dict):
@@ -1544,7 +1641,7 @@ def accept_report(body: dict, device: str = "") -> dict:
             # единственная дорога для Пятёрочки и Самоката, куда сервер не пускают.
             "url": _text(raw.get("url"), 200),
             "ok": bool(raw.get("ok")),
-            # Цена, которую сеть показала за эту позицию. Для Перекрёстка, Vprok и Монетки
+            # Цена, которую сеть показала за эту позицию. Для Перекрёстка и Монетки
             # корзина человека — единственное место, где цена вообще видна: их обход
             # отдаёт только названия (в базе ноль цен на 194 тысячи строк).
             "price": _num(raw.get("price")),
@@ -1558,6 +1655,17 @@ def accept_report(body: dict, device: str = "") -> dict:
             # Путь телефон уже свернул ({id}); здесь сворачиваем ещё раз.
             "calls": [_call(c) for c in (raw.get("calls") or [])[:6] if isinstance(c, str)],
         }
+        # У касания times — сколько новых нажатий требовалось, put — сколько
+        # удалось. Запрос сети и kept сюда не подходят: у них часть уже могла
+        # лежать в корзине, а put учитывает только добавленное сейчас.
+        put, times = _num(raw.get("put")), _num(raw.get("times"))
+        if (item["ok"] and raw.get("how") in (None, "", "tap")
+                and put is not None and times is not None
+                and put.is_integer() and times.is_integer()
+                and 0 <= put < times):
+            item["ok"] = False
+            previous = item["why"]
+            item["why"] = f"положено {int(put)} из {int(times)}" + (f": {previous}" if previous else "")
         # Пометка строки с телефона: «нашёл по короткому запросу» — позиция нашлась
         # вторым, коротким запросом поиска сети. Храним рядом с остальными полями
         # пункта; пустое не пишем, чтобы отчёт не обрастал пустыми ключами.
@@ -1589,19 +1697,27 @@ def accept_report(body: dict, device: str = "") -> dict:
         items.append(item)
 
     page = []
+    generic_totals = []
     for raw in (body.get("page_totals") or [])[:PAGE_LIMIT]:
         if not isinstance(raw, dict) or raw.get("kind") not in KINDS:
             continue
         amount = _num(raw.get("amount"))
         if amount is None:
             continue
-        row = {"kind": raw["kind"], "label": _label(raw.get("label")), "amount": amount}
+        kind = _page_kind(raw["kind"], raw.get("label"))
+        row = {"kind": kind, "label": _label(raw.get("label")), "amount": amount}
         # «Товары на сумму 1 748,98 ₽ 1 561,4 ₽» у Магнита: первая сумма — до скидок
         # (замер владельца 17.10.2026). Берётся, только если она не меньше второй.
         base = _num(raw.get("base"))
         if base is not None and base >= amount:
             row["base"] = base
-        page.append(row)
+        if kind == "total" and re.match(r"^(сумма|всего)\s*[:·–—-]?\s*(?:\d|$)", _text(raw.get("label"), 80), re.I):
+            generic_totals.append(row)
+        else:
+            page.append(row)
+    # «Сумма» до начисления доставки не должна перекрывать строку «К оплате».
+    if not any(row["kind"] == "total" for row in page):
+        page.extend(generic_totals)
 
     found: dict[str, dict[str, float]] = {}
     raw_api = body.get("api_totals") if isinstance(body.get("api_totals"), dict) else {}
@@ -1623,9 +1739,14 @@ def accept_report(body: dict, device: str = "") -> dict:
 
     extra = []
     for raw in (body.get("extra") or [])[:ITEMS_LIMIT]:
-        if isinstance(raw, dict) and _text(raw.get("name"), 120):
-            extra.append({"name": _text(raw.get("name"), 120), "sku": _text(raw.get("sku"), 40),
-                          "more": _count(raw.get("more")) or 1})
+        if not isinstance(raw, dict):
+            continue
+        sku, more = _text(raw.get("sku"), 40), _count(raw.get("more"))
+        name = _text(raw.get("name"), 120) or sku
+        if not name and more:
+            name = "Неизвестный товар"
+        if name:
+            extra.append({"name": name, "sku": sku, "more": more or 1})
 
     report = {
         "store": store,
@@ -1650,7 +1771,13 @@ def accept_report(body: dict, device: str = "") -> dict:
         # Сколько из них сборка ждала наряд, мс (приложение 1.44): сервер это или дорога к нему.
         "plan_ms": _count(body.get("plan_ms")),
     }
+    if "basket_stamp" in body:
+        report["basket_stamp"] = _text(body.get("basket_stamp"), 40)
+    if "order_run" in body:
+        report["order_run"] = body["order_run"]
     trace = _trace(body.get("trace"))
+    if not _report_basket_current(report) or not _report_order_current(report):
+        return {"ok": True, "stale": True, "store": store}
     repo.set_setting(REPORT_KEY + store, json.dumps(report, ensure_ascii=False))
     if store == "dixy" and body.get("dixy_nids"):
         try:
@@ -1678,6 +1805,8 @@ def accept_report(body: dict, device: str = "") -> dict:
     except Exception:  # noqa: BLE001 — артикул товару — прибыль, а не условие приёма отчёта
         log.warning("%s: товар не связался с найденной карточкой", store, exc_info=True)
     _stock(report)
+    if not _report_basket_current(report) or not _report_order_current(report):
+        return {"ok": True, "stale": True, "store": store}
     try:
         _cart_prices(report)
     except Exception:  # noqa: BLE001
@@ -1715,7 +1844,7 @@ def accept_cards(body: dict) -> dict:
     CARDS_LIMIT за заход. Заглушки (model.placeholder_sku) и строки без названия
     отбрасываются: по ним в корзину сети ничего не положить. Название и марка у уже
     известной строки остаются сборщика (refresh.learn_device_rows), а ЦЕНА и НАЛИЧИЕ
-    из карточки обновляются и у знакомых строк: у Перекрёстка, Vprok и Монетки обход
+    из карточки обновляются и у знакомых строк: у Перекрёстка и Монетки обход
     отдаёт одни названия, и цена человека — единственная, что у них есть.
 
     Форма запроса: {store, cards: [{url, name, price, in_stock}], page?}.
@@ -1779,7 +1908,36 @@ def accept_cards(body: dict) -> dict:
             "sku_rule": bool(fromurl.RULES.get(store))}
 
 
+def _report_basket_current(body: dict) -> bool:
+    """Новый телефон присылает снимок общей корзины; старый работает как раньше."""
+    if "basket_stamp" not in body:
+        return True
+    from app import cartrun
+
+    return cartrun.basket_is_current(_count(body.get("basket")), _text(body.get("basket_stamp"), 40))
+
+
+def _report_order_current(body: dict) -> bool:
+    if "order_run" not in body:
+        return True
+    from app import cartrun
+
+    if "basket_stamp" not in body:
+        return False
+    return cartrun.checkout_is_current(_count(body.get("basket")), str(body.get("store") or ""),
+                                       body.get("order_run"))
+
+
 def progress(body: dict) -> dict:
+    if "order_run" in body:
+        from app import cartrun
+
+        with cartrun.checkout_lock(_count(body.get("basket"))):
+            return _progress(body)
+    return _progress(body)
+
+
+def _progress(body: dict) -> dict:
     """Ход сборки телефона в одной сети — в строку «Сборки корзин» (cartrun.progress).
 
     Телефон шлёт его, начиная сборку, на каждой позиции и когда сборка кончилась без
@@ -1790,12 +1948,31 @@ def progress(body: dict) -> dict:
     from app import cartrun
 
     store = _store(body)
-    row = cartrun.progress({
+    if not _report_basket_current(body):
+        return {"ok": True, "stale": True, "store": store}
+    if "order_run" in body:
+        run = body["order_run"]
+        if isinstance(run, dict) and run.get("initial") is True:
+            valid = cartrun.checkout_register(_count(body.get("basket")),
+                                              _text(body.get("basket_stamp"), 40), store, run)
+        else:
+            valid = _report_order_current(body)
+        if not valid:
+            return {"ok": True, "stale": True, "store": store}
+    fields = {
         "store": store, "basket": body.get("basket"), "stamp": _text(body.get("stamp"), 40),
         "planned": _count(body.get("planned")) or 0, "at": _count(body.get("at")) or 0,
         "now": _text(body.get("now"), 160), "state": _text(body.get("state"), 10),
         "note": _text(body.get("note"), 400),
-    }, by=cartrun.DEVICE)
+    }
+    if "basket_stamp" in body:
+        fields["basket_stamp"] = _text(body.get("basket_stamp"), 40)
+    if "order_run" in body:
+        fields["order_run"] = body["order_run"]
+    try:
+        row = cartrun.progress(fields, by=cartrun.DEVICE)
+    except cartrun.StaleBasket:
+        return {"ok": True, "stale": True, "store": store}
     # Телефон может завершить попытку до отчёта. Следующая правка перезапишет строку cartrun.
     phase = _text(body.get("phase"), 24)
     if (store == "pyaterochka" and body.get("state") in ("failed", "address", "refused", "login")
@@ -2068,7 +2245,7 @@ def _stock(report: dict) -> None:
     """Наличие и цены из корзины сети — в единую базу (решение владельца 18.10.2026).
 
     Для Пятёрочки и Самоката корзина человека — единственный источник наличия,
-    для Перекрёстка, Vprok и Монетки — ещё и единственный источник цены: сервер к ним
+    для Перекрёстка и Монетки — ещё и единственный источник цены: сервер к ним
     не пробивается либо получает только названия (замеры 18–19.10.2026).
     """
     from app.catalog import refresh
@@ -2255,6 +2432,10 @@ def _to_row(report: dict) -> None:
             reply["basket"] = report["basket"]
         if report.get("stamp"):
             reply["stamp"] = report["stamp"]
+        if "basket_stamp" in report:
+            reply["basket_stamp"] = report["basket_stamp"]
+        if "order_run" in report:
+            reply["order_run"] = report["order_run"]
         cartrun.accept(reply, by=cartrun.DEVICE)
     except Exception:  # noqa: BLE001
         log.warning("%s: строка «Сборки корзин» не обновилась отчётом телефона",

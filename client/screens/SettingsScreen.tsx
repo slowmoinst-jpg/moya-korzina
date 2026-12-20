@@ -1,5 +1,8 @@
+import { connected } from '../utils/checkout';
+import { SEED_STORES } from '../localSeed';
 import { loadBasketLayout, saveBasketLayout, type BasketLayout } from '../storage';
 import { getFnsStatus } from '../api';
+import { isAvailableStore } from '../../src/shared/storeAvailability';
 import React, { useEffect, useState } from 'react';
 import {
   cheques,
@@ -23,7 +26,6 @@ const STORE_LOGIN_URLS: Record<string, string> = {
   metro: 'https://online.metro-cc.ru/',
   perekrestok: 'https://www.perekrestok.ru/',
   fixprice: 'https://fix-price.com/',
-  vprok: 'https://www.vprok.ru/',
   monetka: 'https://monetka.ru/',
 };
 
@@ -69,7 +71,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   const [layout, setLayout] = useState(loadBasketLayout);
   const updateLayout = (next: BasketLayout) => { setLayout(next); saveBasketLayout(next); };
   const [authStoreCode, setAuthStoreCode] = useState<string | null>(null);
-  const [storeSessionInput, setStoreSessionInput] = useState('');
+  const [loginFailed, setLoginFailed] = useState(false);
   const [perkLabel, setPerkLabel] = useState('');
   const [perkPct, setPerkPct] = useState('');
   const [perkRub, setPerkRub] = useState('');
@@ -84,23 +86,26 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
     setPerkLabel(existing?.promo_label || quote?.promo_label || '');
     setPerkPct(existing?.promo_percent ? String(existing.promo_percent) : '');
     setPerkRub(existing?.promo_rub ? String(existing.promo_rub) : '');
-    const bal = existing?.bonus_balance || quote?.bonus_balance || 0;
+    const bal = existing?.bonus_balance ?? quote?.bonus_balance ?? 0;
     setPerkBonus(bal > 0 ? String(bal) : '');
     setPerkBonusMaxPct(String(existing?.bonus_max_pct ?? 30));
   };
 
   useEffect(() => {
     if (initialAuthStore) {
-      if (isAndroidApp && !ws.connections[initialAuthStore]?.connected) {
-        KorzinaBridge.login(initialAuthStore);
-      } else {
+      if (!isAvailableStore(initialAuthStore)) {
+        onClearInitialAuthStore?.();
+        return;
+      }
+      const needsLogin = !ws.isDemo && isAndroidApp && !ws.connections[initialAuthStore]?.connected;
+      if (!needsLogin || !KorzinaBridge.login(initialAuthStore)) {
+        setLoginFailed(needsLogin);
         setAuthStoreCode(initialAuthStore);
-        setStoreSessionInput('');
         populatePerkForm(initialAuthStore);
       }
       onClearInitialAuthStore?.();
     }
-  }, [initialAuthStore, onClearInitialAuthStore, isAndroidApp]);
+  }, [initialAuthStore, onClearInitialAuthStore, isAndroidApp, ws.isDemo]);
 
   const [showAddOffer, setShowAddOffer] = useState(false);
   const [offerBank, setOfferBank] = useState('Т-Банк');
@@ -184,14 +189,15 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
       setLoginError('Для входа откройте настройки в приложении на Android.');
   };
 
-  const storeByCode = new Map(ws.stores.map((s) => [s.code, s]));
+  const storeByCode = new Map([...SEED_STORES, ...ws.stores].map((s) => [s.code, s]));
   const storeById = new Map(ws.stores.map((s) => [s.id, s]));
+  const visibleOffers = ws.offers.filter((offer) => storeById.has(offer.store_id));
   const cardById = new Map(ws.cards.map((c) => [c.id, c]));
 
   const connectedCodes: string[] = [];
   const waitingCodes: string[] = [];
   for (const code of PHONE_CHAINS) {
-    if (ws.connections[code]?.connected) connectedCodes.push(code);
+    if (connected(ws.connections[code])) connectedCodes.push(code);
     else waitingCodes.push(code);
   }
 
@@ -199,47 +205,47 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   const connectedCount = connectedCodes.length;
   const progressPct = Math.round((connectedCount / totalChains) * 100);
 
-  const openStoreModal = (code: string) => {
+  const openStoreModal = (code: string, failed = false) => {
+    setLoginFailed(failed);
     setAuthStoreCode(code);
-    setStoreSessionInput('');
     populatePerkForm(code);
   };
 
   const handleStoreTap = (code: string, isConnected: boolean) => {
-    if (!isConnected && isAndroidApp) {
-      // Native Android APK: open real store login directly inside WebView — no cookie modal!
-      KorzinaBridge.login(code);
-      return;
-    }
-    openStoreModal(code);
+    const needsLogin = !ws.isDemo && !isConnected && isAndroidApp;
+    if (needsLogin && KorzinaBridge.login(code)) return;
+    openStoreModal(code, needsLogin);
   };
 
   const closeStoreModal = () => {
     setAuthStoreCode(null);
-    setStoreSessionInput('');
   };
 
-  const handleSaveStoreModal = (connectNow: boolean) => {
-    if (!authStoreCode) return;
+  const perkValues = [perkPct, perkRub, perkBonus, perkBonusMaxPct].map((s) => Number(s.replace(',', '.')));
+  const perkError = perkValues.some((n) => !Number.isFinite(n) || n < 0)
+    ? 'Укажите скидку и бонусы не ниже нуля.'
+    : perkValues[0] > 90 ? 'Скидка не может превышать 90 %.'
+    : perkValues[3] > 100 ? 'Списать можно не больше 100 % суммы.'
+    : null;
+
+  const handleSaveStoreModal = () => {
+    if (!authStoreCode || perkError) return;
     onUpdateStorePerk(authStoreCode, {
       store_code: authStoreCode,
       promo_label: perkLabel.trim() || null,
-      promo_percent: Number(perkPct.replace(',', '.')) || 0,
-      promo_rub: Number(perkRub.replace(',', '.')) || 0,
-      bonus_balance: Number(perkBonus.replace(',', '.')) || 0,
-      bonus_max_pct: Number(perkBonusMaxPct.replace(',', '.')) || 30,
+      promo_percent: perkValues[0],
+      promo_rub: perkValues[1],
+      bonus_balance: perkValues[2],
+      bonus_max_pct: perkBonusMaxPct.trim() ? perkValues[3] : 30,
     });
-    if (connectNow && !ws.connections[authStoreCode]?.connected) {
-      const hasSession = isAndroidApp || storeSessionInput.trim().length > 0;
-      onToggleStore(authStoreCode, true, hasSession ? 'session' : 'manual');
-    }
     closeStoreModal();
   };
 
   const handleAddOfferSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    const percent = Math.max(0.5, Math.min(50, Number(offerPct.replace(',', '.')) || 5));
-    const capRub = Math.max(0, Number(offerCap.replace(',', '.')) || 3000);
+    const percent = Number(offerPct.replace(',', '.'));
+    const capRub = Number(offerCap.replace(',', '.'));
+    if (!Number.isFinite(percent) || percent < 0.5 || percent > 50 || !Number.isFinite(capRub) || capRub <= 0) return;
     onAddOffer({
       bank: offerBank.trim() || 'Банк',
       cardName: offerCard.trim() || 'Карта',
@@ -292,28 +298,30 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
 
         {ws.isDemo && (
           <div className="note spa-demo-note">
-            Вы в демо-режиме: все правки работают мгновенно прямо в браузере, но не отправляются на сервер. Войдите по своему номеру, чтобы синхронизировать корзину между устройствами.
+            Вы в демо-режиме. Изменения останутся в примере на этом устройстве. Чтобы собрать свою корзину, войдите по номеру телефона.
           </div>
         )}
 
         <section className="sec">
           <div className="sh">
             <h2>Магазины</h2>
-            <span className="cnt">{connectedCount} из {totalChains}</span>
           </div>
 
           <div className="card sum">
             <div className="sum-h">
               <div>
-                <div className="n">{connectedCount} из {totalChains}</div>
+                <div className="n">
+                  {ws.isDemo ? 'В примере' : 'Подключено'} <span>{connectedCount} из {totalChains}</span>
+                </div>
                 <div className="sub">
-                  {isAndroidApp
-                    ? 'Нажмите на сеть, чтобы войти прямо в приложении — сессия сохранится на телефоне, и корзины будут собираться в фоне'
-                    : 'Все 11 сетей участвуют в сравнении. Нажмите на магазин, чтобы задать спецпредложения, бонусы или статус входа'}
+                  {ws.isDemo ? 'Откройте магазин, чтобы попробовать скидки и бонусы на примере.'
+                    : isAndroidApp
+                      ? 'Выберите магазин и войдите в свой аккаунт. Приложение сможет собрать корзину, пока вы меняете список.'
+                      : 'Выберите магазин, чтобы указать скидки и бонусы. Подключить аккаунт можно в приложении на Android.'}
                 </div>
               </div>
             </div>
-            <div className="bar" role="progressbar" aria-valuenow={progressPct} aria-valuemin={0} aria-valuemax={100}>
+            <div className="bar" role="progressbar" aria-label="Подключённые магазины" aria-valuenow={progressPct} aria-valuemin={0} aria-valuemax={100}>
               <i style={{ width: `${progressPct}%` }} />
             </div>
           </div>
@@ -344,11 +352,11 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                     <div className="who">
                       <div className="nm">{st?.name || code}</div>
                       <div className="sub">
-                        {isCollecting ? (
-                          'Проверяем цены и наличие в фоне…'
-                        ) : quote?.status === 'ready' ? (
+                        {ws.isDemo ? 'Скидки и бонусы' : isCollecting ? (
+                          'Проверяем цены и наличие…'
+                        ) : quote?.status === 'ready' && !!ws.basketStamp && quote.stamp === ws.basketStamp ? (
                           <>
-                            Живая корзина: {quote.available_count}/{quote.total_count}
+                            Доступно {quote.available_count} из {quote.total_count}
                             {quote.delivery_fee !== null && (
                               <> · доставка {quote.delivery_fee > 0 ? rub(quote.delivery_fee) : '0 ₽'}</>
                             )}
@@ -406,7 +414,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                     <div className="who">
                       <div className="nm">{st?.name || code}</div>
                       <div className="sub">
-                        {isAndroidApp
+                        {ws.isDemo ? 'Скидки и бонусы' : isAndroidApp
                           ? 'Войти в приложении'
                           : bonusVal > 0
                             ? `Бонусы ${Math.round(bonusVal)} ₽`
@@ -471,7 +479,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                   <span>Кэшбэк, %</span>
                   <input
                     type="number"
-                    step="0.5"
+                    step="0.01"
                     min="0.5"
                     max="50"
                     value={offerPct}
@@ -483,26 +491,30 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                   <span>Лимит, ₽/мес</span>
                   <input
                     type="number"
-                    step="100"
-                    min="0"
+                    step="0.01"
+                    min="0.01"
+                    required
                     value={offerCap}
                     onChange={(e) => setOfferCap(e.target.value)}
                   />
                 </label>
               </div>
-              <button type="submit" className="bt sm spa-lime-btn">
+              {(!offerCap || Number(offerCap) <= 0) && (
+                <p className="note warn" role="alert">Укажите лимит больше нуля. Если кэшбэк закончился, выключите предложение.</p>
+              )}
+              <button type="submit" className="bt sm spa-lime-btn" disabled={!offerCap || Number(offerCap) <= 0}>
                 Сохранить предложение
               </button>
             </form>
           )}
 
           <div className="card list-c">
-            {ws.offers.length === 0 ? (
+            {visibleOffers.length === 0 ? (
               <div className="spa-search-empty">
-                Добавьте повышенный кэшбэк по вашим картам — алгоритм сразу учтёт его в рейтинге магазинов.
+                Укажите кэшбэк и лимит карты. В расчёте появятся сумма к оплате и ожидаемый возврат.
               </div>
             ) : (
-              ws.offers.map((o) => {
+              visibleOffers.map((o) => {
                 const st = storeById.get(o.store_id);
                 const card = cardById.get(o.card_id);
                 return (
@@ -520,6 +532,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                     <button
                       type="button"
                       className={`bt sm${o.activated ? ' spa-lime-btn' : ''}`}
+                      aria-pressed={o.activated}
                       onClick={() => onToggleOffer(o.id)}
                     >
                       {o.activated ? 'Активен' : 'Выкл'}
@@ -632,9 +645,12 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                 <div>
                   <h3>{authStore?.name || authStoreCode}</h3>
                   <small>
-                    {ws.connections[authStoreCode]?.connected
-                      ? 'Аккаунт подключён · сбор корзин и цен'
-                      : 'Вход, спецпредложения и бонусы сети'}
+                    {ws.isDemo ? 'Демо · скидки и бонусы'
+                      : ws.connections[authStoreCode]?.connected
+                        ? ws.connections[authStoreCode]?.mode === 'manual'
+                          ? 'Вход пока не подтверждён'
+                          : 'Аккаунт подключён'
+                        : 'Вход, скидки и бонусы'}
                   </small>
                 </div>
               </div>
@@ -649,17 +665,26 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
             </div>
 
             <div className="spa-modal-body">
-              {isAndroidApp ? (
+              {ws.isDemo ? (
                 <div className="spa-store-auth-box">
                   <p className="spa-modal-desc">
-                    Сессия хранится на вашем телефоне. После входа приложение само собирает корзину в фоне при каждом изменении, проверяет наличие по адресу, доставку, скидки и бонусы.
+                    В демо вход в магазины недоступен. Войдите по своему номеру, чтобы подключить магазин.
                   </p>
+                </div>
+              ) : isAndroidApp ? (
+                <div className="spa-store-auth-box">
+                  <p className="spa-modal-desc">
+                    Вход сохраняется на телефоне. Когда вы меняете список, приложение проверяет цены и наличие по вашему адресу и собирает корзину.
+                  </p>
+                  {loginFailed && (
+                    <div className="note warn" role="alert">Не удалось открыть вход в магазин. Повторите попытку или выберите другой магазин.</div>
+                  )}
                   <button
                     type="button"
                     className="cta"
                     onClick={() => {
-                      KorzinaBridge.login(authStoreCode);
-                      closeStoreModal();
+                      if (KorzinaBridge.login(authStoreCode)) closeStoreModal();
+                      else setLoginFailed(true);
                     }}
                   >
                     <span>
@@ -673,7 +698,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               ) : (
                 <div className="spa-store-auth-box">
                   <p className="spa-modal-desc">
-                    На телефоне (в Android-приложении) вход в {authStore?.name || authStoreCode} проходит напрямую в один клик, а сессия хранится в защищённом хранилище для фоновой сборки корзин. В браузерной версии вы можете сразу настроить спецпредложения и бонусы сети ниже.
+                    Чтобы подключить магазин, откройте его в приложении на Android и войдите в свой аккаунт. Здесь можно указать скидки и бонусы для расчёта.
                   </p>
                   <a
                     href={authStoreLoginUrl}
@@ -693,7 +718,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                   <span>Акция или промокод магазина</span>
                   <input
                     type="text"
-                    placeholder="Например: Любимый продукт или промокод −15%"
+                    placeholder="Например, скидка 15 %"
                     value={perkLabel}
                     onChange={(e) => setPerkLabel(e.target.value)}
                   />
@@ -705,7 +730,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                       type="number"
                       min="0"
                       max="90"
-                      step="1"
+                      step="0.01"
                       placeholder="0"
                       value={perkPct}
                       onChange={(e) => setPerkPct(e.target.value)}
@@ -716,7 +741,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                     <input
                       type="number"
                       min="0"
-                      step="10"
+                      step="0.01"
                       placeholder="0"
                       value={perkRub}
                       onChange={(e) => setPerkRub(e.target.value)}
@@ -727,7 +752,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                     <input
                       type="number"
                       min="0"
-                      step="10"
+                      step="0.01"
                       placeholder="0"
                       value={perkBonus}
                       onChange={(e) => setPerkBonus(e.target.value)}
@@ -737,9 +762,10 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                     <span>Списание бонусов, %</span>
                     <input
                       type="number"
-                      min="1"
+                      min="0"
                       max="100"
-                      step="5"
+                      step="0.01"
+                      placeholder="30"
                       value={perkBonusMaxPct}
                       onChange={(e) => setPerkBonusMaxPct(e.target.value)}
                     />
@@ -747,22 +773,9 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                 </div>
               </div>
 
-              {!isAndroidApp && (
-                <details className="spa-details">
-                  <summary>Дополнительно: передать токен сессии вручную</summary>
-                  <label className="spa-field spa-mt">
-                    <textarea
-                      rows={2}
-                      placeholder="Необязательно — для отладки на компьютере"
-                      value={storeSessionInput}
-                      onChange={(e) => setStoreSessionInput(e.target.value)}
-                    />
-                  </label>
-                </details>
-              )}
-
+              {perkError && <div className="note warn" role="alert">{perkError}</div>}
               <div className="spa-modal-actions">
-                {ws.connections[authStoreCode]?.connected ? (
+                {!ws.isDemo && ws.connections[authStoreCode]?.connected ? (
                   <button
                     type="button"
                     className="bt danger"
@@ -781,11 +794,10 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                 <button
                   type="button"
                   className="bt lime"
-                  onClick={() => handleSaveStoreModal(!ws.connections[authStoreCode]?.connected)}
+                  disabled={!!perkError}
+                  onClick={handleSaveStoreModal}
                 >
-                  {ws.connections[authStoreCode]?.connected
-                    ? 'Сохранить'
-                    : 'Сохранить и включить'}
+                  Сохранить
                 </button>
               </div>
             </div>

@@ -1,4 +1,5 @@
 import type { Product, PurchaseRow, StoreProductPrice } from '../types.js';
+import { searchPrice } from './searchPrice.js';
 
 type SearchRow = {
   product: Product;
@@ -47,13 +48,13 @@ export function rankProducts<T extends SearchRow>(rows: T[], purchased: Set<numb
   const ranked = rows.map(row => {
     const offers = store ? [row.prices[store]].filter(Boolean) : Object.values(row.prices);
     const available = row.available ?? offers.some(offer => offer.in_stock);
-    const prices = offers.filter(offer => offer.price > 0 && (!available || offer.in_stock));
+    const prices = offers.filter(offer => searchPrice(offer) && (!available || offer.in_stock));
     return {
       row,
       available,
       bought: row.product.previouslyBought || purchased.has(row.product.id),
       rel: query ? relevanceTier(query, row.product.name) : 0,
-      price: Math.min(...prices.map(offer => offer.price)),
+      price: Math.min(...prices.map(offer => searchPrice(offer)!.value)),
     };
   });
   ranked.sort((a, b) =>

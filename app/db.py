@@ -227,15 +227,8 @@ SEED_STORES: list[tuple] = [
     # здесь — только для новой базы; на живой они правятся в справочнике магазинов
     # (таблица stores), и init_db их НЕ перезаписывает (см. ниже).
     ("fixprice", "FixPrice", 199.0, 2500.0, 500.0, "stub"),
-    # Впрок и Монетка заведены 25.10.2026 тем же путём, что FixPrice: обе сети уже были
-    # в приложении (этап 5) и в обходе каталога (app/catalog/crawlers/vprok.py,
-    # monetka.py), а справочник магазинов их не знал — на телефоне они не показывались.
-    # Коннекторов нет: каталог приходит обходом карты сайта, цену приносит телефон,
-    # поэтому stub. ПОРОГИ — ПРО ДОСТАВКУ И МИНИМАЛЬНЫЙ ЗАКАЗ, и они НЕ ЗАМЕРЕНЫ у этих
-    # сетей: Впрок взят как Перекрёсток (одна группа), Монетка — как FixPrice. Это
-    # отправная точка, а не цифры сетей; на живой базе они правятся в справочнике
-    # магазинов, и init_db их НЕ перезаписывает.
-    ("vprok", "Впрок", 199.0, 3000.0, 800.0, "stub"),
+    # Каталог Монетки приходит обходом карты сайта, цену приносит телефон.
+    # Начальные пороги взяты как у FixPrice, на живой базе их меняют в справочнике.
     ("monetka", "Монетка", 199.0, 2500.0, 500.0, "stub"),
 ]
 
@@ -602,11 +595,18 @@ def init_db(conn: sqlite3.Connection | None = None) -> None:
         # справочнике, а существующая строка остаётся такой, какой её оставили. Так
         # 21.10.2026 доехал FixPrice — без миграции по PRAGMA user_version и без
         # правки уже настроенных записей.
+        # На чистом телефоне Монетка имеет id 11, id 10 принадлежал Впроку.
+        # Не переносим на неё кэшбэк старых клиентов. Чужие id при обновлении не меняем.
         for row in SEED_STORES:
+            seed_id = None
+            if row[0] == "monetka" and not conn.execute(
+                "SELECT 1 FROM stores WHERE id=11 OR code='monetka'"
+            ).fetchone():
+                seed_id = 11
             conn.execute(
-                "INSERT INTO stores (code, name, delivery_fee, free_delivery_from, min_order, connector_type)"
-                " VALUES (?,?,?,?,?,?) ON CONFLICT(code) DO NOTHING",
-                row,
+                "INSERT INTO stores (id, code, name, delivery_fee, free_delivery_from, min_order, connector_type)"
+                " VALUES (?,?,?,?,?,?,?) ON CONFLICT(code) DO NOTHING",
+                (seed_id, *row),
             )
         conn.commit()
     finally:

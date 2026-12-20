@@ -7,14 +7,16 @@ import {
   wholeText,
 } from '../../src/shared/format';
 import { purchasedProducts } from '../../src/shared/searchRank';
-import type { Variant } from '../../src/types';
-import type { BasketItemView } from '../engine';
+import { searchPrice } from '../../src/shared/searchPrice';
+import type { StoreProductPrice, Variant } from '../../src/types';
+import { usablePrice, type BasketItemView } from '../engine';
 import type {
   HabitItem,
   SearchResultItem,
   WorkspaceSnapshot,
 } from '../types';
 import { pluralGoods } from '../utils/unifiedBasket';
+import { linePrice } from '../utils/linePrice';
 import { Icon, MoneyExact, MoneyWhole, ProductPic } from './Icons';
 import { SearchPic } from './SearchPic';
 
@@ -98,10 +100,10 @@ export const SearchOverlaySheet: React.FC<SearchOverlaySheetProps> = ({
       : connectedStoreCodes.length > 0
         ? connectedStoreCodes
         : null;
-    const matchAllowed = (prices: Record<string, { in_stock: boolean; price: number }>) =>
+    const matchAllowed = (prices: Record<string, StoreProductPrice>) =>
       allowedCodes
-        ? allowedCodes.some((code) => Boolean(prices[code]?.in_stock && prices[code].price > 0))
-        : Object.values(prices).some((p) => p.in_stock && p.price > 0);
+        ? allowedCodes.some((code) => Boolean(prices[code]?.in_stock && searchPrice(prices[code])))
+        : Object.values(prices).some((p) => p.in_stock && searchPrice(p));
 
     // First include habits not yet in basket
     for (const h of habits) {
@@ -115,7 +117,7 @@ export const SearchOverlaySheet: React.FC<SearchOverlaySheetProps> = ({
         product: prod,
         prices,
         chainsCount: Object.values(prices).filter(
-          (p) => p.in_stock && p.price > 0 && (!allowedCodes || allowedCodes.includes(p.store_code))
+          (p) => p.in_stock && searchPrice(p) && (!allowedCodes || allowedCodes.includes(p.store_code))
         ).length,
         small: h.why,
       });
@@ -124,29 +126,20 @@ export const SearchOverlaySheet: React.FC<SearchOverlaySheetProps> = ({
 
     // Fill from catalog available in target/connected stores (or all stores if none connected)
     if (list.length < 8) {
-      const fillFrom = (strictStore: boolean) => {
-        for (const prod of ws.products) {
-          if (prod.active === false || inBasketMap.has(prod.id) || seen.has(prod.id)) continue;
-          const prices = ws.prices[String(prod.id)] || {};
-          const hasOffer = strictStore
-            ? matchAllowed(prices)
-            : Object.values(prices).some((p) => p.in_stock && p.price > 0);
-          if (!hasOffer) continue;
-          seen.add(prod.id);
-          list.push({
-            product: prod,
-            prices,
-            chainsCount: Object.values(prices).filter(
-              (p) => p.in_stock && p.price > 0 && (!strictStore || !allowedCodes || allowedCodes.includes(p.store_code))
-            ).length,
-            small: prod.weight_g ? `${Math.round(prod.weight_g)} г` : prod.unit === 'kg' ? 'на вес' : 'шт',
-          });
-          if (list.length >= 8) break;
-        }
-      };
-      fillFrom(true);
-      if (list.length < 4 && !connectedStoreCodes.length && targetStoreCode) {
-        fillFrom(false);
+      for (const prod of ws.products) {
+        if (prod.active === false || inBasketMap.has(prod.id) || seen.has(prod.id)) continue;
+        const prices = ws.prices[String(prod.id)] || {};
+        if (!matchAllowed(prices)) continue;
+        seen.add(prod.id);
+        list.push({
+          product: prod,
+          prices,
+          chainsCount: Object.values(prices).filter(
+            (p) => p.in_stock && searchPrice(p) && (!allowedCodes || allowedCodes.includes(p.store_code))
+          ).length,
+          small: prod.weight_g ? `${Math.round(prod.weight_g)} г` : prod.unit === 'kg' ? 'на вес' : 'шт',
+        });
+        if (list.length >= 8) break;
       }
     }
 
@@ -224,7 +217,7 @@ export const SearchOverlaySheet: React.FC<SearchOverlaySheetProps> = ({
           )}
 
           {trimmed.length >= 2 ? (
-            searching && results.length === 0 ? (
+            searchError && results.length === 0 ? null : searching && results.length === 0 ? (
               <div className="ub-search-empty">Ищем в каталоге…</div>
             ) : results.length === 0 ? (
               <div className="ub-search-empty">
@@ -249,16 +242,19 @@ export const SearchOverlaySheet: React.FC<SearchOverlaySheetProps> = ({
                 const offers = Object.values(res.prices)
                   .filter(
                     (p) =>
-                      p.in_stock &&
-                      p.price > 0 &&
+                      p.in_stock && usablePrice(ws, p) &&
+                      searchPrice(p) &&
                       (!replacing || scopeStoreCodes.includes(p.store_code))
                   )
-                  .sort((a, b) => a.price - b.price);
+                  .sort((a, b) => (linePrice(res.product, 1, a, a.store_code)?.value ?? searchPrice(a)!.value) -
+                    (linePrice(res.product, 1, b, b.store_code)?.value ?? searchPrice(b)!.value));
                 const preferredStoreOffer =
-                  !replacing && targetStoreCode && res.prices[targetStoreCode]?.in_stock
+                  !replacing && targetStoreCode && res.prices[targetStoreCode]?.in_stock &&
+                    usablePrice(ws, res.prices[targetStoreCode]) && searchPrice(res.prices[targetStoreCode])
                     ? res.prices[targetStoreCode]
                     : undefined;
                 const bestOffer = preferredStoreOffer || offers[0];
+                const bestPrice = searchPrice(bestOffer);
                 const trustTag =
                   res.trustLabel ||
                   (res.product.previouslyBought || boughtIds.has(res.product.id)
@@ -274,12 +270,15 @@ export const SearchOverlaySheet: React.FC<SearchOverlaySheetProps> = ({
                         {res.product.title || res.product.name}
                       </div>
                       <div className="ub-search-res-sub">
-                        {bestOffer && (
+                        {bestPrice && (
                           <span className="ub-row-price num">
                             {!replacing && !preferredStoreOffer && offers.length > 1 ? 'от ' : ''}
-                            <MoneyWhole value={bestOffer.price} />
+                            <MoneyWhole value={bestPrice.value} />{bestPrice.perKg ? ' /кг' :
+                              res.product.unit === 'kg' && bestOffer?.weight_g ? ` /уп. ${num(bestOffer.weight_g)} г` : ''}
                           </span>
                         )}
+                        {!bestPrice && <span className="ub-price-unknown">Нет цены</span>}
+                        {trustTag && !!res.product.weight_g && <span>{num(res.product.weight_g)} г</span>}
                         {trustTag && <span className="ub-trust-tag">{trustTag}</span>}
                         {!trustTag && res.small && <span>{res.small}</span>}
                         {replacing && bestOffer && (
@@ -311,7 +310,7 @@ export const SearchOverlaySheet: React.FC<SearchOverlaySheetProps> = ({
                             className="i ub-i-xs"
                           />
                         </button>
-                        <span className="num">{num(qty)}</span>
+                        <span className="num">{num(qty)}{res.product.unit === 'kg' ? ' кг' : ''}</span>
                         <button
                           type="button"
                           aria-label="Увеличить"
@@ -343,11 +342,13 @@ export const SearchOverlaySheet: React.FC<SearchOverlaySheetProps> = ({
                   </div>
                   {quickSuggestions.map((res) => {
                     const offer =
-                      (targetStoreCode && res.prices[targetStoreCode]?.in_stock
+                      (targetStoreCode && res.prices[targetStoreCode]?.in_stock && searchPrice(res.prices[targetStoreCode])
                         ? res.prices[targetStoreCode]
                         : Object.values(res.prices)
-                            .filter((p) => p.in_stock && p.price > 0)
-                            .sort((a, b) => a.price - b.price)[0]) || null;
+                            .filter((p) => p.in_stock && searchPrice(p))
+                            .sort((a, b) => (linePrice(res.product, 1, a, a.store_code)?.value ?? searchPrice(a)!.value) -
+                              (linePrice(res.product, 1, b, b.store_code)?.value ?? searchPrice(b)!.value))[0]) || null;
+                    const shownPrice = searchPrice(offer);
                     return (
                       <button
                         key={res.product.id}
@@ -369,9 +370,10 @@ export const SearchOverlaySheet: React.FC<SearchOverlaySheetProps> = ({
                             {res.product.title || res.product.name}
                           </div>
                           <div className="ub-search-res-sub">
-                            {offer && (
+                            {shownPrice && (
                               <span className="ub-row-price num">
-                                <MoneyWhole value={offer.price} />
+                                <MoneyWhole value={shownPrice.value} />{shownPrice.perKg ? ' /кг' :
+                                  res.product.unit === 'kg' && offer?.weight_g ? ` /уп. ${num(offer.weight_g)} г` : ''}
                               </span>
                             )}
                             {res.small && <span>{res.small}</span>}
@@ -427,6 +429,7 @@ export const ReceiptBottomSheet: React.FC<ReceiptBottomSheetProps> = ({
   const totalBonusAvail = variant.stores.reduce((s, b) => s + (b.bonus_available || 0), 0);
   const totalCashback = variant.stores.reduce((s, b) => s + (b.discount || 0), 0);
   const liveCount = variant.stores.filter((b) => b.live_verified).length;
+  const networkTotal = variant.stores.length === 1 ? variant.stores[0].network_total : null;
 
   return (
     <div className="ub-sheet-backdrop" onClick={onClose}>
@@ -442,7 +445,7 @@ export const ReceiptBottomSheet: React.FC<ReceiptBottomSheetProps> = ({
           <div className="ub-sheet-head-txt">
             <div className="ub-sheet-title">Расчёт · {variant.title}</div>
             <div className="ub-sheet-sub">
-              {liveCount > 0 ? '✓ Живые цены из корзин' : 'Пересчитано'} · {when}
+              {liveCount > 0 ? '✓ Итог из корзины магазина' : 'Пересчитано'} · {when}
               {address ? ` · ${address}` : ''}
             </div>
           </div>
@@ -457,10 +460,33 @@ export const ReceiptBottomSheet: React.FC<ReceiptBottomSheetProps> = ({
         </div>
 
         <div className="ub-receipt">
+          {networkTotal != null ? (
+            <>
+              <div className="ub-rc-row">
+                <span>К оплате в магазине</span>
+                <span className="num"><MoneyExact value={networkTotal} /></span>
+              </div>
+              {totalDelivery > 0 && (
+                <div className="ub-rc-row">
+                  <span>В том числе доставка</span>
+                  <span className="num"><MoneyExact value={totalDelivery} /></span>
+                </div>
+              )}
+              {totalService > 0 && (
+                <div className="ub-rc-row">
+                  <span>В том числе сборы</span>
+                  <span className="num"><MoneyExact value={totalService} /></span>
+                </div>
+              )}
+            </>
+          ) : (<>
           {variant.stores.map((sb) => (
             <div key={sb.store_code} className="ub-rc-row">
               <span>
                 {sb.store_name} ({pluralGoods(sb.lines.length)})
+                {sb.lines.filter(line => line.note).map(line => (
+                  <span className="ub-pack-note" key={line.product_id}>{line.product_name} · {line.note}</span>
+                ))}
               </span>
               <span className="num">
                 <MoneyExact value={sb.subtotal} />
@@ -502,23 +528,35 @@ export const ReceiptBottomSheet: React.FC<ReceiptBottomSheetProps> = ({
               <span className="num">до {rub(totalBonusAvail)}</span>
             </div>
           ) : null}
+          </>)}
+
+          {totalCashback > 0 && networkTotal == null && (
+            <div className="ub-rc-row">
+              <span>К оплате</span>
+              <span className="num"><MoneyExact value={variant.total + totalCashback} /></span>
+            </div>
+          )}
 
           {totalCashback > 0 && (
             <div className="ub-rc-row is-ok">
-              <span>Кэшбэк по картам</span>
+              <span>Ожидаемый кэшбэк</span>
               <span className="num">{rub(-totalCashback)}</span>
             </div>
           )}
 
           <div className="ub-rc-total">
-            <span>Итого с выгодой</span>
+            <span>{totalCashback > 0 ? 'С учётом кэшбэка' : 'К оплате'}</span>
             <span className="num">
-              <MoneyWhole value={variant.total} big />
+              <MoneyExact value={variant.total} />
             </span>
           </div>
         </div>
 
-        {hasAnyBonuses && onToggleApplyBonuses && (
+        {networkTotal != null && totalBonusAvail > 0 && (
+          <div className="ub-sheet-sub">Бонусы учитываются в корзине магазина</div>
+        )}
+
+        {networkTotal == null && hasAnyBonuses && onToggleApplyBonuses && (
           <button
             type="button"
             className={`ub-bonus-inline${applyBonuses ? ' is-on' : ''}`}

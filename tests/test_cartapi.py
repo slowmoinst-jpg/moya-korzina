@@ -33,9 +33,10 @@ def test_rules_api_flags():
     assert rules("samokat", "1.29")["api"] is True and rules("samokat", "1.30.1")["api"] is True
     assert rules("samokat", "1.28")["api"] is False and rules("samokat")["api"] is False
     assert rules("samokat", "1.²")["api"] is False, "версия приходит с телефона: мусор — не версия"
-    # Впрок кладётся запросами с 1.62: окно сети прежних версий запросов к его адресу не знает.
-    assert rules("vprok", "1.62")["api"] is True and rules("vprok", "1.70")["api"] is True
-    assert rules("vprok", "1.61")["api"] is False and rules("vprok")["api"] is False
+    # Старым версиям тоже не выдаём правила для закрытой сети.
+    for version in (None, "1.61", "1.62", "1.70", "99.0"):
+        with pytest.raises(ValueError, match="сеть.*vprok"):
+            rules("vprok", version)
     assert rules("lenta", "1.29")["api"] is False
     assert rules("perekrestok")["api_burst"] == 3
 
@@ -778,7 +779,7 @@ def test_pyaterochka_rereads_after_a_write_that_answers_without_the_cart():
   await api.run(edit(2, {touch: false}));
   shop.bareDelete = true;
   const n = seen.length;
-  const r = await api.run(edit(3, {mine: {777: 1}, want: {123: 3, 456: 1}, drop: true}));
+  const r = await api.run(edit(3, {mine: {777: 1}, seen: {777: 1}, want: {123: 3, 456: 1}, drop: true}));
   console.log(JSON.stringify({calls: calls(n), cart: r.cart, dropped: r.dropped,
                               line: [r.lines['123'].how, r.lines['123'].put, r.lines['123'].q]}));
 })();
@@ -1106,7 +1107,7 @@ fakeXhr(function (u, b) {
   const kept = await api.run({chain: 'dixy', lines: [{sku: '3001', target: 2}], mine: {}, want: {'3001': 2},
                               drop: false, pause_ms: 300});
   const first = seen.splice(0);
-  const less = await api.run({chain: 'dixy', lines: [{sku: '3001', target: 1}], mine: {'3001': 2},
+  const less = await api.run({chain: 'dixy', lines: [{sku: '3001', target: 1}], mine: {'3001': 2}, seen: {'3001': 2},
                               want: {'3001': 1}, drop: true, pause_ms: 300});
   const second = seen.splice(0);
   const marked = Number(localStorage['kz.dixy.store']) > 0;
@@ -1177,6 +1178,24 @@ function edit(q, more) {
 
 
 @pytest.mark.skipif(NODE is None, reason="node не установлен")
+def test_dixy_refuses_to_claim_success_without_an_exact_final_cart():
+    shop = DIXY_SHOP.replace("cart[sku] = Number(b.get('quantity'));",
+                             "if (shop.disconnect) shop.failReads++;")
+    out = _run_node_script(shop + """
+(async function () {
+  const less = await api.run(edit(1, {touch: false, mine: {'3001': 2}, seen: {'3001': 2}, drop: true}));
+  const more = await api.run(edit(3, {touch: false}));
+  const extra = await api.run(edit(1, {touch: false}));
+  shop.disconnect = true;
+  const lost = await api.run(edit(3, {touch: false}));
+  console.log(JSON.stringify({less: [less.ok, less.stage], more: [more.lines['3001'].ok, more.lines['3001'].q],
+        extra: [extra.lines['3001'].ok, extra.lines['3001'].q], lost: [lost.ok, lost.stage]}));
+})();
+""")
+    assert out == {"less": [False, "verify"], "more": [False, 2], "extra": [False, 2], "lost": [False, "verify"]}
+
+
+@pytest.mark.skipif(NODE is None, reason="node не установлен")
 def test_dixy_touch_edit_skips_the_first_read_by_the_remembered_cart():
     """Корзину Дикси видели меньше минуты назад: правка по касанию пишет сразу и сверяется чтением после
     записи — одно чтение со скидками вместо двух. Снятие лишнего идёт так же."""
@@ -1186,7 +1205,7 @@ def test_dixy_touch_edit_skips_the_first_read_by_the_remembered_cart():
   const n = seen.length;
   const plus = await api.run(edit(3));
   const m = seen.length;
-  const less = await api.run(edit(2, {mine: {'3001': 3}, drop: true}));
+  const less = await api.run(edit(2, {mine: {'3001': 3}, seen: {'3001': 3}, drop: true}));
   const k = seen.length;
   await api.run(edit(2, {touch: false}));                 // не по касанию — читаем, как раньше
   const j = seen.length;
@@ -1349,7 +1368,7 @@ def test_dixy_reckoned_cart_that_the_network_contradicts_is_reread_and_finished(
     const sum = items.reduce(function (a, i) { return a + 100 * i.quantity; }, 0);
     return {template_data: {items: items, toPay: String(sum), baseBskSumm: String(sum), count: items.length}};
   });
-  const gone = {chain: 'dixy', lines: [{sku: '3002', target: 1}], mine: {'3001': 2}, want: {'3002': 1},
+  const gone = {chain: 'dixy', lines: [{sku: '3002', target: 1}], mine: {'3001': 2}, seen: {'3001': 2}, want: {'3002': 1},
                 drop: true, pause_ms: 300, burst: 10, touch: true};
   await api.run(edit(2, {touch: false}));                 // читает и запоминает: 3001 ×2, 3002 ×1
   const n = seen.length;
@@ -1388,9 +1407,9 @@ def test_dixy_series_of_overtaken_runs_reckons_a_new_item_and_ends_with_a_read()
   const m = seen.length;
   const memo = JSON.parse(localStorage['kz.dixy.cart']).parsed;
   window.__kzNewer = 'k2';
-  const second = await api.run(put(0, {key: 'k2', mine: {'3003': 3}, drop: true}));   // товар убрали, снова догнали
+  const second = await api.run(put(0, {key: 'k2', mine: {'3003': 3}, seen: {'3003': 3}, drop: true}));   // товар убрали, снова догнали
   const k = seen.length;
-  const last = await api.run(put(0, {key: 'k3', mine: {'3003': 3}, drop: true}));
+  const last = await api.run(put(0, {key: 'k3', mine: {'3003': 3}, seen: {'3003': 3}, drop: true}));
   console.log(JSON.stringify({first: calls(n).slice(0, m - n), second: calls(m).slice(0, k - m), last: calls(k),
                               item: [memo.items['3003'].id, memo.items['3003'].q, memo.reckoned],
                               stale: [first.stale === true, second.stale === true, !!last.stale],
@@ -1440,7 +1459,7 @@ def test_dixy_break_after_a_reckoned_cart_does_not_pass_the_reckoning_for_the_ne
     return {template_data: {items: items, toPay: String(sum), baseBskSumm: String(sum), count: items.length}};
   });
   function gone(q, key) {
-    return {chain: 'dixy', lines: [{sku: '3002', target: q}], mine: {'3001': 2}, want: {'3002': q}, drop: true,
+    return {chain: 'dixy', lines: [{sku: '3002', target: q}], mine: {'3001': 2}, seen: {'3001': 2}, want: {'3002': q}, drop: true,
             pause_ms: 300, burst: 10, touch: true, key: key};
   }
   await api.run(edit(2, {touch: false}));                 // читает и запоминает: 3001 ×2, 3002 ×1
@@ -1488,6 +1507,34 @@ function cartAnswer(u, b, m) {
 
 def _magnit(body: str, cookie: str = MAGNIT_COOKIE) -> dict:
     return _run_node_script(FAKE_XHR + MAGNIT_CART.replace("COOKIE", json.dumps(cookie)) + body)
+
+
+@pytest.mark.skipif(NODE is None, reason="node не установлен")
+def test_magnit_preserves_preexisting_and_externally_changed_items():
+    out = _magnit("""
+let cart = {'1001': 5};
+fakeXhr(function (u, b, m) { return u === '/webgate/v1/carts/lite' ? cartAnswer(u, b, m) : null; });
+(async function () {
+  const kept = await api.run({chain:'magnit', lines:[{sku:'1001',target:1}], mine:{}, seen:{},
+    want:{'1001':1}, drop:true, burst:10});
+  const initialWrites = seen.filter(s => s.startsWith('PUT ')).length;
+  cart = {'1001':1};
+  const add = await api.run({chain:'magnit', lines:[{sku:'1001',target:4}], mine:{}, seen:{},
+    want:{'1001':4}, drop:true, burst:10});
+  const remove = await api.run({chain:'magnit', lines:[], mine:{'1001':3}, seen:{'1001':4},
+    want:{}, drop:true, burst:10});
+  cart = {'1001':3}; // buyer removed one since the app last saw four
+  const external = await api.run({chain:'magnit', lines:[], mine:{'1001':3}, seen:{'1001':4},
+    want:{}, drop:true, burst:10});
+  console.log(JSON.stringify({kept:kept.cart, keptBefore:kept.before, initialWrites,
+    addBefore:add.before, added:add.lines['1001'].put, addCart:add.cart,
+    removed:remove.cart, external:external.cart}));
+})();
+""")
+    assert out["kept"] == out["keptBefore"] == {"1001": 5}
+    assert out["initialWrites"] == 0
+    assert out["addBefore"] == {"1001": 1} and out["added"] == 3 and out["addCart"] == {"1001": 4}
+    assert out["removed"] == out["external"] == {"1001": 1}
 
 
 @pytest.mark.skipif(NODE is None, reason="node не установлен")
@@ -1642,7 +1689,7 @@ def test_magnit_drops_its_own_surplus_without_clearing_the_cart():
     out = _magnit("""
 let cart = {'1001': 1, '2002': 2};
 fakeXhr(function (u, b, m) { return u === '/webgate/v1/carts/lite' ? cartAnswer(u, b, m) : null; });
-api.run({chain: 'magnit', lines: [{sku: '1001', target: 2}], mine: {'2002': 2},
+api.run({chain: 'magnit', lines: [{sku: '1001', target: 2}], mine: {'2002': 2}, seen: {'2002': 2},
          want: {'1001': 2}, drop: true, burst: 10})
   .then(function (r) { console.log(JSON.stringify({seen: seen, last: sent[2].b, dropped: r.dropped, cart: r.cart})); });
 """)
@@ -1738,7 +1785,7 @@ def test_metro_puts_every_line_and_drops_its_own_with_one_mutation():
     out = _run_node_script(FAKE_XHR + METRO + """
 const cart = {'111': 1, '999': 2};
 fakeXhr(metroAnswer(cart));
-api.run({chain: 'metro', lines: [{sku: '111', target: 2}, {sku: '222', target: 1}], mine: {'999': 2}, want: {},
+api.run({chain: 'metro', lines: [{sku: '111', target: 2}, {sku: '222', target: 1}], mine: {'999': 2}, seen: {'999': 2}, want: {},
          drop: true, burst: 10})
   .then(function (r) {
     const writes = sent.filter(function (s) { return s.b && String(s.b).indexOf('saveOrderDraft') >= 0; });
@@ -1902,7 +1949,7 @@ const state = {version: 5, shelf: {novoe: 'u-new'},
   cart: [entry('u-foreign', 'chuzhoe', 1, 10000), entry('u-drop', 'lishnee', 2, 5000), entry('u-have', 'est', 1, 20000)]};
 fakeXhr(samokatAnswer(state));
 (async function () {
-  const first = await api.run({chain: 'samokat', mine: {lishnee: 2}, want: {}, drop: true, burst: 10,
+  const first = await api.run({chain: 'samokat', mine: {lishnee: 2}, seen: {lishnee: 2}, want: {}, drop: true, burst: 10,
     lines: [{sku: 'novoe', target: 2}, {sku: 'est', target: 3}, {sku: 'net-takogo', target: 1}]});
   const n = seen.length;
   const again = await api.run({chain: 'samokat', mine: {}, want: {}, drop: false, burst: 10,
@@ -2062,7 +2109,8 @@ fakeXhr(samokatAnswer(state));
   const raw = jar.SELECTED_ADDRESS_KEY;
   const again = await api.run(input);
   const m = seen.length;
-  state.addresses = [far];
+  // И адрес в другом городе, и рабочий адрес в том же городе, но за два километра.
+  state.addresses = [far, {id: 3, lat: 60.02, lon: 30.0}];
   delete localStorage['kz.samokat.showcase'];
   const none = await api.run(input);
   console.log(JSON.stringify({first: seen.slice(0, n), second: seen.slice(n, m), third: seen.slice(m),
@@ -2157,159 +2205,25 @@ api.run({chain: 'magnit', lines: [], mine: {}, want: {}, drop: false, burst: 10,
         assert out["place"] == "express/MM/700/delivery"
 
 
-# Впрок: чтение корзины GET dropDownV2 (positions), запись PUT positionV2 (в ответе вся корзина, items). Куки сайта:
-# XSRF-TOKEN уходит заголовком X-XSRF-TOKEN, deliveryTypeId — в заголовок и в тело записи. unknown — артикулы, на которые
-# сайт отвечает 429 и не пишет ничего; extra — свои поля позиции (isFractional, isInStock, ...).
-VPROK = """
-global.document = {cookie: 'deliveryTypeId=8; XSRF-TOKEN=tok%3D%3D; other=1'};
-const READ = '/web/api/v1/checkout/dropDownV2';
-const WRITE = '/web/api/v1/checkout/positionV2';
-function vprokAnswer(cart, opts) {
-  opts = opts || {};
-  const extra = opts.extra || {};
-  function rows(shape) {
-    return Object.keys(cart).map(function (k) {
-      const row = shape === 'read'
-        ? {count: cart[k], amount: cart[k], price: 99.99, isFractional: false, isNotAvailable: false, product: {id: Number(k)}}
-        : {productId: Number(k), count: cart[k], price: 99.99, isFractional: false, isInStock: true};
-      return Object.assign(row, extra[k]);
-    });
-  }
-  return function (u, b, m) {
-    if (u === READ && m === 'GET') {
-      if (opts.read) return opts.read();
-      return Object.keys(cart).length ? {totalRub: 100, totalDime: '00', options: {minSum: 700}, positions: rows('read')}
-                                      : {totalRub: 0, totalDime: '00', options: {minSum: 700}};
-    }
-    if (u === WRITE && m === 'PUT') {
-      const items = JSON.parse(b).items;
-      if (items.some(function (i) { return (opts.unknown || []).indexOf(i.productId) >= 0; })) return {__status: 429};
-      items.forEach(function (i) { if (i.count) cart[i.productId] = i.count; else delete cart[i.productId]; });
-      return {count: Object.keys(cart).length, totalRub: 100, totalDime: '00', changes: [], items: rows('write')};
-    }
-    return null;
-  };
-}
-"""
-VPROK_GET = "GET /web/api/v1/checkout/dropDownV2"
-VPROK_PUT = "PUT /web/api/v1/checkout/positionV2"
-
-
 @pytest.mark.skipif(NODE is None, reason="node не установлен")
-def test_parse_vprok():
-    """Разбор ответов Впрока: чтение (positions) и запись (items); цена за штуку, весовое и недоступное — отдельно."""
-    out = _run_node_script("""
-const read = {totalRub: 3659, totalDime: '00', options: {}, positions: [
-  {count: 2, price: 179.99, isNotAvailable: false, isFractional: false, product: {id: 1408997}},
-  {count: 1.5, price: 50, isNotAvailable: false, isFractional: true, product: {id: 5}},
-  {count: 1, price: 10, isNotAvailable: true, isFractional: false, product: {id: 6}}]};
-const write = {count: 1, totalRub: 359, totalDime: '00', changes: [2],
-  items: [{productId: 7, count: 3, price: 10, isInStock: false, isFractional: false}]};
-console.log(JSON.stringify({read: api.parse.vprok(read), write: api.parse.vprok(write),
-  empty: api.parse.vprok({totalRub: 0, totalDime: '00', options: {}}), page: api.parse.vprok({}), none: api.parse.vprok(null)}));
+def test_retired_vprok_never_requests_the_cart_even_with_a_saved_plan():
+    """Обычный, отложенный и сохранённый наряд завершаются до сетевых вызовов."""
+    out = _run_node_script(FAKE_XHR + """
+let fetchCalls = 0;
+global.fetch = function () { fetchCalls++; throw new Error('unexpected fetch'); };
+fakeXhr(function () { throw new Error('unexpected XHR'); });
+const base = {chain: 'vprok', lines: [{sku: '111', target: 2}],
+              mine: {'999': 2}, want: {}, drop: true, burst: 10};
+Promise.all([
+  api.run(base),
+  api.run(Object.assign({}, base, {touch: true, since: 0})),
+  api.run(Object.assign({}, base, {peek: true}))
+]).then(function (results) {
+  console.log(JSON.stringify({results: results, xhr: seen, fetch: fetchCalls}));
+});
 """)
-    assert out["read"] == {"cart": {"1408997": 2, "5": 2, "6": 1}, "frac": {"5": True},
-                           "prices": {"1408997": 179.99, "5": 50, "6": 10}, "gone": {"6": True}}
-    assert out["write"] == {"cart": {"7": 3}, "frac": {}, "prices": {"7": 10}, "gone": {"7": True}}
-    assert out["empty"]["cart"] == {} and out["page"] is None and out["none"] is None, "страница защиты — не корзина"
-
-
-@pytest.mark.skipif(NODE is None, reason="node не установлен")
-def test_vprok_puts_every_line_and_drops_its_own_with_one_write():
-    """Впрок: чтение корзины и ОДНА запись на все позиции и снятие своего (число ставится, 0 убирает), заголовки как у сайта."""
-    out = _run_node_script(FAKE_XHR + VPROK + """
-const cart = {'111': 1, '999': 2};
-fakeXhr(vprokAnswer(cart));
-api.run({chain: 'vprok', lines: [{sku: '111', target: 2}, {sku: '222', target: 1}], mine: {'999': 2}, want: {},
-         drop: true, burst: 10})
-  .then(function (r) {
-    console.log(JSON.stringify({seen: seen, read: sent[0].h, write: sent[1].h, body: JSON.parse(sent[1].b),
-      lines: r.lines, dropped: r.dropped, total: r.total, cart: r.cart, ok: r.ok}));
-  });
-""")
-    assert out["ok"] is True and out["seen"] == [VPROK_GET, VPROK_PUT]
-    assert out["write"]["X-XSRF-TOKEN"] == "tok==", "кука XSRF-TOKEN — декодированной, как её читает сайт"
-    assert out["write"]["x-api-context-delivery-type-id"] == "8" and out["write"]["Content-Type"] == "application/json"
-    assert "Content-Type" not in out["read"]
-    assert out["body"] == {"items": [{"productId": 111, "count": 2, "isPackage": False},
-                                     {"productId": 222, "count": 1, "isPackage": False},
-                                     {"productId": 999, "count": 0, "isPackage": False}], "lastMileTypeId": 8}
-    assert (out["lines"]["111"]["ok"], out["lines"]["111"]["put"], out["lines"]["111"]["price"]) == (True, 1, 99.99)
-    assert out["lines"]["222"]["ok"] is True and out["dropped"] == 2
-    assert out["cart"] == {"111": 2, "222": 1}
-    assert out["total"] is None, "итога с доставкой в ответах Впрока нет: сервер возьмёт цены позиций"
-
-
-@pytest.mark.skipif(NODE is None, reason="node не установлен")
-def test_vprok_touch_edit_is_one_write_by_the_remembered_cart():
-    """Правка по касанию через минуту-другую после сборки не читает корзину: ответ записи — вся корзина. Человек вернулся
-    позже памяти (since) или касания не было — читаем."""
-    out = _run_node_script(FAKE_XHR + VPROK + """
-const cart = {};
-fakeXhr(vprokAnswer(cart));
-const one = function (target, extra) {
-  return Object.assign({chain: 'vprok', lines: [{sku: '111', target: target}], mine: {}, want: {}, drop: false, burst: 10}, extra);
-};
-(async function () {
-  await api.run(one(1, {}));
-  const afterFirst = seen.length;
-  await api.run(one(2, {touch: true, since: 0}));
-  const afterTouch = seen.length;
-  await api.run(one(3, {touch: true, since: Date.now() + 5000}));
-  const afterSince = seen.length;
-  await api.run(one(4, {touch: false}));
-  console.log(JSON.stringify({seen: seen, afterFirst: afterFirst, afterTouch: afterTouch, afterSince: afterSince, cart: cart}));
-})();
-""")
-    assert out["afterFirst"] == 2, "первая сборка: чтение и запись"
-    assert out["seen"][2] == VPROK_PUT and out["afterTouch"] == 3, "касание: одна запись без чтения"
-    assert out["seen"][3:5] == [VPROK_GET, VPROK_PUT] and out["afterSince"] == 5, "память старше возвращения человека — читаем"
-    assert out["seen"][5:] == [VPROK_GET, VPROK_PUT], "без касания — читаем всегда"
-    assert out["cart"] == {"111": 4}
-
-
-@pytest.mark.skipif(NODE is None, reason="node не установлен")
-def test_vprok_refused_write_is_repeated_one_line_at_a_time():
-    """Сайт отвечает 429 на запись с неизвестным артикулом и не пишет в ней ничего: пишем по одной позиции, негодная
-    получает свой отказ, остальные ложатся."""
-    out = _run_node_script(FAKE_XHR + VPROK + """
-const cart = {};
-fakeXhr(vprokAnswer(cart, {unknown: [777]}));
-api.run({chain: 'vprok', lines: [{sku: '111', target: 1}, {sku: '777', target: 1}, {sku: '222', target: 2}],
-         mine: {}, want: {}, drop: false, burst: 10})
-  .then(function (r) { console.log(JSON.stringify({seen: seen, ok: r.ok, lines: r.lines, cart: r.cart})); });
-""")
-    assert out["ok"] is True
-    assert out["seen"] == [VPROK_GET, VPROK_PUT, VPROK_PUT, VPROK_PUT, VPROK_PUT], "пачка и три одиночные записи"
-    assert out["cart"] == {"111": 1, "222": 2}
-    assert out["lines"]["111"]["ok"] is True and out["lines"]["222"]["ok"] is True
-    bad = out["lines"]["777"]
-    assert bad["ok"] is False and bad["retry"] is False and "не принял" in bad["why"]
-
-
-@pytest.mark.skipif(NODE is None, reason="node не установлен")
-def test_vprok_429_on_the_read_is_a_wall_and_nothing_is_written():
-    """429 на чтении — стена защиты, а не неизвестный товар: запись не идёт, приложение получает stage wall."""
-    out = _run_node_script(FAKE_XHR + VPROK + """
-fakeXhr(vprokAnswer({}, {read: function () { return {__status: 429}; }}));
-api.run({chain: 'vprok', lines: [{sku: '111', target: 1}], mine: {}, want: {}, drop: false, burst: 10})
-  .then(function (r) { console.log(JSON.stringify({seen: seen, ok: r.ok, stage: r.stage, status: r.status})); });
-""")
-    assert out["seen"] == [VPROK_GET]
-    assert (out["ok"], out["stage"], out["status"]) == (False, "wall", 429)
-
-
-@pytest.mark.skipif(NODE is None, reason="node не установлен")
-def test_vprok_weighed_and_unknown_goods_go_to_taps_and_a_missing_one_is_named():
-    """Весовое и не артикул — касаниями (retry); товар, которого сайт не отдаёт, в отчёте назван отсутствующим."""
-    out = _run_node_script(FAKE_XHR + VPROK + """
-const cart = {'333': 1};
-fakeXhr(vprokAnswer(cart, {extra: {'333': {isFractional: true}, '444': {isInStock: false}}}));
-api.run({chain: 'vprok', lines: [{sku: '333', target: 2}, {sku: 'abc', target: 1}, {sku: '444', target: 1}],
-         mine: {}, want: {}, drop: false, burst: 10})
-  .then(function (r) { console.log(JSON.stringify({ok: r.ok, lines: r.lines, body: JSON.parse(sent[1].b).items})); });
-""")
-    assert out["lines"]["333"] == {"retry": True} and out["lines"]["abc"] == {"retry": True}
-    assert out["body"] == [{"productId": 444, "count": 1, "isPackage": False}]
-    gone = out["lines"]["444"]
-    assert (gone["ok"], gone["gone"], gone["why"]) == (False, True, "нет в наличии у сети")
+    assert [(result["ok"], result["stage"]) for result in out["results"]] == [
+        (False, "chain"), (False, "chain"), (False, "chain")
+    ]
+    assert out["xhr"] == []
+    assert out["fetch"] == 0

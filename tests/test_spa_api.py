@@ -285,6 +285,7 @@ def test_archived_receipt_product_cannot_come_back_from_an_old_phone_snapshot(sp
         "basketItems": {str(bid): [{"product_id": pid, "qty": 1}]},
     })
     assert sync.status_code == 200
+    assert sync.get_json()["snapshot"]["basketItems"][str(bid)] == []
     current = client.get("/api/sync", headers=headers).get_json()["snapshot"]
     assert current["basketItems"][str(bid)] == []
     assert current["history"][0]["product_id"] is None

@@ -21,7 +21,7 @@ import time
 import pytest
 import requests
 
-from app import config, repo, service, users
+from app import chains, config, repo, service, users
 from app.catalog import link, store, vprokfind, x5
 from app.catalog.model import CrawlBlocked
 from app.db import init_db
@@ -29,6 +29,14 @@ from app.models import Product
 
 
 REAL_SOON = link.link_soon            # conftest подменяет его на пустышку; здесь нужен настоящий
+
+
+@pytest.fixture(autouse=True)
+def historical_vprok(monkeypatch):
+    """Проверки архивного поиска работают с поддельной витриной и включают сеть явно."""
+    monkeypatch.setattr(chains, "INACTIVE", frozenset())
+    monkeypatch.setattr(repo, "_INACTIVE", ())
+    monkeypatch.setattr(repo, "_ACTIVE_STORE", "1=1")
 
 
 @pytest.fixture
@@ -46,6 +54,9 @@ def catalog(tmp_path, monkeypatch):
 def user_db(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "db_path", lambda: str(tmp_path / "user.db"))
     init_db()
+    with repo.get_conn() as conn:
+        conn.execute("INSERT OR IGNORE INTO stores (code, name) VALUES ('vprok', 'Впрок')")
+        conn.commit()
 
 
 def stores() -> dict[str, int]:

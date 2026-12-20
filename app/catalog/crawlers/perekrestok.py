@@ -49,6 +49,7 @@ from __future__ import annotations
 
 import logging
 import re
+from time import monotonic
 from typing import Iterator
 
 from app import config
@@ -62,6 +63,7 @@ SITEMAP = "https://www.perekrestok.ru/sitemap.xml"
 # github.com/Open-Inflation/perekrestok_api (manager.py, CATALOG_VERSION 1.4.1.0).
 API = "https://www.perekrestok.ru/api/customer/1.4.1.0"
 PER_PAGE = 100
+PRICE_PROGRESS_SECONDS = 60.0
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
 # Из индекса берём только карты товаров: там же лежат отзывы, бренды и магазины,
@@ -222,6 +224,7 @@ class PerekrestokCrawler(Crawler):
         session.headers.update({"User-Agent": UA, "Accept": "application/json",
                                 "Referer": "https://www.perekrestok.ru/"})
         page = 1
+        last_progress = monotonic()
         while page <= self.max_price_pages:
             # ПОТОЛОК ОБХОДА ДЕЙСТВУЕТ И ЗДЕСЬ. Цены берутся ДО названий, и без этого счёта
             # фаза цен могла съесть всю ночь сети, а названия не собрались бы вовсе:
@@ -246,6 +249,12 @@ class PerekrestokCrawler(Crawler):
                     out[got[0]] = got[1]
             if len(items) < PER_PAGE:
                 break
+            # Отмечаем только полученные страницы, чтобы сторож видел реальную работу.
+            if page < self.max_price_pages:
+                now = monotonic()
+                if now - last_progress >= PRICE_PROGRESS_SECONDS:
+                    say(f"цены: страниц получено {page}, цен собрано {len(out)}")
+                    last_progress = now
             page += 1
         say(f"цен под проверкой собрано: {len(out)}")
         return out

@@ -1,3 +1,5 @@
+import { isAvailableStore } from './storeAvailability.js';
+
 export const NNBSP = '\u202f';
 export const NBSP = '\u00a0';
 
@@ -11,7 +13,6 @@ export const PHONE_CHAINS = [
   'metro',
   'perekrestok',
   'fixprice',
-  'vprok',
   'monetka',
 ] as const;
 
@@ -25,7 +26,6 @@ export const ORDERABLE_STORES = new Set([
   'metro',
   'perekrestok',
   'fixprice',
-  'vprok',
   'monetka',
 ]);
 
@@ -39,7 +39,6 @@ export const SEARCH_URL_TEMPLATES: Record<string, string> = {
   lenta: 'https://lenta.com/search/?searchText={q}',
   perekrestok: 'https://www.perekrestok.ru/cat/search?search={q}',
   fixprice: 'https://fix-price.com/catalog?q={q}',
-  vprok: 'https://www.vprok.ru/catalog/search?text={q}',
   monetka: 'https://monetka.ru/catalog?search={q}',
 };
 
@@ -53,7 +52,6 @@ export const STORE_HOME_URLS: Record<string, string> = {
   metro: 'https://online.metro-cc.ru/',
   perekrestok: 'https://www.perekrestok.ru/',
   fixprice: 'https://fix-price.com/',
-  vprok: 'https://www.vprok.ru/',
   monetka: 'https://monetka.ru/',
 };
 
@@ -218,6 +216,7 @@ export function buildStoreSearchUrl(
   storeCode: string,
   lines: Array<{ product_name: string }>
 ): string {
+  if (!isAvailableStore(storeCode)) return '';
   const q = lines.slice(0, 5).map((l) => l.product_name).join(', ');
   const tmpl = SEARCH_URL_TEMPLATES[storeCode];
   if (tmpl) {

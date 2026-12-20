@@ -1,0 +1,216 @@
+    private static Fixture fake;
+
+    private static final class CookieManager {
+        static CookieManager getInstance() { return new CookieManager(); }
+        String getCookie(String ignored) {
+            List<String> all = new ArrayList<>();
+            for (Map.Entry<String, String> p : fake.cookies.entrySet()) all.add(p.getKey() + "=" + p.getValue());
+            return String.join("; ", all);
+        }
+        void setCookie(String ignored, String c) {
+            String[] p = c.split(";", 2)[0].split("=", 2);
+            if (p.length == 2) fake.cookies.put(p[0], p[1]);
+        }
+        void flush() {}
+    }
+
+    private static final class LocalPrefs {
+        String getString(String key, String fallback) { return fake.settings.getOrDefault(key, fallback); }
+        LocalPrefs edit() { return this; }
+        LocalPrefs putString(String key, String value) { fake.settings.put(key, value); return this; }
+        void apply() {}
+    }
+
+    private static abstract class Fixture {
+        String sku = "900051";
+        int live, writes;
+        boolean underfill, broken, cancel, dropEarlier, twoItems, fraction;
+        Map<String, String> cookies = new HashMap<>(), settings = new HashMap<>();
+        abstract void prepare(JSONObject input) throws Exception;
+        abstract HttpRes reply(String method, String url, Map<String, String> headers, String body) throws Exception;
+        Object amount(int scale) {
+            if (broken && writes > 0) return null;
+            if (fraction) return scale * 0.5;
+            return live * scale;
+        }
+        void setLive(int exact) {
+            if (exact < 0 || exact > 100) throw new IllegalStateException("bad quantity " + exact);
+            writes++;
+            if (broken && exact == 0) return;
+            live = (underfill && exact > 1) ? exact - 1 : exact;
+        }
+        HttpRes raw(int status, String body) {
+            JSONObject parsed = null;
+            try { parsed = new JSONObject(body); } catch (Exception ignored) {}
+            return new HttpRes(status, 3, body, parsed, false);
+        }
+        HttpRes json(JSONObject doc) { return new HttpRes(200, 3, doc.toString(), doc, false); }
+    }
+
+    private static JSONObject trial(String code, String label, int start, int want, int owned, int seen, int expect) throws Exception {
+        switch (code) {
+        case "magnit": fake = new MagnitFixture(); break;
+        case "metro": fake = new MetroFixture(); break;
+        case "perekrestok": fake = new PerekrestokFixture(); break;
+        case "samokat": fake = new SamokatFixture(); break;
+        default: throw new IllegalArgumentException(code);
+        }
+        fake.live = start;
+        fake.underfill = "under".equals(label);
+        fake.broken = "missing".equals(label);
+        fake.fraction = "fraction".equals(label);
+        fake.cancel = "cancel".equals(label);
+        fake.dropEarlier = "vanish".equals(label);
+        fake.twoItems = fake.cancel || fake.dropEarlier;
+        JSONObject input = new JSONObject().put("chain", code).put("key", "qa-" + label)
+                .put("touch", false).put("pause_ms", 300).put("burst", 3).put("drop", true);
+        if ("profile".equals(label)) input.put("_first", true).put("_profile", true);
+        input.put("_" + label, true);
+        if ("far".equals(label) || "home".equals(label) || "nearby".equals(label)) {
+            double latitude = "far".equals(label) ? 62.1 : ("nearby".equals(label) ? 55.527 : 55.5001);
+            input.put("_first", true).put("_profile", true)
+                    .put("place", new JSONObject().put("lat", latitude).put("lon", 37.501));
+        }
+        fake.prepare(input);
+        String sku = fake.sku;
+        JSONObject prev = new JSONObject(), mine = new JSONObject(), intended = new JSONObject();
+        if (owned > 0) mine.put(sku, owned);
+        if (seen >= 0) prev.put(sku, seen);
+        if (fake.twoItems) {
+            mine.put("900055", 1);
+            prev.put("900055", 1);
+        }
+        JSONArray toAdd = new JSONArray();
+        if (want > 0) {
+            intended.put(sku, want);
+            JSONObject line = new JSONObject().put("clicks", want).put("unit", "pcs").put("url", "");
+            Object again = null;
+            JSONObject itemIn = new JSONObject();
+            // BRIDGE
+            toAdd.put(itemIn);
+        }
+        input.put("lines", toAdd).put("mine", mine).put("seen", prev).put("want", intended);
+        NativeCartEngine engine = new NativeCartEngine();
+        JSONObject response;
+        try {
+            response = engine.runSync(input, "Android QA offline");
+        } finally {
+            engine.shutdown();
+        }
+
+        JSONObject after = response.optJSONObject("cart"), before = response.optJSONObject("before");
+        JSONObject lines = response.optJSONObject("lines");
+        JSONObject receipt = lines == null ? null : lines.optJSONObject(sku);
+        int actualBefore = before == null ? -1 : before.optInt(sku, 0);
+        int actualAfter = after == null ? -1 : after.optInt(sku, 0);
+        boolean good = receipt != null && receipt.optBoolean("ok");
+        boolean ok = response.optBoolean("ok");
+        boolean ready = ok && good && apiQuantityNote(want, actualAfter).isEmpty() && !response.optBoolean("superseded");
+        int put = receipt == null ? 0 : receipt.optInt("put", 0);
+        int dropped = response.optInt("dropped", 0);
+        String stage = response.optString("stage", "ok");
+        boolean matches = ok && actualBefore == start && actualAfter == expect
+                && (start != expect || fake.writes == 0) && dropped == Math.max(0, start - expect)
+                && (want == 0 || ready == (want == expect));
+        boolean refused = !ok && !ready && dropped == 0;
+        boolean verified = refused && "verify".equals(stage);
+        boolean passes;
+        switch (label) {
+            case "unauthDrop":
+                passes = refused && "auth".equals(stage) && response.optInt("status") == 401;
+                break;
+            case "guest":
+                passes = refused && "auth".equals(stage) && fake.writes == 0;
+                break;
+            case "far":
+            case "nearby":
+                passes = refused && "address".equals(stage) && fake.writes == 0;
+                break;
+            case "fraction":
+            case "combo":
+                passes = verified && fake.writes == 0;
+                break;
+            case "ignoreDrop":
+            case "missing":
+                passes = verified && fake.writes == 1;
+                break;
+            case "version":
+                passes = verified && ((SamokatFixture) fake).conflicts == 2;
+                break;
+            case "laterVersion":
+                passes = matches && ((SamokatFixture) fake).conflicts == 1;
+                break;
+            case "cancel":
+                passes = actualAfter == 1 && actualBefore == 0 && fake.writes == 1 && !ready && put == 1
+                        && response.optBoolean("superseded") && after.optInt("900055") == 1;
+                break;
+            case "vanish":
+                passes = actualAfter == 0 && actualBefore == 0 && fake.writes == 2 && !ready
+                        && dropped == 1 && !after.has("900055");
+                break;
+            default:
+                passes = matches;
+        }
+        passes &= fake.live == expect;
+        JSONObject out = new JSONObject().put("ready", ready).put("code", code).put("stage", stage)
+                .put("dropped", dropped).put("label", label).put("start", start).put("target", want)
+                .put("expected", expect).put("observed", fake.live).put("writes", fake.writes)
+                .put("was", actualBefore).put("after", actualAfter).put("line_ok", good).put("put", put)
+                .put("requests", response.optInt("requests")).put("pass", passes);
+        if (!passes) out.put("diagnostic", response);
+        return out;
+    }
+
+    private static int count, failed;
+
+    private static void check(String code, String label, int start, int want, int owned, int seen, int expect) {
+        count++;
+        try {
+            JSONObject row = trial(code, label, start, want, owned, seen, expect);
+            System.out.println("CHECK " + row);
+            if (!row.optBoolean("pass")) failed++;
+        } catch (Throwable ex) {
+            failed++;
+            System.out.println("FAILED " + code + " " + label + " " + ex);
+        }
+    }
+
+    public static void main(String[] args) {
+        if (args.length == 0) args = new String[]{"magnit", "metro", "perekrestok", "samokat"};
+        for (String code : args) {
+            // shop before, target, added by us last time, last confirmed total (-1 = unknown), shop after
+            check(code, "first",      0, 1, 0, -1, 1);
+            check(code, "empty",      0, 4, 0, -1, 4);
+            check(code, "one",        1, 4, 0, -1, 4);
+            check(code, "full",       4, 4, 0, -1, 4);
+            check(code, "extra",      5, 4, 0, -1, 5);
+            check(code, "drop",       4, 0, 3,  4, 1);
+            check(code, "removed",    2, 0, 3,  4, 1);
+            check(code, "added",      6, 0, 3,  4, 3);
+            check(code, "legacy",     4, 0, 3, -1, 4);
+            check(code, "under",      1, 4, 0, -1, 3);
+            check(code, "reduce",     4, 2, 3,  4, 2);
+            check(code, "clean",      3, 0, 3,  3, 0);
+            check(code, "unauthDrop", 3, 0, 3,  3, 3);
+            check(code, "ignoreDrop", 3, 0, 3,  3, 3);
+            check(code, "missing",    3, 0, 3,  3, 3);
+            check(code, "fraction",   1, 4, 0, -1, 1);
+            if ("samokat".equals(code)) {
+                check(code, "profile",      0, 4, 0, -1, 4);
+                check(code, "guest",        0, 4, 0, -1, 0);
+                check(code, "stale",        0, 4, 0, -1, 4);
+                check(code, "version",      3, 0, 3,  3, 3);
+                check(code, "laterVersion", 1, 4, 0, -1, 4);
+                check(code, "other",        1, 4, 0, -1, 4);
+                check(code, "combo",        1, 4, 0, -1, 1);
+                check(code, "far",          0, 4, 0, -1, 0);
+                check(code, "home",         0, 4, 0, -1, 4);
+                check(code, "nearby",       0, 4, 0, -1, 0);
+            } else if ("perekrestok".equals(code)) {
+                check(code, "cancel", 0, 1, 0, -1, 1);
+                check(code, "vanish", 0, 1, 0, -1, 0);
+            }
+        }
+        System.out.println("END total=" + count + " failures=" + failed);
+        if (failed != 0) System.exit(1);
+    }

@@ -18,7 +18,9 @@ API_PORT=${API_PORT:-8765}
 # Лимит только планировщика: пересборка каталога, фото и дозор цен не должны
 # вытеснять остальные приложения общего VPS. Нулевой лимит Docker отключает,
 # поэтому проверяем настройку до остановки действующих контейнеров.
-JOBS_MEMORY_MB=${KORZINA_JOBS_MEMORY_MB:-2300}
+JOBS_MEMORY_MB=${KORZINA_JOBS_MEMORY_MB:-2800}
+# Плюс page cache и SQLite: 2300 МиБ мало для одновременного обхода с Chromium
+# и пересборки (пик 1837 МиБ), поэтому оставляем запас. На хосте 8 ГиБ.
 if [[ ! "$JOBS_MEMORY_MB" =~ ^[1-9][0-9]{2,5}$ ]]; then
     echo "KORZINA_JOBS_MEMORY_MB: требуется целое число МиБ (100–999999)" >&2
     exit 1
@@ -75,7 +77,7 @@ fi
 
 echo "== замена контейнера =="
 docker rm -f "$NAME" >/dev/null 2>&1 || true
-docker run -d --name "$NAME" --restart unless-stopped \
+docker run -d --name "$NAME" --init --restart unless-stopped \
     -e TRUSTED_PROXY="$TRUSTED_PROXY" \
     -p "0.0.0.0:$PORT:8501" -v "$VOLUME:/app/data" "${ENV_ARG[@]}" "$IMAGE" >/dev/null
 
@@ -87,7 +89,7 @@ docker run -d --name "$NAME" --restart unless-stopped \
 # рабочего места; без него она не делает ни одной записи.
 echo "== планировщик каталога и приёмная дверь =="
 docker rm -f "$NAME-jobs" >/dev/null 2>&1 || true
-docker run -d --name "$NAME-jobs" --restart unless-stopped \
+docker run -d --name "$NAME-jobs" --init --restart unless-stopped \
     --memory "$JOBS_MEMORY" --memory-swap "$JOBS_MEMORY" \
     -p "$API_PORT:8765" -v "$VOLUME:/app/data" "${ENV_ARG[@]}" "$IMAGE" \
     python -m app.catalog.worker >/dev/null
@@ -99,7 +101,7 @@ docker run -d --name "$NAME-jobs" --restart unless-stopped \
 # соединение, и сборщик идёт без домашнего выхода.
 echo "== мост к домашнему выходу =="
 docker rm -f "$NAME-tunnel-relay" >/dev/null 2>&1 || true
-docker run -d --name "$NAME-tunnel-relay" --restart unless-stopped --network host \
+docker run -d --name "$NAME-tunnel-relay" --init --restart unless-stopped --network host \
     --entrypoint python "$IMAGE" tools/tunnel/relay.py \
     --listen 172.17.0.1:1080 --to 127.0.0.1:1080 >/dev/null
 

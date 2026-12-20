@@ -38,6 +38,7 @@ SAFE = {
     "info": 'return "{}";',
     "openStore": "return false;",
     "login": "return false;",
+    "loginForCheckout": "return false;",
     "openApp": "return;",
     "receiptStatus": 'return "{}";',
     "setAuthToken": "return;",
@@ -46,6 +47,7 @@ SAFE = {
     "collect": 'return "{}";',
     "change": "return;",
     "busy": 'return "{}";',
+    "orderResults": 'return "[]";',
     "ordered": "return false;",
 }
 

@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { usablePrice } from '../engine';
 import { searchServerCatalog } from '../api';
 import { purchasedProducts, rankProducts } from '../../src/shared/searchRank';
+import { searchPrice } from '../../src/shared/searchPrice';
 import { Icon, MoneyExact } from './Icons';
 import { SearchPic } from './SearchPic';
 import type { SearchResultItem, WorkspaceSnapshot } from '../types';
@@ -31,7 +33,7 @@ export function StoreProductPicker({ ws, code, name, quantities, add, close }: P
     const timer = window.setTimeout(async () => {
       try {
         const rows = await searchServerCatalog(search, code);
-        if (current) setRemote(rows.filter(row => row.prices[code]?.in_stock));
+        if (current) setRemote(rows.filter(row => row.prices[code]?.in_stock && usablePrice(ws, row.prices[code]) && searchPrice(row.prices[code])));
       } catch { if (current) setFailed(true); }
       finally { if (current) setLoading(false); }
     }, 180);
@@ -42,21 +44,22 @@ export function StoreProductPicker({ ws, code, name, quantities, add, close }: P
   for (const product of ws.products) {
     const prices = ws.prices[product.id] || {};
     const title = product.title || product.name;
-    if (!product.active || !prices[code]?.in_stock || matches.has(product.id) ||
+    if (!product.active || !prices[code]?.in_stock || !usablePrice(ws, prices[code]) || !searchPrice(prices[code]) || matches.has(product.id) ||
         !title.toLowerCase().includes(query.trim().toLowerCase())) continue;
     matches.set(product.id, { product, prices, small: '', chainsCount: Object.keys(prices).length });
   }
   const results = rankProducts([...matches.values()], purchasedProducts(ws.history), code).slice(0,30);
   return <dialog ref={dialog} className="store-picker" onClose={close} aria-label={'Ассортимент · ' + name}>
-    <div className="picker-head"><h2>{name}</h2><button className="ibtn" aria-label="Закрыть" onClick={close}>×</button></div>
+    <div className="picker-head"><h2>{name}</h2><button type="button" className="ibtn" aria-label="Закрыть" onClick={close}><Icon name="x" /></button></div>
     <input type="search" aria-label={'Найти товар · ' + name} placeholder="Найти товар в магазине" value={query} onChange={e => setQuery(e.target.value)} />
     <div className="picker-list">{loading && <p role="status">Ищем…</p>}
       {failed && <p role="status">Поиск по сети недоступен. Показаны сохранённые товары.</p>}
       {!loading && !results.length && <p>{query.length < 2 ? 'Введите хотя бы две буквы названия' : 'Товаров не найдено'}</p>}
       {results.map(row => <div className="picker-row" key={row.product.id}>
         <SearchPic item={row} /><div>
-          {row.prices[code].price > 0 && <div className="search-price"><MoneyExact value={row.prices[code].price} /></div>}
+          {searchPrice(row.prices[code]) && <div className="search-price"><MoneyExact value={searchPrice(row.prices[code])!.value} />{searchPrice(row.prices[code])!.perKg ? ' /кг' : row.product.unit === 'kg' && row.prices[code].weight_g ? ` /уп. ${row.prices[code].weight_g!.toLocaleString('ru-RU')} г` : ''}</div>}
           <strong>{row.product.title || row.prices[code].raw_name || row.product.name}</strong>
+          {!!row.product.weight_g && <div>{row.product.weight_g.toLocaleString('ru-RU')} г</div>}
         </div>
         <button className="search-add" disabled={quantities.has(row.product.id)}
           aria-label={(quantities.has(row.product.id) ? 'В корзине · ' : 'Добавить ') + row.product.name}

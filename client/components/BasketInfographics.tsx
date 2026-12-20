@@ -83,12 +83,13 @@ export const VariantPickerDropdown: React.FC<VariantPickerDropdownProps> = ({
   const maxPrice = Math.max(...options.map((o) => o.total), 1);
 
   const renderRow = (opt: VariantOptionModel) => {
+    const recommend = opt.isBest && !opt.minOrderShortfall && !opt.lack;
     const priceRatio = Math.max(32, Math.min(100, Math.round((opt.total / maxPrice) * 100)));
     return (
       <button
         key={opt.key}
         type="button"
-        className={`ub-vrow${opt.isSelected ? ' is-selected' : ''}${opt.isBest ? ' is-best' : ''}${opt.minOrderShortfall > 0 ? ' is-below-min' : ''}`}
+        className={`ub-vrow${opt.isSelected ? ' is-selected' : ''}${recommend ? ' is-best' : ''}${opt.minOrderShortfall > 0 ? ' is-below-min' : ''}`}
         onClick={() => {
           onSelect(opt.index);
           onClose();
@@ -115,7 +116,7 @@ export const VariantPickerDropdown: React.FC<VariantPickerDropdownProps> = ({
               </span>
               <span
                 className={`ub-vrow-diff num${
-                  opt.isBest
+                  recommend
                     ? ' is-best-lbl'
                     : opt.minOrderShortfall > 0
                       ? ' is-warn'
@@ -124,10 +125,10 @@ export const VariantPickerDropdown: React.FC<VariantPickerDropdownProps> = ({
                         : ''
                 }`}
               >
-                {opt.isBest
-                  ? 'Лучший'
+                {recommend
+                  ? 'Рекомендуем'
                   : opt.minOrderShortfall > 0
-                    ? `+${wholeText(opt.minOrderShortfall)} до мин.`
+                    ? `Ещё ${wholeText(opt.minOrderShortfall)}`
                     : opt.lack > 0
                       ? `нет ${pluralGoodsGenitive(opt.lack)}`
                       : opt.diffFromBest < 0
@@ -162,9 +163,9 @@ export const VariantPickerDropdown: React.FC<VariantPickerDropdownProps> = ({
             <span>{pluralOrders(opt.storeCount)}</span>
           </span>
           <span className="ub-vrow-kpi">
-            <Icon name="truck" className="i ub-i-xs" />
+            {opt.includesService ? <span>Доставка и сборы</span> : <Icon name="truck" className="i ub-i-xs" />}
             <span className="num">
-              {opt.delivery > 0 ? wholeText(opt.delivery) : `0${NNBSP}₽`}
+              {!opt.deliveryKnown ? 'в итоге сети' : opt.delivery > 0 ? wholeText(opt.delivery) : `0${NNBSP}₽`}
             </span>
           </span>
           {opt.savingsTotal > 0 && (
@@ -202,7 +203,7 @@ export const VariantPickerDropdown: React.FC<VariantPickerDropdownProps> = ({
         <div className="ub-picker-head">
           <div>
             <div className="ub-picker-title">Варианты заказа · {options.length}</div>
-            <div className="ub-picker-sub">Цена, наличие, курьер, скидки и кэшбэк</div>
+            <div className="ub-picker-sub">Цена, доставка, наличие и удобство сборки</div>
           </div>
           <button
             type="button"

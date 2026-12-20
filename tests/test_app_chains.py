@@ -44,12 +44,17 @@ def fresh_db(tmp_path, monkeypatch):
     init_db()
 
 
-def app_chains() -> list[tuple[str, str, str, list[str]]]:
-    """Сети из приложения: (название, код, стартовый адрес, свои хосты)."""
+def all_app_chains() -> list[tuple[str, str, str, list[str]]]:
+    """Сохранённые позиции массива, включая исключённую сеть."""
     with open(SOURCE, encoding="utf-8") as fh:
         text = fh.read()
     return [(name, code, url, [h.strip() for h in hosts.split(",") if h.strip()])
             for name, code, url, hosts in ROW.findall(text)]
+
+
+def app_chains() -> list[tuple[str, str, str, list[str]]]:
+    """Активные сети приложения, доступные через его мост."""
+    return [entry for entry in all_app_chains() if entry[1] != "vprok"]
 
 
 def test_the_app_lists_the_chains_it_claims():
@@ -131,9 +136,8 @@ def test_the_phone_and_the_server_name_the_same_chains():
 
     `phonecart.CHAINS` собран из `cartrecord.CHAIN_HOSTS`, поэтому проверяются две
     вещи: каждая сеть APK принята сервером и сам CHAINS — ровно те сети, чьи адреса
-    сервер знает. Сетей в CHAINS БОЛЬШЕ, чем в приложении: Vprok и Монетка заведены
-    в единой базе, но своего окна в приложении у них ещё нет. Это запас, а не
-    расхождение; ошибкой было бы обратное — сеть в APK, которой сервер не знает.
+    сервер знает. Неактивную строку Vprok в массиве не учитываем: она сохранена
+    ради прежних индексов, но мост приложения её не открывает.
     """
     app_codes = {code for _name, code, _url, _hosts in app_chains()}
 

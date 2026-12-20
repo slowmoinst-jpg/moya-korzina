@@ -84,9 +84,9 @@ def test_a_big_drop_of_rows_is_a_complaint(base):
 
 def test_a_fallen_price_coverage_is_a_complaint(base):
     for i in range(4):
-        _row("vprok", str(i), price=None)
+        _row("monetka", str(i), price=None)
     now_snap = checkup.snapshot()
-    before = {"chains": {"vprok": {"products": 4, "priced": 4}}, "comparable": 0}
+    before = {"chains": {"monetka": {"products": 4, "priced": 4}}, "comparable": 0}
 
     notes = checkup.complaints(now_snap, before)
 
@@ -267,18 +267,18 @@ def test_growth_is_counted_per_chain(base):
     не отличить от «обход сломался».
     """
     _row("lenta", "fresh", price=100.0)                       # заведена сейчас
-    _aged("vprok", "old", price=None, days=40)                 # заведена 40 дней назад
+    _aged("monetka", "old", price=None, days=40)               # заведена 40 дней назад
 
     snap = checkup.snapshot()
 
     assert snap["chains"]["lenta"]["new_week"] == 1
-    assert snap["chains"]["vprok"]["new_week"] == 0
-    assert snap["chains"]["vprok"]["last_new"]
+    assert snap["chains"]["monetka"]["new_week"] == 0
+    assert snap["chains"]["monetka"]["last_new"]
 
 
 def test_the_report_says_when_a_source_has_frozen(base):
     """Сеть с нулём новых месяц — не поломка обхода, а застывший источник, и так и пишем."""
-    _aged("vprok", "old", price=None, days=40)
+    _aged("monetka", "old", price=None, days=40)
     _row("lenta", "fresh", price=100.0)
 
     text = checkup.render(checkup.snapshot(), [])

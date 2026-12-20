@@ -76,6 +76,7 @@ export const OrdersScreen: React.FC<OrdersScreenProps> = ({
                 {orders.map((ord) => {
                   const isExpanded = Boolean(expandedKeys[ord.key]);
                   const isRepeated = repeatedKey === ord.key;
+                  const available = ord.lines.filter(line => line.repeatable && line.product_id !== null).length;
                   const eagerThumbs = orderCounter++ < 10;
                   return (
                     <article key={ord.key} className="card ord">
@@ -123,7 +124,7 @@ export const OrdersScreen: React.FC<OrdersScreenProps> = ({
                         </div>
                       )}
 
-                      {ord.lines.some((line) => line.repeatable) && (
+                      {available > 0 && (
                         <div className="of">
                           <button
                             type="button"
@@ -133,10 +134,10 @@ export const OrdersScreen: React.FC<OrdersScreenProps> = ({
                             {isRepeated ? (
                               <>
                                 <Icon name="check" />
-                                <span>В корзине</span>
+                                <span>Открыть корзину</span>
                               </>
                             ) : (
-                              <span>Повторить заказ</span>
+                              <span>Повторить заказ{available < ord.lines.length ? ` · ${available} из ${ord.lines.length}` : ''}</span>
                             )}
                           </button>
                         </div>

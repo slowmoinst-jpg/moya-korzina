@@ -102,6 +102,17 @@ def is_fresh(fetched_at: str | None, now: datetime | None = None,
     return now - taken <= timedelta(hours=max_age_hours() if hours is None else hours)
 
 
+def expires_at_ms(fetched_at: str | None, hours: float | None = None) -> int | None:
+    """Время истечения снимка в Unix-миллисекундах для расчёта на клиенте."""
+    taken = _parse(fetched_at)
+    if taken is None:
+        return None
+    try:
+        return int((taken + timedelta(hours=max_age_hours() if hours is None else hours)).timestamp() * 1000)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
 def before_move(fetched_at: str | None, store_code: str | None) -> bool:
     """Цена точки снята до смены адреса — это цена прежнего магазина."""
     if store_code not in location.ADDRESS_STORES:

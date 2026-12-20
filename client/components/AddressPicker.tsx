@@ -24,7 +24,10 @@ function loadLeafletScript(): Promise<void> {
     const existing = document.querySelector('script[data-leaflet="1"]') as HTMLScriptElement | null;
     if (existing) {
       existing.addEventListener('load', () => resolve(), { once: true });
-      existing.addEventListener('error', () => reject(new Error('Leaflet failed')), { once: true });
+      existing.addEventListener('error', () => {
+        existing.remove();
+        reject(new Error('Leaflet failed'));
+      }, { once: true });
       return;
     }
     const s = document.createElement('script');
@@ -32,7 +35,10 @@ function loadLeafletScript(): Promise<void> {
     s.dataset.leaflet = '1';
     s.async = true;
     s.onload = () => resolve();
-    s.onerror = () => reject(new Error('Leaflet failed'));
+    s.onerror = () => {
+      s.remove();
+      reject(new Error('Leaflet failed'));
+    };
     document.head.appendChild(s);
   });
 }
@@ -51,6 +57,8 @@ export const AddressPicker: React.FC<AddressPickerProps> = ({
   const [searchFailed, setSearchFailed] = useState(false);
   const [showMap, setShowMap] = useState(false);
   const [mapReady, setMapReady] = useState(false);
+  const [mapFailed, setMapFailed] = useState(false);
+  const [mapAttempt, setMapAttempt] = useState(0);
   const [savedNotice, setSavedNotice] = useState(false);
   const [editing, setEditing] = useState(false);
   const formId = useId();
@@ -145,10 +153,17 @@ export const AddressPicker: React.FC<AddressPickerProps> = ({
   useEffect(() => {
     if (!showMap || !mapBoxRef.current) return;
     let active = true;
+    setMapReady(false);
+    setMapFailed(false);
 
     loadLeafletScript()
       .then(() => {
-        if (!active || !mapBoxRef.current || !window.L) return;
+        if (!active || !mapBoxRef.current) return;
+        if (!window.L) {
+          document.querySelector('script[data-leaflet="1"]')?.remove();
+          setMapFailed(true);
+          return;
+        }
         const start: [number, number] = coords || [59.9356, 30.3259];
         const map = window.L.map(mapBoxRef.current, {
           zoomControl: true,
@@ -202,7 +217,10 @@ export const AddressPicker: React.FC<AddressPickerProps> = ({
         window.setTimeout(() => map.invalidateSize(), 120);
       })
       .catch(() => {
-        setMapReady(false);
+        if (active) {
+          setMapReady(false);
+          setMapFailed(true);
+        }
       });
 
     return () => {
@@ -213,7 +231,7 @@ export const AddressPicker: React.FC<AddressPickerProps> = ({
         markerRef.current = null;
       }
     };
-  }, [showMap]);
+  }, [showMap, mapAttempt]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -311,8 +329,19 @@ export const AddressPicker: React.FC<AddressPickerProps> = ({
       {showMap && (
         <div className="spa-map-wrap">
           <div ref={mapBoxRef} className="spa-map-canvas" />
-          {!mapReady && <div className="spa-map-hint">Загружаем карту…</div>}
-          <div className="spa-map-cap">Нажмите на дом или перетащите точку</div>
+          {!mapReady && (
+            <div className="spa-map-hint" role="status">
+              {mapFailed ? (
+                <div>
+                  <span>Не удалось загрузить карту.</span>{' '}
+                  <button type="button" className="bt sm" onClick={() => setMapAttempt((n) => n + 1)}>
+                    Повторить
+                  </button>
+                </div>
+              ) : 'Загружаем карту…'}
+            </div>
+          )}
+          {mapReady && <div className="spa-map-cap">Нажмите на дом или перетащите точку</div>}
         </div>
       )}
     </div>

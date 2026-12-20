@@ -2,12 +2,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildVariantOptions,
+  chargedQuantity,
+  addTopupToBasket,
   getStoreThresholdInfo,
+  getStoreTopupSuggestions,
   pluralGoods,
   pluralGoodsGenitive,
   pluralOrders,
 } from './unifiedBasket';
-import type { ClientBoard } from '../types';
+import type { ClientBoard, WorkspaceSnapshot } from '../types';
 import type { Store, StoreBreakdown, Variant } from '../../src/types';
 
 test('Russian pluralization uses товар/товара/товаров cleanly', () => {
@@ -129,6 +132,7 @@ test('buildVariantOptions aggregates delivery, discounts, cashback, segments, an
   assert.equal(opts.length, 2);
 
   assert.equal(opts[0].isBest, true);
+  assert.equal(opts[0].why, 'Все товары в нескольких заказах');
   assert.equal(opts[0].have, 5);
   assert.equal(opts[0].delivery, 118); // 99 + 19 service_fee
   assert.equal(opts[0].savingsTotal, 80); // 50 promo + 30 bonus
@@ -202,4 +206,66 @@ test('getStoreThresholdInfo prioritizes min_order over free_delivery_from', () =
   );
   assert.equal(belowFree?.type, 'free');
   assert.equal(belowFree?.shortfall, 500);
+});
+
+test('минимальный заказ из живой корзины важнее настройки магазина', () => {
+  const store = { id: 1, code: 'magnit', name: 'Магнит', delivery_fee: 0,
+    free_delivery_from: 0, min_order: 1000, connector_type: 'phone' } as Store;
+  const part = { store_code: 'magnit', subtotal: 800, below_min_order: true,
+    min_order_effective: 1200, delivery: 0 } as StoreBreakdown;
+  const threshold = getStoreThresholdInfo(part, store);
+  assert.equal(threshold?.type, 'min');
+  assert.equal(threshold?.target, 1200);
+  assert.equal(threshold?.shortfall, 400);
+  assert.equal(getStoreThresholdInfo({...part, min_order_effective: undefined}, store)?.shortfall, 200);
+  assert.equal(getStoreThresholdInfo({...part, below_min_order: false}, store), null);
+});
+
+test('добор предлагает действительную цену одной упаковки или килограмма', () => {
+  const snap = {store_code: 'magnit', sku: '1', raw_name: 'Товар', price: 300, unit: 'pcs',
+    weight_g: 400, price_per_kg: null, in_stock: true, source: 'live',
+    fetched_at: new Date().toISOString(), expires_at_ms: Date.now() + 60_000};
+  const product = (id: number, name: string, unit = 'kg') =>
+    ({id, name, unit, weight_g: null, active: true});
+  const ws = {
+    isDemo: false,
+    products: [product(1, 'Сыр'), product(2, 'Весовой'), product(3, 'Нет в наличии'),
+      product(4, 'Устаревший'), product(5, 'Справочный'), product(6, 'Неизвестная фасовка'),
+      product(7, 'Цена за кг'), product(8, 'Порция Ленты'), product(9, 'Дробный вес упаковки')],
+    history: [],
+    prices: {
+      '1': {magnit: {...snap}},
+      '2': {magnit: {...snap, unit: 'kg', weight_g: null, price: 750}},
+      '3': {magnit: {...snap, in_stock: false}},
+      '4': {magnit: {...snap, expires_at_ms: Date.now() - 1}},
+      '5': {magnit: {...snap, source: 'fallback'}},
+      '6': {magnit: {...snap, unit: 'pcs', weight_g: null}},
+      '7': {magnit: {...snap, unit: 'kg', weight_g: null, price: 0, price_per_kg: 800}},
+      '8': {lenta: {...snap, store_code: 'lenta', unit: 'kg', weight_g: 300,
+        price: 225, price_per_kg: 750}},
+      '9': {magnit: {...snap, weight_g: 400.5}},
+    },
+  } as unknown as WorkspaceSnapshot;
+  const suggestions = getStoreTopupSuggestions('magnit', 200, ws, new Set(), 20);
+  assert.deepEqual(suggestions.map(x => x.id).sort(), [1, 2, 7]);
+  const pack = suggestions.find(x => x.id === 1)!;
+  assert.deepEqual([pack.qty, pack.quantityLabel, pack.price], [0.4, '1 уп. (400 г)', 300]);
+  const bulk = suggestions.find(x => x.id === 2)!;
+  assert.deepEqual([bulk.qty, bulk.quantityLabel, bulk.price], [1, '1 кг', 750]);
+  assert.equal(suggestions.find(x => x.id === 7)?.price, 800);
+  const portion = getStoreTopupSuggestions('lenta', 200, ws, new Set())[0];
+  assert.deepEqual([portion.qty, portion.quantityLabel, portion.price], [0.3, '0,3 кг', 225]);
+  assert.equal(getStoreTopupSuggestions('magnit', 200, ws, new Set([1]), 20).some(x => x.id === 1), false);
+
+  const added = addTopupToBasket([], 5, pack, 'magnit');
+  assert.deepEqual(added, [{basket_id: 5, product_id: 1, qty: 0.4, preferred_store: 'magnit'}]);
+  assert.equal(addTopupToBasket(added, 5, pack, 'magnit')[0].qty, 0.8);
+});
+
+
+test('подпись к сумме строки отражает оплачиваемое количество и точную фасовку', () => {
+  assert.equal(chargedQuantity({ unit: 'pcs', qty: 2, weight_g: null }), '2 шт');
+  assert.equal(chargedQuantity({ unit: 'pcs', qty: 1.3, weight_g: 250 }), '2 × 250 г');
+  assert.equal(chargedQuantity({ unit: 'pcs', qty: 1, weight_g: 1250 }), '1,25 кг');
+  assert.equal(chargedQuantity({ unit: 'kg', qty: 0.9, weight_g: 300 }), '0,9 кг');
 });

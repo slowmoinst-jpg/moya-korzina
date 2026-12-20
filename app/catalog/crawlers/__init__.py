@@ -21,6 +21,7 @@
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import logging
 import re
 import time
@@ -36,6 +37,21 @@ log = logging.getLogger(__name__)
 
 USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+
+
+@contextmanager
+def closing_browser(browser):
+    """Закрыть браузер и сохранить исходную ошибку обхода."""
+    try:
+        yield browser
+    except BaseException:
+        try:
+            browser.close()
+        except Exception:
+            log.warning("Не удалось закрыть браузер после ошибки обхода", exc_info=True)
+        raise
+    else:
+        browser.close()
 
 
 class Pace:
@@ -359,6 +375,7 @@ def store_product_rows(chain: str) -> Iterator[dict]:
 
 def registry() -> dict[str, type[Crawler]]:
     """Код сети → класс сборщика. Импорт ленивый, чтобы один сломанный модуль не ронял все."""
+    from app import chains
     from app.catalog.crawlers.dixy import DixyCrawler
     from app.catalog.crawlers.fixprice import FixPriceCrawler
     from app.catalog.crawlers.lenta import LentaCrawler
@@ -373,7 +390,8 @@ def registry() -> dict[str, type[Crawler]]:
 
     return {c.code: c for c in (MagnitCrawler, DixyCrawler, VkusvillCrawler, LentaCrawler,
                                 MetroCrawler, PerekrestokCrawler, VprokCrawler, MonetkaCrawler,
-                                FixPriceCrawler, PyaterochkaCrawler, SamokatCrawler)}
+                                FixPriceCrawler, PyaterochkaCrawler, SamokatCrawler)
+            if chains.is_active(c.code)}
 
 
 def make(code: str, points: list | None = None) -> Crawler:
@@ -387,11 +405,16 @@ def make(code: str, points: list | None = None) -> Crawler:
     надо каждую. Ленте — одну: перечень товаров она отдаёт общий на страну в
     sitemap, а от хаба зависят только карточки, и второй хаб удвоил бы запросы, не
     добавив каталогу ни строки.
+
+    Принимаем и точки с атрибутом code, и просто строки кодов (так зовёт
+    дочерний процесс обхода app/catalog/chain_process.py).
     """
     cls = registry().get(code)
     if not cls:
         raise KeyError(f"для сети «{code}» сборщика нет")
-    codes = [p.code for p in (points or [])]
+    codes = [str(p) if isinstance(p, str) else str(getattr(p, "code", "")).strip()
+             for p in (points or [])]
+    codes = [c for c in codes if c]
     if not codes:
         return cls()
     if code in ("magnit", "metro", "pyaterochka", "samokat"):

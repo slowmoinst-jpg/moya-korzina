@@ -245,6 +245,19 @@ def run_once(only: list[str] | None = None, phones: list[str] | None = None,
     _forget_old(clock, 24 * 3600.0)
     codes = [code for code in chains() if not only or code in only]
     tallies = {code: ChainTally(code) for code in codes}
+    # Пока идёт пересборка единого каталога, её процесс держит пик памяти под
+    # 1.8 ГиБ при лимите контейнера 2.3 ГиБ. Запуск Chromium дозором в это
+    # время добивал бы cgroup до memory.max и ронял бы её в reclaim. Пропускаем
+    # проход: цены обновятся на следующем, через 15 минут.
+    try:
+        from app.catalog.worker import _matching_running
+        matching = _matching_running()
+    except Exception:  # noqa: BLE001 — проверка не должна ронять дозор
+        matching = False
+    if matching:
+        for tally in tallies.values():
+            tally.skipped = "идёт пересборка каталога — проверю на следующем проходе"
+        return list(tallies.values())
     live, skipped = _reachable(codes)
     for code, why in skipped.items():
         tallies[code].skipped = why

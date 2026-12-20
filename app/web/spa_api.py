@@ -16,6 +16,7 @@ import binascii
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -29,10 +30,12 @@ import requests
 from flask import Blueprint, Response, abort, current_app, has_request_context, jsonify, make_response, request, send_file, url_for
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 
-from app import address_search, cartrun, chains, config, db, geo, location, repo, store_accounts, users
+from app import address_search, cartrun, chains, config, db, freshness, geo, location, netprice, repo, store_accounts, users
+from app.chains import is_active as active_store
 from app.catalog import nonfood
 from app.models import Product
 from app.web import apk, auth, device, login as web_login
+from app.web.search_price import search_price
 
 log = logging.getLogger(__name__)
 
@@ -87,7 +90,7 @@ def phone_from_bearer() -> str | None:
     return users.normalize_phone(data["p"])
 
 
-def current_spa_phone() -> str | None:
+def current_spa_phone(*, restore_session: bool = True) -> str | None:
     """Кто пришёл в SPA API: кука сессии или Bearer-токен.
 
     Если SPA вошла по Bearer-токену, а сессионная кука пропала (например, после
@@ -95,10 +98,13 @@ def current_spa_phone() -> str | None:
     куку сессии, чтобы нативные запросы телефона (/api/device/*) не получали 401.
     """
     cookie_phone = auth.current_phone()
-    if cookie_phone:
+    # Запрос принадлежит профилю, который его отправил. При смене профиля
+    # WebView может подставить куку другого пользователя в уже начатый запрос.
+    # Не используем её вместо явно указанного токена, даже если он истёк.
+    if not (request.headers.get("Authorization") or "").strip():
         return cookie_phone
     bearer_phone = phone_from_bearer()
-    if bearer_phone:
+    if restore_session and bearer_phone and not cookie_phone:
         auth.sign_in(bearer_phone)
     return bearer_phone
 
@@ -134,6 +140,11 @@ def _load_json_setting(key: str, default: Any) -> Any:
         return parsed if isinstance(parsed, type(default)) else default
     except (TypeError, ValueError):
         return default
+
+
+def _active_perks() -> dict:
+    perks = _load_json_setting(SETTING_STORE_PERKS, {})
+    return {code: value for code, value in perks.items() if active_store(code)}
 
 
 def _thumbnail_url(digest: str | None) -> str | None:
@@ -205,7 +216,7 @@ def _prices_version() -> int:
     return int(db.query("SELECT COALESCE(MAX(id), 0) AS v FROM store_prices")[0]["v"])
 
 
-def _bulk_latest_prices(product_ids: list[int] | None = None) -> dict[str, dict[str, dict]]:
+def _bulk_latest_prices(product_ids: list[int] | None = None, *, calculation_only: bool = False) -> dict[str, dict[str, dict]]:
     """Все свежие цены по подтверждённым связям одним SQL-запросом (или только для нужных товаров)."""
     params: list = []
     pid_filter = ""
@@ -217,8 +228,11 @@ def _bulk_latest_prices(product_ids: list[int] | None = None) -> dict[str, dict[
         pid_filter = f"AND m.product_id IN ({placeholders})"
         params.extend(clean_ids)
     from app import freshness
-    cutoff = (datetime.now() - timedelta(hours=freshness.max_age_hours())).isoformat(timespec="seconds")
+    now = datetime.now()
+    fresh_hours = freshness.max_age_hours()
+    cutoff = (now - timedelta(hours=fresh_hours)).isoformat(timespec="seconds")
     point = location.point_key()
+    moved = freshness.moment(location.moved_at()) if calculation_only else None
     rows = db.query(
         f"""
         SELECT
@@ -254,22 +268,37 @@ def _bulk_latest_prices(product_ids: list[int] | None = None) -> dict[str, dict[
     for r in rows:
         pid_key = str(int(r["product_id"]))
         code = str(r["store_code"])
-        by_store = prices.setdefault(pid_key, {})
-        if code in by_store:
+        if not active_store(code) or code in prices.get(pid_key, {}):
             continue
-        raw_unit = str(r["unit"] or "pcs")
-        unit = "kg" if raw_unit == "kg" else "pcs"
+        # У весового товара отсутствие единицы не равнозначно упаковке.
+        raw_unit = str(r["unit"] or "").strip().lower()
+        unit = ("kg" if raw_unit in ("kg", "кг") else "pcs") if raw_unit else None
         sku_str = str(r["sku"] or "")
         raw_name_str = str(r["raw_name"] or "")
-        price_val = float(r["price"])
-        ppk_val = float(r["price_per_kg"]) if r["price_per_kg"] is not None else None
+        try:
+            price_val = float(r["price"])
+            ppk_val = float(r["price_per_kg"]) if r["price_per_kg"] is not None else None
+        except (TypeError, ValueError):
+            continue
         raw_source = r["source"]
+        if not math.isfinite(price_val) or (ppk_val is not None and not math.isfinite(ppk_val)):
+            continue
+        if calculation_only and (
+            raw_source == freshness.REFERENCE
+            or not freshness.is_fresh(r["fetched_at"], now=now, hours=fresh_hours)
+            or (code in location.ADDRESS_STORES and moved is not None
+                and (freshness.moment(r["fetched_at"]) is None or freshness.moment(r["fetched_at"]) < moved))
+            or price_val < 0
+            or (price_val <= 0 and not (ppk_val is not None and ppk_val > 0))
+        ):
+            continue
         if raw_source != "cart" and price_val > 0:
             discounted, _coupon = personal.best(code, sku_str, raw_name_str, price_val)
             if discounted < price_val:
                 if ppk_val is not None:
                     ppk_val = round(ppk_val * (discounted / price_val), 2)
                 price_val = discounted
+        by_store = prices.setdefault(pid_key, {})
         by_store[code] = {
             "store_code": code,
             "sku": sku_str,
@@ -280,6 +309,7 @@ def _bulk_latest_prices(product_ids: list[int] | None = None) -> dict[str, dict[
             "price_per_kg": ppk_val,
             "in_stock": bool(r["in_stock"]),
             "fetched_at": str(r["fetched_at"] or _now_iso()),
+            "expires_at_ms": freshness.expires_at_ms(r["fetched_at"], hours=fresh_hours),
             "source": "fallback" if raw_source == "fallback" else "live",
             "from_cart": raw_source == "cart",
         }
@@ -363,12 +393,35 @@ def _serialize_quotes(stores: list, address: str | None) -> dict[str, dict]:
         bonus_bal = tot_pts if (tot_pts is not None and tot_pts > 0) else acc_pts
         raw_link = str(row.link or "").strip()
         cart_link = raw_link if raw_link.startswith(("http://", "https://")) else None
+        # Ссылка на корзину может существовать без денежной сметы: сохраняем её отдельно.
+        # Сумму сети разрешаем использовать лишь после общей проверки netprice и после
+        # последней смены адреса. Совпадение состава проверяет клиент по stamp.
+        checked_total, _ = netprice.check(row, total_cnt) if total_cnt > 0 else (None, "")
+        moved = freshness.moment(location.moved_at())
+        taken = freshness.moment((tot.at or row.finished_at) if tot else None)
+        after_move = moved is None or (taken is not None and taken > moved)
+        totals_usable = bool(status == "ready" and checked_total and after_move)
+        items_at = row.finished_at or row.started_at
+        items_time = freshness.moment(items_at)
+        items_after_move = moved is None or (items_time is not None and items_time > moved)
+        items_confirmed = bool(
+            status == "ready" and total_cnt > 0 and avail == total_cnt
+            and not row.missing and not row.unknown and not row.extra
+            and freshness.is_fresh(items_at) and items_after_move
+        )
+        # Один срок безопасен и для состава, и для денежного итога: когда они
+        # сняты в разное время, доверие к котировке заканчивается по раннему.
+        expiries = [freshness.expires_at_ms(items_at)]
+        if tot and tot.source == cartrun.NETWORK:
+            expiries.append(freshness.expires_at_ms(tot.at or row.finished_at))
+        quote_expires = min(expiries) if all(value is not None for value in expiries) else None
         out[st.code] = {
             "store_code": st.code,
             "status": status,
             "reason": _quote_reason(row),
             "stamp": row.stamp or None,
             "updated_at": row.finished_at or row.started_at or None,
+            "expires_at_ms": quote_expires,
             "address": address,
             "available_count": avail,
             "total_count": total_cnt,
@@ -387,6 +440,8 @@ def _serialize_quotes(stores: list, address: str | None) -> dict[str, dict]:
             "bonus_balance": bonus_bal,
             "bonus_max_use": round(bonus_bal, 2),
             "store_total": float(tot.sum) if (tot and tot.source == cartrun.NETWORK) else None,
+            "totals_usable": totals_usable,
+            "items_confirmed": items_confirmed,
             "source": tot.source if tot else None,
             "note": row.note or None,
             "cart_link": cart_link,
@@ -456,7 +511,7 @@ def serialize_workspace(phone: str) -> dict:
                 "basket_id": bid,
                 "product_id": int(r["product_id"]),
                 "qty": float(r["qty"]),
-                "preferred_store": r.get("preferred_store"),
+                "preferred_store": r.get("preferred_store") if active_store(r.get("preferred_store")) else None,
                 "fallback_product_id": (
                     int(r["fallback_product_id"]) if r.get("fallback_product_id") is not None else None
                 ),
@@ -477,7 +532,7 @@ def serialize_workspace(phone: str) -> dict:
         for p in visible
     ]
     visible_ids = {str(p.id) for p in visible}
-    prices = {pid: values for pid, values in _bulk_latest_prices().items() if pid in visible_ids}
+    prices = {pid: values for pid, values in _bulk_latest_prices(calculation_only=phone != users.DEMO).items() if pid in visible_ids}
 
     last_raw = repo.get_setting(SETTING_LAST_BASKET)
     last_basket_id: int | None = None
@@ -493,7 +548,8 @@ def serialize_workspace(phone: str) -> dict:
 
     store_by_id = {int(s.id): s for s in stores if s.id is not None}
     history_raw = repo.list_history(limit=600)
-    habit_stores = chains.orderable()
+    # Повтор покупки переносит товар в новый список, магазин подберём заново.
+    habit_stores = chains.orderable() | chains.INACTIVE
     history = []
     for h in history_raw:
         sid = int(h["store_id"]) if h.get("store_id") is not None else 0
@@ -537,7 +593,7 @@ def serialize_workspace(phone: str) -> dict:
     pt = location.point()
     connections = _serialize_connections(stores)
     store_quotes = _serialize_quotes(stores, addr)
-    store_perks = _load_json_setting(SETTING_STORE_PERKS, {})
+    store_perks = _active_perks()
     apply_bonuses_raw = repo.get_setting(SETTING_APPLY_BONUSES)
     apply_bonuses = False if apply_bonuses_raw == "0" else True
     repeated = _load_json_setting(SETTING_REPEATED, None)
@@ -620,31 +676,47 @@ def _import_catalog_product(catalog_item_id: int, fallback_data: dict | None = N
     if not name:
         return None
 
-    existing = repo.find_product_by_name(name)
-    if existing and existing.id is not None:
-        if not existing.active:
-            if not rows:
-                return None
-            existing.active = True
-            repo.upsert_product(existing)
-        pid = int(existing.id)
-    else:
-        pid = repo.upsert_product(
-            Product(
-                id=None,
-                name=name,
-                brand=brand,
-                weight_g=float(weight_g) if weight_g is not None else None,
-                unit=unit,
-                category=category,
-                active=True,
-            )
-        )
+    # Название не идентифицирует товар: одинаково могут называться разные
+    # фасовки и даже разные товары одной фасовки. Сначала ищем тот же master;
+    # старую личную карточку без master можно использовать лишь при совпадении
+    # характеристик и отсутствии подтверждённых связей с магазинами.
+    def normalized(value):
+        return str(value or "").strip().casefold()
 
-    try:
-        repo.set_master(pid, catalog_item_id, "catalog")
-    except Exception:  # noqa: BLE001
-        pass
+    weight = float(weight_g) if weight_g is not None else None
+    # Выбор и закрепление карточки — одна транзакция, иначе два параллельных
+    # импорта разных master могут выбрать одну свободную личную карточку.
+    with db.get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        linked = conn.execute(
+            "SELECT * FROM products WHERE master_id=? ORDER BY active DESC, id LIMIT 1",
+            (catalog_item_id,),
+        ).fetchone()
+        candidates = [] if linked else conn.execute(
+            "SELECT * FROM products p WHERE master_id IS NULL AND NOT EXISTS "
+            "(SELECT 1 FROM product_mapping m WHERE m.product_id=p.id AND m.confirmed=1)"
+        ).fetchall()
+        same = [r for r in candidates if normalized(r["name"]) == normalized(name)
+                and normalized(r["brand"]) == normalized(brand)
+                and r["weight_g"] == weight and r["unit"] == unit]
+        existing = linked or (same[0] if len(same) == 1 else None)
+        if existing:
+            if not existing["active"] and not rows:
+                return None
+            pid = int(existing["id"])
+            if not existing["active"]:
+                conn.execute("UPDATE products SET active=1 WHERE id=?", (pid,))
+            if not linked:
+                conn.execute("UPDATE products SET master_id=?, master_method=?, master_at=? WHERE id=?",
+                             (catalog_item_id, "catalog", repo.NOW(), pid))
+        else:
+            cur = conn.execute(
+                "INSERT INTO products (name, brand, weight_g, unit, category, active, master_id, master_method, master_at) "
+                "VALUES (?,?,?,?,?,1,?,?,?)",
+                (name, brand, weight, unit, category, catalog_item_id, "catalog", repo.NOW()),
+            )
+            pid = int(cur.lastrowid)
+        conn.commit()
 
     for r in rows:
         chain = str(r.get("chain") or "").strip().lower()
@@ -662,7 +734,10 @@ def _import_catalog_product(catalog_item_id: int, fallback_data: dict | None = N
         )
         repo.confirm_mapping(pid, sp_id, confirmed=True, method="master")
         price_val = r.get("price")
-        if price_val is not None:
+        # first_seen — дата появления карточки, а не наблюдения цены. Каталог
+        # может нести старую цену из базы без подтверждения сети (price_seen=None).
+        price_seen = r.get("price_seen")
+        if price_val is not None and price_seen:
             try:
                 p_num = float(price_val)
                 if p_num > 0:
@@ -670,7 +745,7 @@ def _import_catalog_product(catalog_item_id: int, fallback_data: dict | None = N
                         sp_id,
                         p_num,
                         in_stock=bool(r.get("in_stock")),
-                        fetched_at=r.get("price_seen") or r.get("first_seen"),
+                        fetched_at=price_seen,
                         source="live",
                     )
             except (TypeError, ValueError):
@@ -680,10 +755,15 @@ def _import_catalog_product(catalog_item_id: int, fallback_data: dict | None = N
 
 # ---------- сохранение снимка SPA обратно в SQLite ----------
 
-def _apply_sync(body: dict) -> None:
-    """Применить изменения от SPA к реальной SQLite-базе рабочего места."""
+class UnknownBasketProduct(ValueError):
+    """The submitted basket contains a line that has no persistent product."""
+
+
+def _apply_sync(body: dict) -> bool:
+    """Применить правки и сообщить, нужно ли вернуть клиенту постоянные ID."""
     # 1. Товары (включая новые из каталога с отрицательными временными ID)
     pid_map: dict[int, int] = {}
+    skipped_archived = False
     existing_pids = {int(p.id) for p in repo.list_products(active_only=False) if p.id is not None}
     raw_products = body.get("products")
     if isinstance(raw_products, list):
@@ -763,6 +843,7 @@ def _apply_sync(body: dict) -> None:
                 conn.execute("DELETE FROM baskets WHERE id=?", (obsolete,))
 
             if isinstance(raw_items, dict):
+                store_codes = {s.code for s in repo.list_stores()}
                 active_pids = {
                     int(r["id"]) for r in conn.execute("SELECT id FROM products WHERE active=1")
                 }
@@ -793,16 +874,31 @@ def _apply_sync(body: dict) -> None:
                         except (TypeError, ValueError):
                             continue
                         real_pid = pid_map.get(orig_pid, orig_pid)
-                        if real_pid not in valid_pids or qty <= 0:
+                        if qty <= 0:
                             continue
+                        if real_pid not in valid_pids:
+                            if real_pid in existing_pids:
+                                # Older snapshots can still contain deliberately
+                                # archived receipt lines. Do not resurrect them.
+                                skipped_archived = True
+                                continue
+                            # Roll back the basket transaction, including deleted rows.
+                            raise UnknownBasketProduct(orig_pid)
                         fb = item.get("fallback_product_id")
-                        fb_id = int(fb) if (fb is not None and int(fb) in valid_pids) else None
-                        preferred_store = item.get("preferred_store", previous_stores.get(real_pid))
-                        if not isinstance(preferred_store, str) or preferred_store not in chains.orderable():
-                            preferred_store = None
+                        fb_id = pid_map.get(int(fb), int(fb)) if fb is not None else None
+                        if fb_id not in valid_pids:
+                            fb_id = None
+                        previous = previous_stores.get(real_pid)
+                        preferred_store = item.get("preferred_store", previous)
+                        if not isinstance(preferred_store, str) or preferred_store not in store_codes:
+                            # Старая привязка скрыта. Синхронизация не переносит её на новые товары.
+                            preferred_store = previous if previous and not active_store(previous) else None
                         conn.execute(
-                            "INSERT OR REPLACE INTO basket_items (basket_id, product_id, qty, fallback_product_id, preferred_store)"
-                            " VALUES (?,?,?,?,?)",
+                            "INSERT INTO basket_items (basket_id, product_id, qty, fallback_product_id, preferred_store)"
+                            " VALUES (?,?,?,?,?) ON CONFLICT(basket_id, product_id) DO UPDATE SET "
+                            "qty=ROUND(basket_items.qty + excluded.qty, 3), "
+                            "fallback_product_id=COALESCE(excluded.fallback_product_id, basket_items.fallback_product_id), "
+                            "preferred_store=COALESCE(excluded.preferred_store, basket_items.preferred_store)",
                             (real_bid, real_pid, qty, fb_id, preferred_store),
                         )
             conn.commit()
@@ -828,7 +924,10 @@ def _apply_sync(body: dict) -> None:
     # 3. Адрес и точка на карте
     if "address" in body:
         addr = str(body.get("address") or "").strip() or None
+        previous_addr = (location.address() or "").strip()
         location.save_address(addr)
+        if previous_addr and not addr:
+            repo.set_setting(location.KEY_MOVED, repo.NOW())
     if "point" in body:
         pt = body.get("point")
         if isinstance(pt, (list, tuple)) and len(pt) == 2:
@@ -856,10 +955,10 @@ def _apply_sync(body: dict) -> None:
 
     # 5. Перки/скидки/бонусы сетей и флаг списания бонусов
     if isinstance(body.get("storePerks"), dict):
-        repo.set_setting(
-            SETTING_STORE_PERKS,
-            json.dumps(body["storePerks"], ensure_ascii=False),
-        )
+        saved = _load_json_setting(SETTING_STORE_PERKS, {})
+        perks = {code: value for code, value in saved.items() if not active_store(code)}
+        perks.update({code: value for code, value in body["storePerks"].items() if active_store(code)})
+        repo.set_setting(SETTING_STORE_PERKS, json.dumps(perks, ensure_ascii=False))
     if "applyBonuses" in body:
         repo.set_setting(SETTING_APPLY_BONUSES, "1" if body["applyBonuses"] else "0")
 
@@ -869,8 +968,10 @@ def _apply_sync(body: dict) -> None:
     if isinstance(raw_cards, list) and isinstance(raw_offers, list):
         valid_store_ids = {int(s.id) for s in repo.list_stores() if s.id is not None}
         with db.get_conn() as conn:
-            conn.execute("DELETE FROM offers")
-            conn.execute("DELETE FROM cards")
+            # Клиент видит только действующие сети, поэтому не стираем
+            # скрытые предложения оставшихся карт при синхронизации.
+            conn.executemany("DELETE FROM offers WHERE store_id=?", [(sid,) for sid in valid_store_ids])
+            existing_cards = {r[0] for r in conn.execute("SELECT id FROM cards")}
             card_id_map: dict[int, int] = {}
             for c in raw_cards:
                 if not isinstance(c, dict):
@@ -882,12 +983,15 @@ def _apply_sync(body: dict) -> None:
                 bank = str(c.get("bank") or "Банк").strip() or "Банк"
                 name = str(c.get("name") or "Карта").strip() or "Карта"
                 if cid > 0:
-                    conn.execute("INSERT INTO cards (id, bank, name) VALUES (?,?,?)", (cid, bank, name))
+                    conn.execute("INSERT INTO cards (id, bank, name) VALUES (?,?,?) ON CONFLICT(id)"
+                                 " DO UPDATE SET bank=excluded.bank, name=excluded.name", (cid, bank, name))
                     card_id_map[cid] = cid
                 else:
                     cur = conn.execute("INSERT INTO cards (bank, name) VALUES (?,?)", (bank, name))
                     card_id_map[cid] = int(cur.lastrowid)
 
+            removed_cards = existing_cards - set(card_id_map.values())
+            conn.executemany("DELETE FROM cards WHERE id=?", [(cid,) for cid in removed_cards])
             for o in raw_offers:
                 if not isinstance(o, dict):
                     continue
@@ -920,6 +1024,11 @@ def _apply_sync(body: dict) -> None:
                     ),
                 )
             conn.commit()
+
+
+    return skipped_archived or any(pid != saved for pid, saved in pid_map.items()) or any(
+        bid != saved for bid, saved in basket_id_map.items()
+    )
 
 
 # ---------- поиск по личной базе и единому каталогу data/catalog.db ----------
@@ -985,8 +1094,8 @@ def _search_relevance(query: str, name: str, category: str | None = None) -> int
 def _search_order(item: dict, chain: str | None, query: str = "", chains: set[str] | None = None) -> tuple:
     allowed = {chain} if chain else chains
     prices = [p for code, p in item["prices"].items() if not allowed or code in allowed]
-    minimum = min((p["price"] for p in prices if p["price"] > 0
-                   and (not item["available"] or p["in_stock"])), default=float("inf"))
+    minimum = min((value for p in prices if (not item["available"] or p["in_stock"])
+                   and (value := search_price(p)) is not None), default=float("inf"))
     rel = _search_relevance(query, item["product"].get("name") or "", item["product"].get("category"))
     return not item["product"]["previouslyBought"], not item["available"], rel, minimum
 
@@ -997,6 +1106,11 @@ def _search_products(query: str, limit: int = 30, chain: str | None = None,
     if len(q) < 2:
         return []
     allowed_chains: set[str] | None = {chain} if chain else (set(chains) if chains else None)
+    if allowed_chains:
+        allowed_chains = {code for code in allowed_chains if active_store(code)}
+        if not allowed_chains:
+            return []
+
     def normalized(s: str) -> str:
         s = re.sub(r"\bяйцо\b", "яйца", s.casefold())
         return re.sub(r"\bc([012])\b", r"с\1", s)
@@ -1025,16 +1139,17 @@ def _search_products(query: str, limit: int = 30, chain: str | None = None,
             p_prices = {code: price for code, price in raw_prices.items() if code in allowed_chains}
             # Личный товар без цен вообще (только что добавлен/из чека) оставляем;
             # если цены есть только в неподключённых сетях — скрываем.
-            if raw_prices and not any(s.get("in_stock") and s.get("price", 0) > 0 for s in p_prices.values()):
+            if raw_prices and not any(s.get("in_stock") and search_price(s) is not None for s in p_prices.values()):
                 continue
         else:
             p_prices = raw_prices
-        chains_n = sum(bool(s["in_stock"] and s["price"] > 0) for s in p_prices.values())
-        small_parts = [x for x in ("кг" if p.unit == "kg" else "шт", p.brand or "") if x]
-        if chain and not (p_prices.get(chain, {}).get("in_stock") and p_prices[chain]["price"] > 0):
+        chains_n = sum(bool(s["in_stock"] and search_price(s) is not None) for s in p_prices.values())
+        size = f"{p.weight_g:g} г" if p.weight_g else "на вес" if p.unit == "kg" else "шт"
+        small_parts = [x for x in (size, p.brand or "") if x]
+        if chain and not (p_prices.get(chain, {}).get("in_stock") and search_price(p_prices[chain]) is not None):
             continue
         if chains_n:
-            small_parts.append(f"в {chains_n} сет.")
+            small_parts.append("в 1 сети" if chains_n == 1 else f"в {chains_n} сетях")
         else:
             small_parts.append("нет подтверждённого предложения")
         results.append(
@@ -1096,7 +1211,9 @@ def _search_products(query: str, limit: int = 30, chain: str | None = None,
                     [item_id for item_id, _, _ in candidate_hits], conn=conn
                 )
                 for item_id, name, h in candidate_hits:
-                    rows = rows_by_item.get(item_id) or []
+                    rows = [r for r in rows_by_item.get(item_id) or [] if active_store(r.get("chain"))]
+                    if not rows:
+                        continue
                     cat_prices: dict[str, dict] = {}
                     photo_url: str | None = None
                     for r in rows:
@@ -1123,11 +1240,13 @@ def _search_products(query: str, limit: int = 30, chain: str | None = None,
                             "sku": str(r.get("sku") or ""),
                             "raw_name": str(r.get("name") or name),
                             "price": pv,
-                            "unit": "kg" if r.get("unit") == "kg" else "pcs",
+                            "unit": ("kg" if r.get("unit") in ("kg", "кг") else "pcs") if r.get("unit") else None,
                             "weight_g": float(r["weight_g"]) if r.get("weight_g") is not None else None,
                             "price_per_kg": None,
                             "in_stock": stock,
                             "fetched_at": str(r.get("price_seen") or r.get("first_seen") or ""),
+                            # first_seen подтверждает товар, а не наблюдение цены.
+                            "expires_at_ms": freshness.expires_at_ms(r.get("price_seen")),
                             "source": "live",
                         }
                     if chain and not cat_prices.get(chain, {}).get("in_stock"):
@@ -1136,9 +1255,10 @@ def _search_products(query: str, limit: int = 30, chain: str | None = None,
                         continue
                     chains_n = sum(bool(s["in_stock"]) for s in cat_prices.values())
                     unit = "kg" if h.get("unit") == "kg" else "pcs"
-                    small_parts = [x for x in ("кг" if unit == "kg" else "шт", h.get("brand") or "") if x]
+                    size = f"{float(h['weight_g']):g} г" if h.get("weight_g") else "на вес" if unit == "kg" else "шт"
+                    small_parts = [x for x in (size, h.get("brand") or "") if x]
                     if chains_n:
-                        small_parts.append(f"каталог · {chains_n} сет.")
+                        small_parts.append("каталог · в 1 сети" if chains_n == 1 else f"каталог · в {chains_n} сетях")
                     else:
                         small_parts.append("цена не подтверждена")
                     pid = personal_ids.get(item_id, -item_id)
@@ -1180,14 +1300,11 @@ def _search_products(query: str, limit: int = 30, chain: str | None = None,
 
     results.sort(key=lambda item: _search_order(item, chain, q, allowed_chains))
     visible: list[dict] = []
-    names: set[str] = set()
     ids: set[int] = set()
     for row in results:
-        key = row["product"]["name"].strip().casefold()
         pid = row["product"]["id"]
-        if key not in names and pid not in ids:
+        if pid not in ids:
             visible.append(row)
-            names.add(key)
             ids.add(pid)
             if len(visible) == limit:
                 break
@@ -1455,8 +1572,16 @@ def register_routes(bp: Blueprint) -> None:
         if not isinstance(body, dict):
             return _json({"ok": False, "error": "Ожидается JSON-объект"}, 400)
 
+        # Older APKs don't send an owner. New clients cannot replay a queued
+        # write with the next profile's token after switching accounts.
+        if "workspacePhone" in body and body["workspacePhone"] != phone:
+            return _json({"ok": False, "error": "Профиль изменился. Войдите в нужный профиль."}, 409)
+
         prev_bid, prev_stamp = _active_basket_id_and_stamp()
-        _apply_sync(body)
+        try:
+            ids_changed = _apply_sync(body)
+        except UnknownBasketProduct:
+            return _json({"ok": False, "error": "Товар не найден. Удалите его из списка и выберите заново."}, 422)
         next_bid, next_stamp = _active_basket_id_and_stamp()
         server_started: list[str] = []
         if next_bid is not None and next_stamp and (
@@ -1468,7 +1593,135 @@ def register_routes(bp: Blueprint) -> None:
             "syncedAt": _now_iso(),
             "basketStamp": next_stamp,
             "serverStarted": server_started,
+            # New catalog entries have negative IDs only on the search screen.
+            # The phone plan and the split cart link both require actual IDs.
+            **({"snapshot": serialize_workspace(phone)} if ids_changed else {}),
         })
+
+    @bp.route("/cart-link", methods=["POST"])
+    def spa_cart_link():
+        """Ссылка только на выбранную часть текущей корзины, без цен от клиента."""
+        import math
+        from urllib.parse import urlsplit
+
+        from app import purchase, service
+        from app.connectors import lenta, vkusvill
+        from app.models import BasketLine
+
+        phone = current_spa_phone()
+        if not phone:
+            return _json({"ok": False, "error": "Требуется вход"}, 401)
+        if phone == users.DEMO:
+            return _json({"ok": False, "error": "В демо ссылку на магазин создать нельзя."}, 403)
+        users.open_workspace(phone)
+
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict):
+            return _json({"ok": False, "error": "Ожидается JSON-объект."}, 400)
+        code, basket, stamp, ids = (body.get("store"), body.get("basket"),
+                                    body.get("stamp"), body.get("productIds"))
+        limits = {"lenta": lenta.CART_LIMIT, "vkusvill": vkusvill.CART_LIMIT}
+        if not isinstance(code, str) or code not in limits:
+            return _json({"ok": False, "error": "Ссылка доступна только для Ленты и ВкусВилла."}, 400)
+        if type(basket) is not int or basket <= 0 or not isinstance(stamp, str) or not re.fullmatch(r"[0-9a-f]{12}", stamp):
+            return _json({"ok": False, "error": "Укажите корзину и её актуальный отпечаток."}, 400)
+        if not isinstance(ids, list) or not ids or any(type(pid) is not int or pid <= 0 for pid in ids):
+            return _json({"ok": False, "error": "Выберите товары из текущей корзины."}, 400)
+        if len(ids) != len(set(ids)):
+            return _json({"ok": False, "error": "Один товар указан несколько раз."}, 400)
+        if len(ids) > limits[code]:
+            return _json({"ok": False, "error": f"В одну ссылку этой сети помещается не больше {limits[code]} позиций."}, 400)
+
+        active_id, active_stamp = _active_basket_id_and_stamp()
+        if active_id != basket or active_stamp != stamp:
+            return _json({"ok": False, "error": "Корзина или адрес изменились. Обновите выбор и попробуйте снова."}, 409)
+        store = repo.get_store(code)
+        if not store:
+            return _json({"ok": False, "error": "Магазин не найден."}, 422)
+        items = {int(item["product_id"]): item for item in repo.basket_items(basket)}
+        if any(pid not in items for pid in ids):
+            return _json({"ok": False, "error": "Выбранного товара нет в текущей корзине."}, 400)
+
+        lines = []
+        signatures = {}
+        mappings = {}
+        skus = set()
+        for pid in ids:
+            item = items[pid]
+            mapping = repo.confirmed_mapping(pid, store.id)
+            sku = str((mapping or {}).get("sku") or "")
+            if not re.fullmatch(r"[0-9]{1,32}", sku) or int(sku) <= 0:
+                return _json({"ok": False, "error": "Не для всех выбранных товаров найден подтверждённый артикул магазина."}, 422)
+            if int(sku) in skus:
+                return _json({"ok": False, "error": "Несколько выбранных товаров связаны с одним артикулом магазина."}, 422)
+            skus.add(int(sku))
+            try:
+                qty = float(item["qty"])
+                pack = float(mapping.get("weight_g") or 0)
+            except (TypeError, ValueError, OverflowError):
+                return _json({"ok": False, "error": "Не удалось определить количество или фасовку товара."}, 422)
+            if not math.isfinite(qty) or qty <= 0 or not math.isfinite(pack):
+                return _json({"ok": False, "error": "Не удалось определить количество или фасовку товара."}, 422)
+            unit = str(item.get("unit") or "pcs")
+            shop_unit = str(mapping.get("unit") or "").lower() or None
+            if unit not in ("pcs", "kg"):
+                return _json({"ok": False, "error": "Не удалось определить единицу товара."}, 422)
+            send_unit, send_qty = unit, qty
+            if unit == "pcs" and shop_unit == "kg":
+                try:
+                    reference_grams = float(item.get("weight_g") or 0)
+                except (TypeError, ValueError, OverflowError):
+                    reference_grams = 0
+                if not math.isfinite(reference_grams) or reference_grams <= 0:
+                    return _json({"ok": False, "error": "Неизвестен вес штуки для товара, который сеть продаёт на вес."}, 422)
+                send_unit, send_qty = "kg", qty * reference_grams / 1000
+                if not math.isfinite(send_qty):
+                    return _json({"ok": False, "error": "Не удалось определить количество товара."}, 422)
+            if send_unit == "kg" and shop_unit != "kg" and pack <= 0:
+                return _json({"ok": False, "error": "Для весового товара неизвестна фасовка магазина."}, 422)
+            if send_unit == "kg" and shop_unit == "kg":
+                amount = send_qty
+            else:
+                amount, _ = purchase.pieces(send_qty, shop_unit, pack or None, send_unit, limit=None)
+            if code == "vkusvill" and (amount < vkusvill.MIN_QTY or amount > vkusvill.MAX_QTY
+                                         or abs(amount - round(amount, 2)) > 1e-9):
+                return _json({"ok": False, "error": "Количество товара не помещается в одну ссылку ВкусВилла."}, 422)
+            lines.append(BasketLine(product_id=pid, name=str(item["name"]), unit=send_unit,
+                                    qty=send_qty, title=str(item.get("title") or "")))
+            signatures[pid] = (item["name"], item.get("title"), item.get("unit"), item.get("weight_g"), qty,
+                               mapping.get("id"), sku, mapping.get("unit"), mapping.get("weight_g"))
+            mappings[pid] = dict(mapping)
+
+        try:
+            link = service.cart_link(code, lines, strict=True, mappings=mappings)
+        except Exception:  # noqa: BLE001 — ошибка сети не должна отдавать неполную ссылку
+            log.warning("Не удалось создать ссылку корзины %s", code, exc_info=True)
+            link = None
+
+        active_id, active_stamp = _active_basket_id_and_stamp()
+        latest_items = {int(item["product_id"]): item for item in repo.basket_items(basket)}
+        if active_id != basket or active_stamp != stamp:
+            return _json({"ok": False, "error": "Корзина или адрес изменились. Обновите выбор и попробуйте снова."}, 409)
+        for pid, signature in signatures.items():
+            item = latest_items.get(pid)
+            mapping = repo.confirmed_mapping(pid, store.id)
+            if not item or not mapping or (item["name"], item.get("title"), item.get("unit"), item.get("weight_g"),
+                    float(item["qty"]), mapping.get("id"), str(mapping.get("sku") or ""),
+                    mapping.get("unit"), mapping.get("weight_g")) != signature:
+                return _json({"ok": False, "error": "Данные товаров изменились. Обновите выбор и попробуйте снова."}, 409)
+
+        try:
+            parsed = urlsplit(link if isinstance(link, str) else "")
+            host = (parsed.hostname or "").lower()
+            domain = {"lenta": "lenta.com", "vkusvill": "vkusvill.ru"}[code]
+            valid_url = (isinstance(link, str) and not re.search(r"[\x00-\x20\x7f]", link)
+                         and parsed.scheme == "https" and not parsed.username and not parsed.password
+                         and parsed.port in (None, 443) and (host == domain or host.endswith("." + domain)))
+        except ValueError:
+            valid_url = False
+        if not valid_url:
+            return _json({"ok": False, "error": "Не удалось получить ссылку на все выбранные товары. Попробуйте позже."}, 424)
+        return _json({"ok": True, "url": link, "stamp": stamp})
 
     @bp.route("/runs", methods=["GET"])
     def spa_runs():
@@ -1503,9 +1756,11 @@ def register_routes(bp: Blueprint) -> None:
             if target_bid is not None:
                 items = repo.basket_items(target_bid)
                 pids = [int(it["product_id"]) for it in items if it.get("product_id") is not None]
-                prices_payload = _bulk_latest_prices(pids)
+                prices_payload = _bulk_latest_prices(pids, calculation_only=phone != users.DEMO)
+                for pid in pids:
+                    prices_payload.setdefault(str(pid), {})
             else:
-                prices_payload = _bulk_latest_prices()
+                prices_payload = _bulk_latest_prices(calculation_only=phone != users.DEMO)
 
         return _json(
             {
@@ -1514,7 +1769,7 @@ def register_routes(bp: Blueprint) -> None:
                 "connections": _serialize_connections(stores),
                 "prices": prices_payload,
                 "pricesVersion": current_pv,
-                "storePerks": _load_json_setting(SETTING_STORE_PERKS, {}),
+                "storePerks": _active_perks(),
                 "applyBonuses": False if apply_bonuses_raw == "0" else True,
                 "basketStamp": active_stamp or None,
                 "syncedAt": _now_iso(),
@@ -1554,7 +1809,7 @@ def register_routes(bp: Blueprint) -> None:
         if not current_spa_phone():
             return _json({"ok": False, "error": "Требуется вход"}, 401)
         from app.catalog import store
-        rows = store.rows_by_skus([(chain, sku)])
+        rows = store.rows_by_skus([(chain, sku)]) if active_store(chain) else []
         return _json({"ok": True, "photo": _thumbnail_url(rows[0].get("photo_digest")) if rows else None})
 
     @bp.route("/replacements", methods=["GET", "POST"])
@@ -1568,7 +1823,8 @@ def register_routes(bp: Blueprint) -> None:
         args = request.args
         codes = list(dict.fromkeys(args.getlist("store")))
         unit, original = args.get("unit"), args.get("exclude", type=int)
-        if (not 1 <= len(codes) <= 2 or any(code not in chains.orderable() for code in codes)
+        active_codes = {s.code for s in repo.list_stores()}
+        if (not 1 <= len(codes) <= 2 or any(code not in active_codes for code in codes)
                 or unit not in ("pcs", "kg") or not original):
             return _json({"ok": False, "error": "Выберите вариант корзины заново"}, 400)
         q = (args.get("q") or "").strip()[:200]
@@ -1583,6 +1839,8 @@ def register_routes(bp: Blueprint) -> None:
                                    sku=sku if choosing else None, selected=pid if choosing else None, observed_stores=observed_stores)
         for row in rows:
             row["product"]["photo"] = _thumbnail_url(row["product"]["photo"])
+            for snap in row.get("prices", {}).values():
+                snap["expires_at_ms"] = freshness.expires_at_ms(snap.get("fetched_at"))
         if choosing:
             row = rows[0] if rows else None
             if row and replacements.materialize(row, codes[0]):

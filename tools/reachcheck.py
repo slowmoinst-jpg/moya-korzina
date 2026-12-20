@@ -36,7 +36,6 @@ TARGETS = {
     "perekrestok": "https://www.perekrestok.ru/cat/121/p/"
                    "maslo-slivocnoe-icalki-krestanskoe-72-5-500g-3636734",
     "fixprice": "https://fix-price.com/catalog/produkty-i-napitki",
-    "vprok": "https://www.vprok.ru/catalog/2050/molochnoe-yaytsa",
     "pyaterochka": "https://5ka.ru/catalog/",
     "samokat": "https://samokat.ru/",
     "monetka": "https://monetka.ru/",

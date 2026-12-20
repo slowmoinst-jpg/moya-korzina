@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 from itertools import combinations, product
+from math import floor
 
 from app.models import BasketLine, Offer, Store, StoreBreakdown, Variant, VariantLine
 from app.optimizer.calc import best_offer, store_total
@@ -77,6 +78,7 @@ def _cost_fn(store: Store, offers: list[Offer], handover: float = 0.0):
                 d = subtotal * percent
                 if d > cap_left:
                     d = cap_left
+                d = floor(d + 0.50000001)
                 if d > discount:
                     discount = d
         return value - discount + handover_cents

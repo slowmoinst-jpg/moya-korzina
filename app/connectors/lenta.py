@@ -1,44 +1,12 @@
 """Коннектор Ленты поверх её MCP-сервера: https://mcp.lenta.com/mcp.
 
-Лента — единственная из проверенных сетей, которая отдаёт ОСТАТОК ЧИСЛОМ. Поэтому
-здесь in_stock не догадка, а факт: «stock: 119» значит сто девятнадцать штук на
-витрине выбранной точки, «stock: 0» — что этой позиции там нет.
+MCP принимает пару координат или storeId; текстовый адрес больше не поддерживается.
+Пока точка задана координатами, поиск сам выбирает продуктовый хаб, а фактический
+storeId возвращает в ответе. Нельзя заранее выбирать более дальний гипермаркет и
+выдавать его цены за ближайший магазин. Ответы кэшируются с привязкой к точке.
 
-Три особенности, которые определяют устройство модуля.
-
-Первая: сервер не хранит сессию и требует адрес или storeId В КАЖДОМ вызове. И это
-не помеха, а ровно то, что нужно продукту: адрес приходит ОТ КЛИЕНТА и едет
-параметром запроса (app.models.Location), никакой учётной записи для этого не надо.
-Запасное значение в config.yaml остаётся для установки «для себя», где адрес и
-правда один. Без адреса цены спрашивать бессмысленно — они у каждой точки свои.
-Проверено 13.09.2026: молоко Простоквашино 2,5 % стоит 90,99 ₽ на Ходынском
-бульваре в Москве (обычная 124,99, скидка 27 %) и 91,99 ₽ в Екатеринбурге (обычная
-108,99, скидка 16 %). Различается не только цена, но и глубина акции.
-
-При этом адрес разрешается ОДИН РАЗ. storefront_resolve_store отдаёт по адресу
-магазины рядом и отдельно называет, какой из них Лента берёт хабом доставки
-(suggested.delivery). Его aliasId и есть storeId витрины — так написано в схеме
-самих инструментов («aliasId из storefront_resolve_store, не Monolith id»), и так
-проверено 16.09.2026: поиск «молоко» по адресу «Москва, Ходынский бульвар 4» и по
-storeId 291 отдал одни и те же десять позиций с теми же ценами, а в ответе на
-поиск по адресу сервер сам вернул storeId 291. Поэтому _where() спрашивает адрес
-у resolve_store (ответ лежит в файловом кэше), а поиск и карточки ходят по коду
-хаба: ключи их кэша строятся по storeId, и два написания одного адреса не
-удваивают запросов. Не разрешился адрес — уходит сам адрес, витрина принимает и
-его. Подводные камни кодов — в _where().
-
-Вторая: поиск ОТДАЁТ ЦЕНУ. Запись от 13.09 «у всех найденных позиций price = 0»
-устарела: 16.09.2026 storefront_products_search по «молоко» вернул у всех десяти
-позиций price, priceRegular, discountPercent, stock, package, slug, url (например
-id 671969: 91,99 ₽ при обычной 106,99, скидка 14 %, остаток 64) — ровно те же
-поля, что у storefront_product_details. Двухходовка «поиск, потом карточка» ради
-цены не нужна: карточка остаётся инструментом для уже известного id (get_prices),
-а ноль в цене поиска значит то же, что и в карточке, — «в этой точке не продаётся».
-
-Третья появилась 15.09.2026: storefront_cart_link_create, ссылка на готовую корзину
-(см. cart_link ниже). Ещё 13.09 инструментов было четыре, теперь пять — значит Лента
-стала второй сетью после ВкусВилла, куда корзина уезжает целиком, а не по одной
-карточке.
+Поиск отдаёт цену и числовой остаток, карточка — дополнительные сведения о товаре.
+Доступен также инструмент создания ссылки на корзину (см. cart_link).
 """
 from __future__ import annotations
 
@@ -79,34 +47,46 @@ def _code(value) -> int | None:
         return None
 
 
-def resolve_address(address: str) -> dict:
-    """Ответ storefront_resolve_store целиком: addressUsed, latitude, longitude, hubs, suggested.
+def _coordinates(latitude, longitude) -> tuple[float, float] | None:
+    """Только целая, конечная и допустимая пара координат."""
+    try:
+        lat, lon = float(latitude), float(longitude)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(lat) and math.isfinite(lon)) or not (-90 <= lat <= 90 and -180 <= lon <= 180):
+        return None
+    return None if lat == 0 and lon == 0 else (lat, lon)
 
-    Один сетевой вызов на адрес: ответ ложится в файловый кэш, и из него читают и
-    nearest_stores (проверка адреса на экране), и delivery_hub (код для цен).
-    Пустой словарь — сервер не ответил или адрес не разобран.
-    """
-    # Пробелы схлопнуты, регистр в ключе кэша не важен: «Москва,  Ходынский» и
-    # «москва, ходынский» — один адрес, и второй раз спрашивать Ленту о нём незачем.
-    address = " ".join((address or "").split())
+
+def _point_for(address: str, latitude=None, longitude=None) -> tuple[float, float] | None:
+    # Частичную или некорректную пару не дополняем другой точкой.
+    if latitude is not None or longitude is not None:
+        return _coordinates(latitude, longitude)
     if not address:
+        return None
+    from app import geo
+    point = geo.coords(address)
+    return _coordinates(*point) if point and len(point) == 2 else None
+
+
+def resolve_address(address: str, latitude=None, longitude=None) -> dict:
+    """Хабы по координатам адреса; текст адреса сам MCP больше не принимает."""
+    address = " ".join((address or "").split())
+    point = _point_for(address, latitude, longitude)
+    if not point:
         return {}
+    lat, lon = point
     answer = mcp_client.call_tool(MCP_URL, "lenta", "storefront_resolve_store",
-                                  {"address": address}, cache_key=f"stores:{address.lower()}")
+                                  {"latitude": lat, "longitude": lon},
+                                  cache_key=f"stores:coords:{lat!r},{lon!r}")
     return mcp_client.ok_payload(answer) or {}
 
 
 def delivery_hub(address: str) -> int | None:
-    """Код хаба доставки для адреса из storefront_resolve_store.
+    """Кандидат для фонового обхода: ближайший продуктовый хаб из списка MCP.
 
-    До ~сентября 2026 ответ содержал ``suggested.delivery.aliasId``. После
-    обновления MCP поле ``suggested`` исчезло — вместо него массив ``hubs``
-    с типами магазинов (shopType / format). Формат DY (delivery) каталог не
-    отдаёт (поиск возвращает 0 позиций), рабочие форматы — HM (гипермаркет),
-    SM (супермаркет), EC (эконом). Берём первый подходящий.
-
-    Единственный код, который стоит отдавать витрине как storeId (почему — в _where).
-    None — адрес не разобран или сервер молчит; тогда спрашивают самим адресом.
+    Это не гарантия выбора витрины: сам поиск с координатами может перейти к
+    следующему хабу, если в ближайшем нет ассортимента.
     """
     data = resolve_address(address)
 
@@ -115,7 +95,7 @@ def delivery_hub(address: str) -> int | None:
     if isinstance(suggested, dict):
         delivery = suggested.get("delivery")
         if isinstance(delivery, dict):
-            code = _code(delivery.get("aliasId"))
+            code = _code(delivery.get("aliasId") or delivery.get("storeId"))
             if code is not None:
                 return code
 
@@ -132,89 +112,59 @@ def delivery_hub(address: str) -> int | None:
 _HUB_PRIORITY = ("HM", "SM", "EC")
 
 
+def _best_hub_info(hubs: list[dict]) -> dict | None:
+    """Ближайший продуктовый хаб; при отсутствии расстояния сохраняем прежний приоритет."""
+    valid = [h for h in hubs if isinstance(h, dict) and
+             (h.get("shopType") in _HUB_PRIORITY or h.get("format") in ("hyper", "super", "econom")) and
+             _code(h.get("storeId") or h.get("aliasId")) is not None]
+    def rank(hub):
+        try:
+            distance = float(hub.get("distance"))
+            if not math.isfinite(distance) or distance < 0:
+                distance = math.inf
+        except (TypeError, ValueError):
+            distance = math.inf
+        kind = hub.get("shopType")
+        priority = _HUB_PRIORITY.index(kind) if kind in _HUB_PRIORITY else len(_HUB_PRIORITY)
+        return distance, priority
+    return min(valid, key=rank) if valid else None
+
+
 def _best_hub(hubs: list[dict]) -> int | None:
-    """Выбрать рабочий хаб из массива hubs[]. Приоритет: HM > SM > EC."""
-    by_type: dict[str, dict] = {}
-    for hub in hubs:
-        shop_type = hub.get("shopType") or ""
-        if shop_type not in by_type:
-            by_type[shop_type] = hub
-    for preferred in _HUB_PRIORITY:
-        hub = by_type.get(preferred)
-        if hub is not None:
-            code = _code(hub.get("aliasId"))
-            if code is not None:
-                return code
-    return None
+    hub = _best_hub_info(hubs)
+    return _code(hub.get("storeId") or hub.get("aliasId")) if hub else None
 
 
 def hub_info(address: str) -> dict | None:
-    """Полная запись хаба доставки: aliasId, name, address, shopType, distance.
-
-    Нужна подбору точки (app/places.py) для label.
-    """
+    """Запись кандидата хаба, чтобы подписать точку для фонового обхода."""
     data = resolve_address(address)
+    suggested = data.get("suggested")
+    if isinstance(suggested, dict) and isinstance(suggested.get("delivery"), dict):
+        delivery = suggested["delivery"]
+        if _code(delivery.get("aliasId") or delivery.get("storeId")) is not None:
+            return delivery
     hubs = data.get("hubs")
     if not isinstance(hubs, list) or not hubs:
-        # старый формат
-        suggested = data.get("suggested")
-        if isinstance(suggested, dict):
-            return suggested.get("delivery")
         return None
-    by_type: dict[str, dict] = {}
-    for hub in hubs:
-        shop_type = hub.get("shopType") or ""
-        if shop_type not in by_type:
-            by_type[shop_type] = hub
-    for preferred in _HUB_PRIORITY:
-        hub = by_type.get(preferred)
-        if hub is not None and _code(hub.get("aliasId")) is not None:
-            return hub
-    return None
+    return _best_hub_info(hubs)
 
 
 def _where(location: Location | None = None) -> dict:
-    """Чем спрашиваем витрину: кодом хаба доставки, а адресом — только если код не добыть.
+    """Передать точку в MCP: сеть сама выбирает хаб и возвращает реальный storeId.
 
-    storeId витрины — это aliasId магазина из storefront_resolve_store (номер ТК),
-    а не внутренний id. Так написано в схеме инструментов, и так отвечает сервер.
-    Проверено 16.09.2026 по адресу «Москва, Ходынский бульвар 4»:
-
-    * хаб доставки из ответа (suggested.delivery: ТК291, id 62, aliasId 291) — поиск
-      по storeId 291 отдаёт те же десять позиций с теми же ценами, что по адресу;
-    * aliasId ДРУГОГО магазина из того же ответа (4537, формат AL, 3,6 км) — витрина
-      отвечает, но его ассортиментом и его ценами;
-    * внутренний id вместо aliasId — либо пусто (5344), либо чужой магазин, у
-      которого такой aliasId (62: молоко по 74,99 вместо 91,99);
-    * aliasId магазина без доставки (202138 — ТК в 394 м от «Екатеринбург, улица
-      Щербакова 4», с него началась запись 15.09) — поиск отдаёт пустой список,
-      карточка — «товар не найден».
-
-    Отсюда правило: код берём только тот, что Лента сама назвала хабом доставки для
-    этого адреса, и не подбираем магазин по расстоянию сами. Ближайший к Ходынскому
-    ТК1537 стоит в 194 м, а хаб доставки — в 11 км: как говорит схема поиска, «если
-    ближайший магазин пустой на доставке — берётся следующий хаб с ассортиментом».
-    Чужой код не падает — он тихо показывает чужие цены или пустой магазин.
-
-    Порядок:
-    1. есть адрес — разрешаем его в хаб (ответ resolve_store в кэше) и уходим кодом;
-    2. адрес есть, а хаба не добыть (сервер молчит, город не обслуживается) — уходит
-       сам адрес: витрина подберёт хаб сама, ключ кэша будет по адресу;
-    3. адреса нет, но есть код (lenta_store_id в config.yaml) — уходит код как есть,
-       без сети: это и есть «уже разрешённое» место;
-    4. ничего нет — пустой словарь, коннектор берёт data/fallback_prices.csv.
-
-    Запись от 15.09 «коды из resolve_store витрина не принимает» была неверна:
-    тогда проверяли aliasId ближайшего физического магазина, а не хаба доставки.
+    При наличии координат не выбираем гипермаркет самостоятельно: каталог MCP
+    перебирает продуктовые хабы по расстоянию и при пустой полке пробует следующий.
+    Если координат нет, геокодируем именно заданный адрес. Неполная/битая пара не
+    заменяется другой точкой. Явный storeId без адреса поддерживается как прежде.
     """
     location = location or Location()
     address = str(location.address or "").strip()
-    if address:
-        hub = delivery_hub(address)
-        if hub is not None:
-            return {"storeId": hub, "channel": DEFAULT_CHANNEL}
-        log.info("lenta: адрес «%s» в хаб доставки не разрешился — спрашиваю адресом", address)
-        return {"address": address, "channel": DEFAULT_CHANNEL}
+    if address or location.latitude is not None or location.longitude is not None:
+        point = _point_for(address, location.latitude, location.longitude)
+        if point:
+            return {"latitude": point[0], "longitude": point[1], "channel": DEFAULT_CHANNEL}
+        log.info("lenta: координаты указанного адреса не получены")
+        return {}
     if location.store_id:
         code = _code(location.store_id)
         if code is not None:
@@ -244,31 +194,11 @@ def _per_kg(item: dict, price: float, name: str | None) -> float | None:
 
 
 def _weight_rules(sku: int, location: Location | None) -> dict | None:
-    """Как считается количество у развесного товара. None — сеть не ответила.
+    """Правила количества развесного товара; None — точка или сеть недоступна.
 
-    ОПИСАНИЕ ИНСТРУМЕНТА У ЛЕНТЫ И ЕЁ ЖЕ ДАННЫЕ ПРОТИВОРЕЧАТ ДРУГ ДРУГУ, И ЭТО
-    НАДО ЗНАТЬ ДО ТОГО, КАК ЧИТАТЬ КОД НИЖЕ.
-
-    Описание storefront_cart_link_create говорит: «для развесных quantity — целые
-    граммы, кратные saleLimit.stepGrams». Звучит однозначно. Вот что сеть при этом
-    отдаёт на настоящих товарах (замер 19.09.2026, точка «Москва, Ходынский 4»):
-
-        Картофель, весовой      weightGrams 1000, saleLimit {min 1, max 15,  step 1}
-        Картофель красный       weightGrams 1000, saleLimit {min 1, max 127, step 1}
-        Сыр ЛАМБЕР полшара      weightGrams  500, saleLimit {min 1, max 10,  step 1}
-        Сыр NATURA весовой      weightGrams  300, saleLimit {min 1, max 14,  step 1}
-
-    Если бы quantity был в граммах, «max 15» означало бы, что картофеля продают не
-    больше пятнадцати ГРАММОВ. Это бессмыслица. А в фасовках всё сходится: 15 раз
-    по килограмму — пятнадцать килограммов, десять полшаров сыра — пять кило.
-    Проверено на семи товарах подряд, у всех stepGrams = 1.
-
-    Значит quantity — ЧИСЛО ФАСОВОК по weightGrams, а не граммы, и поля названы
-    неудачно. Верим данным, а не описанию: описание не проверить, а данные сходятся
-    на каждом товаре и согласуются с ценой (price = pricePerKg × weightGrams / 1000).
-
-    Возвращаем то, из чего считается количество, а не готовое число: решение
-    «сколько фасовок» принимает cart_link, и ему нужны и границы тоже.
+    В актуальной схеме MCP количество считается квантами фасовки weightGrams;
+    saleLimit min/max/step задают число квантов. Старые имена полей с суффиксом
+    Grams оставлены сетью как алиасы тех же значений.
     """
     where = _where(location)
     if not where:
@@ -286,15 +216,31 @@ def _weight_rules(sku: int, location: Location | None) -> dict | None:
         return None
     limits = item.get("saleLimit") if isinstance(item.get("saleLimit"), dict) else {}
     pack = _number(item.get("weightGrams")) or 0
+    # Новая схема называет кванты min/max/step, старые поля с суффиксом
+    # Grams сохранены сервером для совместимости.
+    def positive_integer(value):
+        try:
+            number = float(value)
+            return int(number) if math.isfinite(number) and number > 0 and number.is_integer() else None
+        except (TypeError, ValueError):
+            return None
+
+    minimum = positive_integer(limits.get("minGrams", limits.get("min")))
+    maximum = positive_integer(limits.get("maxGrams", limits.get("max")))
+    step = positive_integer(limits.get("stepGrams", limits.get("step")))
     return {
         "weight": bool(item.get("isWeight")),
-        "pack_g": int(pack) if pack > 0 else 0,
-        "min": int(_number(limits.get("minGrams")) or 1),
-        "max": int(_number(limits.get("maxGrams")) or 0),
+        "weight_verified": item.get("isWeight") is True,
+        "pack_g": int(pack) if math.isfinite(pack) and pack > 0 else 0,
+        "pack_verified": positive_integer(pack) is not None,
+        "min": minimum or 1,
+        "max": maximum or 0,
+        "step": step or 0,
+        "limits_verified": minimum is not None and maximum is not None and step is not None and maximum >= minimum,
     }
 
 
-def cart_link(items, location: Location | None = None) -> str | None:
+def cart_link(items, location: Location | None = None, *, strict: bool = False) -> str | None:
     """Ссылка на корзину Ленты Онлайн по списку позиций.
 
     Позиция — `(id, количество)` или `(id, количество, единица)`. Единица нужна
@@ -316,25 +262,62 @@ def cart_link(items, location: Location | None = None) -> str | None:
     (app/shopbrowser/cart._pieces). Границы `min`/`max` сети соблюдаем: выше
     потолка сеть всё равно не примет, а упереться в него молча хуже, чем сказать.
 
-    ПОЧЕМУ НЕ ГРАММЫ, ХОТЯ ОПИСАНИЕ ГОВОРИТ «ГРАММЫ» — разобрано в `_weight_rules`
-    выше: описание и данные сети противоречат друг другу, и мы верим данным.
+    Актуальные названия полей лимитов и старые алиасы разобраны в `_weight_rules`.
 
     Прочие отличия от ВкусВилла, ради которых это отдельная функция: ключ items
     вместо products, поле quantity вместо q, потолок в сто позиций вместо двадцати.
 
+    При strict=True не обрезаем список и количество и не угадываем фасовку
+    или пределы сети. Для веса округление вверх до целой фасовки сохраняется.
+    Если хотя бы одна строка не проходит проверку, ссылку не создаём.
+
     Кэшировать ссылку нельзя: каждый вызов создаёт новую.
     """
+    if strict and len(items) > CART_LIMIT:
+        return None
     products = []
+    seen = set()
     for item in items[:CART_LIMIT]:
+        if strict and (not isinstance(item, (list, tuple)) or len(item) < 2):
+            return None
         sku, qty = item[0], item[1]
         unit = item[2] if len(item) > 2 else None
         try:
             amount = float(qty)
         except (TypeError, ValueError):
+            if strict:
+                return None
             continue
+        if strict:
+            try:
+                sku_number = int(sku)
+            except (TypeError, ValueError, OverflowError):
+                return None
+        else:
+            sku_number = int(sku)
+        if strict and (not math.isfinite(amount) or amount <= 0 or sku_number <= 0 or
+                       isinstance(sku, bool) or str(sku_number) != str(sku).strip() or sku_number in seen):
+            return None
+        if strict:
+            seen.add(sku_number)
+            if str(unit or "").lower() not in ("", "kg", "кг", "pcs", "шт"):
+                return None
+            if str(unit or "").lower() not in ("kg", "кг") and not amount.is_integer():
+                return None
         count = max(int(math.ceil(amount)), 1)
         if str(unit or "").lower() in ("kg", "кг"):
-            rules = _weight_rules(int(sku), location)
+            rules = _weight_rules(sku_number, location)
+            if strict:
+                if not rules or not rules.get("weight_verified") or not rules.get("pack_verified") or not rules.get("limits_verified"):
+                    return None
+                packs = amount * 1000 / rules["pack_g"]
+                if not math.isfinite(packs) or packs > rules["max"] + 1e-9:
+                    return None
+                count = int(math.ceil(packs - 1e-9))
+                if count < rules["min"] or count > rules["max"] or count % rules["step"]:
+                    return None
+                products.append({"id": sku_number, "quantity": count})
+                continue
             if rules and rules["weight"] and rules["pack_g"]:
                 pack = rules["pack_g"]
                 count = max(int(math.ceil(amount * 1000 / pack)), rules["min"] or 1)
@@ -342,7 +325,7 @@ def cart_link(items, location: Location | None = None) -> str | None:
                     log.info("lenta: %s — %g кг это %d фасовок по %d г, а сеть даёт максимум %d",
                              sku, amount, count, pack, rules["max"])
                     count = rules["max"]
-        products.append({"id": int(sku), "quantity": count})
+        products.append({"id": sku_number, "quantity": count})
     if not products:
         return None
     if len(items) > CART_LIMIT:
@@ -356,14 +339,7 @@ def cart_link(items, location: Location | None = None) -> str | None:
 
 
 def nearest_stores(address: str) -> list[dict]:
-    """Магазины Ленты рядом с адресом: id, aliasId, name, address, shopType, distance.
-
-    Нужна как ПРОВЕРКА адреса на экране: нашла Лента рядом свои магазины — адрес
-    понят. Выбирать из списка точку для цен не нужно и вредно: хаб доставки Лента
-    называет сама (suggested.delivery, см. delivery_hub), и он бывает не ближайшим —
-    у Ходынского бульвара ближайший ТК1537 стоит в 194 м, а хаб ТК291 в 11 км.
-    Список и код читаются из одного кэшированного ответа: адрес разрешается один раз.
-    """
+    """Магазины Ленты рядом с геокодированным адресом для проверки точки."""
     hubs = resolve_address(address).get("hubs") or []
     return [h for h in hubs if isinstance(h, dict)]
 
@@ -373,6 +349,18 @@ class LentaConnector(Connector):
     code = "lenta"
     site_url = SITE_URL
     fallback_sku_prefix = "lenta-"
+
+    def __init__(self, code: str | None = None, location: Location | None = None) -> None:
+        super().__init__(code, location)
+        # Какой магазин реально выбрал MCP для последнего успешного поиска.
+        self.resolved_store_id: int | None = None
+
+    def _fallback_search(self, query: str, limit: int) -> list[Candidate]:
+        # У Candidate нет метки источника: резервный CSV нельзя выдавать как
+        # результат для выбранной точки. Без точки прежний резерв остаётся.
+        if self.location:
+            return []
+        return super()._fallback_search(query, limit)
 
     def _to_candidate(self, item: dict) -> Candidate | None:
         sku, name = item.get("id"), (item.get("name") or "").strip()
@@ -395,19 +383,19 @@ class LentaConnector(Connector):
 
     def _search(self, query: str, limit: int) -> list[Candidate]:
         where = _where(self.location)
+        self.resolved_store_id = None
         if not where:
-            log.warning("%s: не задан адрес клиента и нет запасного в config.yaml — "
-                        "без адреса цены спрашивать нечего", self.code)
+            log.warning("%s: нет корректной точки для запроса цен", self.code)
             return self._fallback_search(query, limit)
-        # where — код хаба (или адрес, если хаб не добыт), поэтому и ключ кэша по нему:
-        # два клиента с одним хабом делят кэш, а смена адреса чужой кэш не подхватит.
+        # Координаты включены в ключ, чтобы не подставить данные другой точки.
         answer = mcp_client.call_tool(MCP_URL, self.code, "storefront_products_search",
                                       {"query": query, "page": 1, **where},
                                       cache_key=f"search:{query}:{sorted(where.items())}")
         data = mcp_client.ok_payload(answer) or {}
+        self.resolved_store_id = _code(data.get("storeId"))
         found = [c for c in (self._to_candidate(i) for i in data.get("items") or []) if c]
         if not found:
-            log.warning("%s: по «%s» MCP ничего не дал — беру data/fallback_prices.csv", self.code, query)
+            log.warning("%s: по «%s» MCP ничего не дал", self.code, query)
             return self._fallback_search(query, limit)
         for candidate in found:
             candidate.score = similarity(query, candidate.name)
@@ -417,6 +405,8 @@ class LentaConnector(Connector):
     def _get_prices(self, skus: list[str]) -> list[PriceSnapshot]:
         where = _where(self.location)
         if not where:
+            if self.location.address or self.location.latitude is not None or self.location.longitude is not None:
+                return []
             return self._fallback_prices(list(skus))
         out: list[PriceSnapshot] = []
         missing: list[str] = []

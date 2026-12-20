@@ -1,6 +1,18 @@
-import { plural, where } from '../../src/shared/format';
-import type { Store, StoreBreakdown, Variant } from '../../src/types';
+import { num, plural, qtyLabel, where } from '../../src/shared/format';
+import type { BasketItem, Store, StoreBreakdown, Variant } from '../../src/types';
 import type { ClientBoard, WorkspaceSnapshot } from '../types';
+import { usablePrice, type BasketItemView } from '../engine';
+import { linePrice } from './linePrice';
+
+// Сумма строки относится ко всему количеству. Развес в целых упаковках
+// показывается отдельно в примечании расчёта linePrice.
+export function chargedQuantity(item: Pick<BasketItemView, 'unit' | 'qty' | 'weight_g'>): string {
+  if (item.unit === 'kg') return qtyLabel(item.qty, item.unit);
+  const count = Math.max(1, Math.ceil(item.qty - 1e-9));
+  if (!item.weight_g || item.weight_g <= 0) return qtyLabel(count, item.unit);
+  const pack = item.weight_g >= 1000 ? `${num(item.weight_g / 1000)} кг` : `${num(item.weight_g)} г`;
+  return count > 1 ? `${num(count)} × ${pack}` : pack;
+}
 
 export const STORE_COLOR: Record<string, string> = {
   magnit: '#D8452B',
@@ -54,6 +66,8 @@ export interface VariantOptionModel {
   isBest: boolean;
   isSelected: boolean;
   delivery: number;
+  deliveryKnown: boolean;
+  includesService: boolean;
   savingsTotal: number;
   cashback: number;
   minOrderShortfall: number;
@@ -72,6 +86,8 @@ export interface TopupSuggestion {
   id: number;
   name: string;
   price: number;
+  qty: number;
+  quantityLabel: string;
 }
 
 function buildSegments(stores: StoreBreakdown[]): VariantSegment[] {
@@ -107,8 +123,8 @@ function buildWhyLine(
     return 'Нужно добавить товары до минимального заказа';
   }
   if (isBest) {
-    if (lack === 0 && variant.stores.length === 1) return 'Все товары в одном заказе по лучшей цене';
-    if (lack === 0) return `Самый выгодный вариант за все товары`;
+    if (lack === 0 && variant.stores.length === 1) return 'Все товары в одном заказе';
+    if (lack === 0) return 'Все товары в нескольких заказах';
     return `Наиболее полная корзина · нет ${pluralGoodsGenitive(lack)}`;
   }
   if (lack > 0) {
@@ -195,6 +211,8 @@ export function buildVariantOptions(
       isBest,
       isSelected,
       delivery,
+      deliveryKnown: v.stores.every((s) => s.delivery_known !== false),
+      includesService: v.stores.some(s => (s.service_fee ?? 0) > 0),
       savingsTotal,
       cashback,
       minOrderShortfall,
@@ -257,20 +275,48 @@ export function getStoreTopupSuggestions(
   for (const prod of ws.products) {
     if (!prod.active || inBasketIds.has(prod.id)) continue;
     const sp = ws.prices[String(prod.id)]?.[storeCode];
-    if (!sp || sp.in_stock === false || !(sp.price > 0)) continue;
+    if (!sp || sp.in_stock !== true || !usablePrice(ws, sp)) continue;
+    const pack = sp.weight_g != null && Number.isFinite(sp.weight_g) && sp.weight_g > 0
+      ? sp.weight_g : null;
+    const qty = prod.unit === 'kg' && pack !== null ? Math.round(pack) / 1000 : 1;
+    // В корзине вес хранится с точностью до грамма. Если вес упаковки не
+    // представим точно, не обещаем одну упаковку с другим количеством.
+    if (prod.unit === 'kg' && pack !== null && Math.abs(qty * 1000 - pack) > 1e-6) continue;
+    const calculated = linePrice(prod, qty, sp, storeCode);
+    if (!calculated) continue;
+    const price = calculated.value;
+    const quantityLabel = prod.unit === 'kg' && pack !== null && sp.unit !== 'kg'
+      ? `1 уп. (${num(pack)} г)` : qtyLabel(qty, prod.unit);
     const times = historyCounts.get(prod.id) || 0;
-    const ratio = sp.price / Math.max(shortfall, 1);
-    const coversBonus = sp.price >= shortfall && sp.price <= shortfall * 1.65 ? 30 : 0;
+    const ratio = price / Math.max(shortfall, 1);
+    const coversBonus = price >= shortfall && price <= shortfall * 1.65 ? 30 : 0;
     const nearBonus = Math.max(0, 20 - Math.abs(ratio - 1) * 18);
     const habitBonus = times > 0 ? 50 + Math.min(times, 10) * 5 : 0;
-    const overspendPenalty = sp.price > shortfall * 2.5 ? 25 : 0;
+    const overspendPenalty = price > shortfall * 2.5 ? 25 : 0;
     candidates.push({
       id: prod.id,
       name: prod.title || prod.name,
-      price: sp.price,
+      price,
+      qty,
+      quantityLabel,
       score: habitBonus + coversBonus + nearBonus - overspendPenalty,
     });
   }
   candidates.sort((a, b) => b.score - a.score || a.price - b.price);
-  return candidates.slice(0, limit).map(({ id, name, price }) => ({ id, name, price }));
+  return candidates.slice(0, limit).map(({ id, name, price, qty, quantityLabel }) =>
+    ({ id, name, price, qty, quantityLabel }));
+}
+
+/** Добавляем именно предложенное количество и закрепляем его за выбранной сетью. */
+export function addTopupToBasket(items: BasketItem[], basketId: number, item: TopupSuggestion,
+                                storeCode: string): BasketItem[] {
+  const next = [...items];
+  const index = next.findIndex(line => line.product_id === item.id);
+  if (index >= 0) {
+    next[index] = {...next[index], qty: Math.round((next[index].qty + item.qty) * 1000) / 1000,
+      preferred_store: storeCode};
+  } else {
+    next.push({basket_id: basketId, product_id: item.id, qty: item.qty, preferred_store: storeCode});
+  }
+  return next;
 }

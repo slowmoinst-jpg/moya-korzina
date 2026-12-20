@@ -1,0 +1,161 @@
+    private static final class MagnitFixture extends Fixture {
+        private boolean unauthDrop, ignoreDrop;
+
+        @Override
+        void prepare(JSONObject input) throws Exception {
+            unauthDrop = input.optBoolean("_unauthDrop", false);
+            ignoreDrop = input.optBoolean("_ignoreDrop", false);
+            input.put("chain", "magnit");
+            cookies.put("shopCode", "90001");
+            cookies.put("x_shop_type", "MM");
+            cookies.put("nmg_dt", "DELIVERY_TYPE_PICKUP");
+            cookies.put("mg_udi", "fixture-device");
+        }
+
+        private JSONObject cartAnswer() throws Exception {
+            JSONArray items = new JSONArray();
+            if (live > 0) {
+                items.put(new JSONObject().put("goodId", sku).put("offerId", sku).put("qnty", amount(1)));
+            }
+            return new JSONObject().put("items", items);
+        }
+
+        private JSONObject previewAnswer() throws Exception {
+            int goods = live * 12345;
+            JSONObject summary = new JSONObject()
+                    .put("totalFinalPrice", goods)
+                    .put("totalBasePrice", goods)
+                    .put("itemsTotalSalePrice", goods)
+                    .put("itemsCount", live > 0 ? 1 : 0)
+                    .put("prices", new JSONArray())
+                    .put("additionalPrices", new JSONArray());
+            return new JSONObject().put("summary", summary);
+        }
+
+        @Override
+        HttpRes reply(String method, String url, Map<String, String> headers, String body) throws Exception {
+            String path = new URL(url).getPath();
+            boolean cart = "/webgate/v1/carts/lite".equals(path);
+            boolean preview = "/webgate/v1/checkout/preview".equals(path);
+            if ("/_auth/refresh".equals(path) && unauthDrop && "POST".equals(method)
+                    && body != null && headers != null && "1".equals(headers.get("x-magnit-bff"))) {
+                new JSONObject(body);
+                return raw(401, "{\"error\":{\"message\":\"fixture unauthorized\"}}");
+            }
+            if (!cart && !preview) throw new IllegalStateException("Unexpected Magnit route: " + method + " " + path);
+            if (headers == null || !"90001".equals(headers.get("x-store-code"))
+                    || !"express".equals(headers.get("x-service"))
+                    || !"pickup".equals(headers.get("x-delivery-type"))
+                    || !"1".equals(headers.get("x-magnit-bff"))) {
+                throw new IllegalStateException("Unexpected Magnit headers");
+            }
+            if (cart && "GET".equals(method) && body == null) return json(cartAnswer());
+            if (preview && "GET".equals(method) && body == null) return json(previewAnswer());
+            if (cart && "PUT".equals(method) && body != null) {
+                JSONArray items = new JSONObject(body).getJSONArray("items");
+                if (items.length() != 1) throw new IllegalStateException("Expected one Magnit item");
+                JSONObject item = items.getJSONObject(0);
+                if (!sku.equals(item.optString("goodId")) || !sku.equals(item.optString("offerId"))) {
+                    throw new IllegalStateException("Unexpected Magnit item");
+                }
+                Object value = item.get("qnty");
+                if (!(value instanceof Number)) throw new IllegalStateException("Expected numeric Magnit qnty");
+                Number quantity = (Number) value;
+                int exact = quantity.intValue();
+                if (exact < 0 || quantity.doubleValue() != exact) {
+                    throw new IllegalStateException("Invalid Magnit qnty");
+                }
+                if (exact == 0 && live > 0 && unauthDrop) {
+                    writes++;
+                    return raw(401, "{\"error\":{\"message\":\"fixture unauthorized\"}}");
+                }
+                if (exact == 0 && live > 0 && ignoreDrop) {
+                    writes++;
+                    return json(cartAnswer());
+                }
+                setLive(exact);
+                return json(cartAnswer());
+            }
+            throw new IllegalStateException("Unexpected Magnit method/body: " + method + " " + path);
+        }
+    }
+
+    private static final class MetroFixture extends Fixture {
+        private boolean unauthDrop, ignoreDrop;
+
+        @Override
+        void prepare(JSONObject input) throws Exception {
+            unauthDrop = input.optBoolean("_unauthDrop", false);
+            ignoreDrop = input.optBoolean("_ignoreDrop", false);
+            input.put("chain", "metro");
+            cookies.put("metroStoreId", "90002");
+            settings.put("metro_token", "fixture-metro-token");
+        }
+
+        private JSONObject draftAnswer() throws Exception {
+            JSONArray products = new JSONArray();
+            if (live > 0) {
+                products.put(new JSONObject()
+                        .put("article", Integer.parseInt(sku))
+                        .put("quantity", amount(1))
+                        .put("price", 12345));
+            }
+            int goods = live * 12345;
+            JSONObject totals = new JSONObject()
+                    .put("total_amount", goods)
+                    .put("products_price", goods)
+                    .put("delivery_price", 0)
+                    .put("products_count", live > 0 ? 1 : 0);
+            return new JSONObject()
+                    .put("order_type", "pickup")
+                    .put("basket", new JSONObject().put("products", products))
+                    .put("out_of_stock", new JSONArray())
+                    .put("totals", totals);
+        }
+
+        @Override
+        HttpRes reply(String method, String url, Map<String, String> headers, String body) throws Exception {
+            String path = new URL(url).getPath();
+            if ("/kz-metro-config".equals(path) && "GET".equals(method) && body == null) {
+                return raw(200, "{\"marketplaceConfigToken\":\"fixture-metro-token\"}");
+            }
+            if (!"/graphql".equals(path) || !"POST".equals(method) || body == null) {
+                throw new IllegalStateException("Unexpected METRO route/method/body: " + method + " " + path);
+            }
+            if (headers == null || !"90002".equals(headers.get("x-store-id"))
+                    || !"fixture-metro-token".equals(headers.get("X-Config-Token"))) {
+                throw new IllegalStateException("Unexpected METRO headers");
+            }
+            JSONObject payload = new JSONObject(body);
+            String query = payload.getString("query").trim();
+            if (query.startsWith("query") && query.contains("orderDraft") && !query.contains("saveOrderDraft")) {
+                return json(new JSONObject().put("data", new JSONObject().put("orderDraft", draftAnswer())));
+            }
+            if (query.startsWith("mutation") && query.contains("saveOrderDraft")) {
+                JSONArray products = payload.getJSONObject("variables").getJSONObject("input").getJSONArray("products");
+                if (products.length() != 1) throw new IllegalStateException("Expected one METRO item");
+                JSONObject item = products.getJSONObject(0);
+                if (!sku.equals(String.valueOf(item.get("article")))) {
+                    throw new IllegalStateException("Unexpected METRO article");
+                }
+                Object value = item.get("quantity");
+                if (!(value instanceof Number)) throw new IllegalStateException("Expected numeric METRO quantity");
+                Number quantity = (Number) value;
+                int exact = quantity.intValue();
+                if (exact < 0 || quantity.doubleValue() != exact) {
+                    throw new IllegalStateException("Invalid METRO quantity");
+                }
+                if (exact == 0 && live > 0 && unauthDrop) {
+                    writes++;
+                    return raw(401, "{\"error\":{\"message\":\"fixture unauthorized\"}}");
+                }
+                if (exact == 0 && live > 0 && ignoreDrop) {
+                    writes++;
+                    return json(new JSONObject().put("data", new JSONObject().put("saveOrderDraft", draftAnswer())));
+                }
+                setLive(exact);
+                return json(new JSONObject().put("data", new JSONObject().put("saveOrderDraft", draftAnswer())));
+            }
+            throw new IllegalStateException("Unexpected METRO GraphQL operation");
+        }
+    }

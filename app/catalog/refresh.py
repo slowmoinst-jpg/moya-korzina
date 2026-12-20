@@ -68,7 +68,8 @@ def _executemany_batched(conn, sql: str, rows) -> None:
         conn.executemany(sql, batch)
 
 
-def _save_batch(chain: str, batch: list, started: str, say: Callable[[str], None]) -> tuple[int, int, int]:
+def _save_batch(chain: str, batch: list, started: str, say: Callable[[str], None],
+                run_id: int) -> tuple[int, int, int]:
     """Записать пачку строк, подождав, если база занята чужой записью.
 
     ЗАЧЕМ (20.10.2026). Сети теперь можно вести полосами (catalog.lanes), и два потока
@@ -79,7 +80,7 @@ def _save_batch(chain: str, batch: list, started: str, say: Callable[[str], None
     """
     for attempt in range(1, 4):
         try:
-            return store.upsert_products(chain, batch, seen_at=started)
+            return store.upsert_products(chain, batch, seen_at=started, run_id=run_id)
         except sqlite3.OperationalError as exc:
             if "locked" not in str(exc).lower() or attempt == 3:
                 raise
@@ -104,6 +105,11 @@ def run_chain(crawler: Crawler, progress: Callable[[str], None] | None = None,
     обход аккуратно останавливается и записывается НЕПОЛНЫМ (partial): пропавшими
     ничего не объявляется, следующей ночью сеть продолжит с того же места.
     """
+    from app import chains
+
+    if not chains.is_active(crawler.code):
+        return {"chain": crawler.code, "status": "disabled", "seen": 0, "added": 0,
+                "updated": 0, "gone": 0, "note": "сеть отключена"}
     say = progress or (lambda msg: log.info("%s: %s", crawler.code, msg))
     run_id = store.start_run(crawler.code)
     started = store.now()
@@ -123,7 +129,7 @@ def run_chain(crawler: Crawler, progress: Callable[[str], None] | None = None,
         for product in crawler.crawl(say):
             batch.append(product)
             if len(batch) >= 200:
-                s, a, u = _save_batch(crawler.code, batch, started, say)
+                s, a, u = _save_batch(crawler.code, batch, started, say, run_id)
                 seen, added, updated = seen + s, added + a, updated + u
                 batch = []
                 say(f"в каталоге {seen} товаров…")
@@ -131,7 +137,7 @@ def run_chain(crawler: Crawler, progress: Callable[[str], None] | None = None,
                     over = True
                     break
         if batch:
-            s, a, u = _save_batch(crawler.code, batch, started, say)
+            s, a, u = _save_batch(crawler.code, batch, started, say, run_id)
             seen, added, updated = seen + s, added + a, updated + u
     except CrawlBlocked as exc:
         status, note = "blocked", str(exc)
@@ -323,6 +329,14 @@ def match_all(progress: Callable[[str], None] | None = None) -> dict:
     return result
 
 
+def _canonical(group) -> dict:
+    """Общее описание берём из действующих сетей, сохраняя архивные группы и номера."""
+    from app import chains
+
+    active = [entry for entry in group if chains.is_active(entry[0].chain)]
+    return matching.canonical(active or group)
+
+
 def _rebuild_items(say: Callable[[str], None]) -> dict:
     started = store.now()
     t0 = time.time()
@@ -335,7 +349,8 @@ def _rebuild_items(say: Callable[[str], None]) -> dict:
         with contextlib.closing(store.connect()) as source:
             for r in source.execute(
                 "SELECT id, chain, name, brand, weight_g, unit, barcode, category"
-                " FROM chain_products WHERE active=1 ORDER BY chain, id"
+                " FROM chain_products WHERE active=1" + store.active_chain_sql("chain") +
+                " ORDER BY chain, id"
             ):
                 product_count += 1
                 yield dict(r)
@@ -375,17 +390,55 @@ def _rebuild_items(say: Callable[[str], None]) -> dict:
             if record is None:            # о номере ничего не помнят: строки возвращают свой
                 return True
             if gi not in canon_of:
-                canon_of[gi] = matching.canonical(groups[gi])
+                canon_of[gi] = _canonical(groups[gi])
             return _same_item(record, canon_of[gi])
 
         keep, moved = _keep_numbers(groups, live, dropped, allow=allow)
         late_set = {old for old in moved if old not in claimed}
+
+        # Архив не участвует в кластеризации и голосовании за номера: одна его строка
+        # иначе способна свести два разных действующих товара. Присоединяем её только
+        # после распределения номеров, не объединяя действующие группы. Если у старого
+        # номера больше нет действующих строк, сохраняем отдельную архивную группу.
+        from app import chains
+
+        inactive = tuple(sorted(chains.INACTIVE))
+        protected: set[int] = set()
+        if inactive:
+            keepers = {number: gi for gi, number in enumerate(keep) if number is not None}
+            archived: dict[int, list] = {}
+            marks = ",".join("?" for _ in inactive)
+            for row in conn.execute(
+                    "SELECT id, chain, name, brand, weight_g, unit, barcode, category,"
+                    " item_id, link_method, link_score FROM chain_products"
+                    f" WHERE active=1 AND item_id IS NOT NULL AND LOWER(TRIM(chain)) IN ({marks})"
+                    " ORDER BY chain, id", inactive):
+                old = int(row["item_id"])
+                entry = (matching.prepare(dict(row)), row["link_method"], row["link_score"])
+                gi = keepers.get(old, moved.get(old))
+                if gi is None:
+                    archived.setdefault(old, []).append(entry)
+                else:
+                    groups[gi].append(entry)
+            for old, group in archived.items():
+                groups.append(group)
+                keep.append(old)
+            # Строка могла уже потерять item_id до отключения сети, но помнить номер.
+            # Не удаляем запись этого номера, пока не появилась переадресация на живой.
+            for row in conn.execute(
+                    "SELECT DISTINCT COALESCE(item_id, prev_item_id) AS archived_id"
+                    " FROM chain_products WHERE (active=0 OR item_id IS NULL)"
+                    " AND (item_id IS NOT NULL OR prev_item_id IS NOT NULL)"
+                    f" AND LOWER(TRIM(chain)) IN ({marks})", inactive):
+                old = int(row["archived_id"])
+                if old not in moved:
+                    protected.add(old)
         del allow, live, dropped, claimed, late_numbers
         _log_match_memory(say, "сохранение номеров")
         run = conn.execute("INSERT INTO match_runs (started_at, products) VALUES (?, ?)",
                            (started, product_count))
         run_id = int(run.lastrowid)
-        alive = {n for n in keep if n is not None}
+        alive = {n for n in keep if n is not None} | protected
         # ПОСЛЕДНИЙ НОМЕР КАЖДОЙ СТРОКИ — В ЕЁ ПАМЯТЬ, но только если он сейчас меняется:
         # прежде эта запись шла по всем 308 тыс. строк каждый прогон.
         _keep_last_records(conn, alive, started)
@@ -425,7 +478,7 @@ def _rebuild_items(say: Callable[[str], None]) -> dict:
         def staged_rows():
             nonlocal kept, multi
             for gi, (group, number) in enumerate(zip(groups, keep)):
-                canon = canon_of.pop(gi, None) or matching.canonical(group)
+                canon = canon_of.pop(gi, None) or _canonical(group)
                 values = (canon["name"], canon["norm"], canon["brand"], canon["weight_g"],
                           canon["unit"], canon["category"], canon["barcode"], canon["fnorm"])
                 if number is None:
@@ -438,7 +491,7 @@ def _rebuild_items(say: Callable[[str], None]) -> dict:
                     item_id = number
                     kept += 1
                 numbers.append(item_id)
-                multi += int(len({row.chain for row, _, _ in group}) > 1)
+                multi += int(len({row.chain for row, _, _ in group if chains.is_active(row.chain)}) > 1)
                 if number is not None:
                     yield item_id, *values
 
@@ -495,7 +548,7 @@ def _rebuild_items(say: Callable[[str], None]) -> dict:
                          chunk)
         redirected = 0
         for old, gi in moved.items():
-            if old in late_set and not _same_item(before.get(old), matching.canonical(groups[gi])):
+            if old in late_set and not _same_item(before.get(old), _canonical(groups[gi])):
                 continue        # строку переименовали в другой товар: к чужому номер не ведёт
             target = numbers[gi]
             # Прежние переадресации на слившийся номер ведут теперь сразу к живому.
@@ -542,7 +595,7 @@ def _fill_chain_variants(conn: sqlite3.Connection) -> int:
     conn.create_function("korzina_variant_folded", 1, folded_for_sql, deterministic=True)
     seen = conn.execute(
         "SELECT COUNT(*) FROM (SELECT 1 FROM chain_products"
-        " WHERE item_id IS NOT NULL AND name IS NOT NULL AND name != ''"
+        " WHERE item_id IS NOT NULL AND name IS NOT NULL AND name != ''" + store.active_chain_sql("chain") +
         " GROUP BY item_id, chain, name)").fetchone()[0]
     if not seen:
         return 0
@@ -556,7 +609,7 @@ def _fill_chain_variants(conn: sqlite3.Connection) -> int:
         "          korzina_variant_folded(name) AS folded, chain AS chain,"
         "          MIN(first_seen) AS first_seen, MAX(last_seen) AS last_seen, COUNT(*) AS hits"
         "   FROM chain_products"
-        "   WHERE item_id IS NOT NULL AND name IS NOT NULL AND name != ''"
+        "   WHERE item_id IS NOT NULL AND name IS NOT NULL AND name != ''" + store.active_chain_sql("chain") +
         "   GROUP BY item_id, chain, name)"
         " WHERE folded != ''"
         " ON CONFLICT(item_id, folded, source, chain) DO UPDATE SET"
@@ -695,13 +748,15 @@ def _fill_receipt_variants(conn: sqlite3.Connection, stamp: str) -> int:
     Дубли по (item_id, folded, source, chain) не плодятся: ключ один на все наблюдения.
     Возвращает, сколько ключей увидено.
     """
-    from app import users
+    from app import chains, users
 
     found: dict[tuple[int, str, str], list] = {}
     for phone in users.list_workspaces():
         if phone == users.DEMO:
             continue                 # вымышленные товары витрины в общий словарь не идут
         for item_id, variant, chain in _receipt_variant_rows(users.db_path_for(phone)):
+            if not chains.is_active(chain):
+                continue
             folded = store.folded_variant(variant)
             if not folded:
                 continue
@@ -778,7 +833,7 @@ def adopt(item_id: int, product_id: int | None = None) -> int:
     и заводится, если его нет. Повторный вызов не плодит дублей: сопоставления —
     upsert по (магазин, артикул).
     """
-    from app import repo
+    from app import chains, repo
     from app.models import Product
 
     from app.matcher.normalize import sold_by_weight
@@ -788,6 +843,15 @@ def adopt(item_id: int, product_id: int | None = None) -> int:
     data = store.item(item_id)
     if not data:
         raise KeyError(f"нет единого товара {item_id}")
+    if not data.get("chains"):
+        # Отсутствующие строки по-прежнему дают слабую привязку. Но товар, у которого
+        # остались лишь строки отключённых сетей, нельзя добавить из живого каталога.
+        with store.connect() as conn:
+            sources = conn.execute("SELECT DISTINCT chain FROM chain_products"
+                                   " WHERE item_id=? OR (item_id IS NULL AND prev_item_id=?)",
+                                   (item_id, item_id)).fetchall()
+        if sources and not any(chains.is_active(r["chain"]) for r in sources):
+            raise KeyError(f"нет единого товара {item_id}")
     # Единица — по строкам сетей, а не по сохранённой единице единого товара: та
     # пересчитывается только при сопоставлении и могла остаться от ложных «kg»
     # прежних сборщиков. Весовой — если хоть одна сеть продаёт его на вес.
@@ -847,9 +911,12 @@ def learn_device_rows(chain: str, rows: list[dict], limit: int | None = None) ->
     прочитанная страница раздела — это десятки карточек: предел отчёта обрезал бы её
     почти целиком (app/phonecart.py, accept_cards).
     """
+    from app import chains
     from app.catalog.model import ChainProduct, placeholder_sku
     from app.matcher.normalize import parse_weight, unit_from_name
 
+    if not chains.is_active(chain):
+        return 0
     cap = DEVICE_LEARN_LIMIT if limit is None else max(0, int(limit))
     known = store.known_skus(chain)
     batch = []
@@ -900,7 +967,11 @@ def note_device_stock(chain: str, items: list[dict]) -> int:
 
     Заглушки не пишем: по ним сеть товара не знает (model.placeholder_sku).
     """
+    from app import chains
     from app.catalog.model import placeholder_sku
+
+    if not chains.is_active(chain):
+        return 0
 
     rows: list[tuple[bool, str]] = []
     for item in (items or [])[:DEVICE_STOCK_LIMIT]:
@@ -948,7 +1019,11 @@ def note_device_prices(chain: str, items: list[dict]) -> int:
     другой упаковки или отсутствовать вовсе, и подставлять её товару нельзя. Цена должна
     быть положительным числом — ноль и пустое место цены не значат.
     """
+    from app import chains
     from app.catalog.model import placeholder_sku
+
+    if not chains.is_active(chain):
+        return 0
 
     rows: list[tuple[float, str]] = []
     for item in (items or [])[:DEVICE_PRICE_LIMIT]:

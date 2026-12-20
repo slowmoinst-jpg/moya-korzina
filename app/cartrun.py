@@ -69,6 +69,7 @@ import logging
 import re
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 
@@ -149,6 +150,8 @@ TAIL_HIDE = 1800
 
 _START = threading.Lock()   # «посмотреть, не идёт ли» + «отметить, что пошла»
 _WRITE = threading.Lock()   # чтение, слияние и запись строк одной настройкой
+_CHECKOUT_LOCKS_GUARD = threading.Lock()
+_CHECKOUT_LOCKS: dict[tuple[str, int], list] = {}
 
 
 def _now() -> str:
@@ -227,13 +230,27 @@ def _all() -> dict[str, dict]:
     return data if isinstance(data, dict) else {}
 
 
-def save(row: Row) -> Row:
+class StaleBasket(ValueError):
+    """Сообщение телефона относится к уже изменившейся выбранной корзине."""
+
+
+def save(row: Row, *, expected_basket_stamp: str | None = None, order_run: dict | None = None) -> Row:
     """Записать строку сети целиком. Пульс ставится здесь же: по нему видно живую."""
     from app import repo
 
     row.beat = time.time()
     with _WRITE:
+        if expected_basket_stamp is not None and not basket_is_current(row.basket_id, expected_basket_stamp):
+            raise StaleBasket("Корзина изменилась")
+        if order_run is not None and not _checkout_current_locked(row.basket_id, row.code, order_run):
+            raise StaleBasket("Выбор магазинов изменился")
         data = _all()
+        # The server may have produced a cart link while the phone's result
+        # was being parsed. Merge under the writer lock, including heartbeats.
+        if row.by == DEVICE and row.stamp and not row.link:
+            previous = Row.of(data.get(row.code))
+            if previous and previous.basket_id == row.basket_id and previous.stamp == row.stamp:
+                row.link = previous.link
         data[row.code] = row.as_dict()
         repo.set_setting(KEY, json.dumps(data, ensure_ascii=False))
     return row
@@ -359,7 +376,7 @@ def bump_link_rev() -> int:
         return nxt
 
 
-def _stamp(items, link_rev: int = 0) -> str:
+def _stamp(items, link_rev: int = 0, *, address: str = "", point: str = "", destination_rev: str = "") -> str:
     """Отпечаток корзины: другой состав — другая ссылка-корзина.
 
     Запасной товар входит в кортеж позиции только когда он задан, чтобы отпечатки
@@ -378,14 +395,139 @@ def _stamp(items, link_rev: int = 0) -> str:
             rows.append((pid, qty))
     pairs = sorted(rows)
     payload = repr(pairs) if not link_rev else repr((pairs, "link_rev", int(link_rev)))
+    # Цена и набор доступных товаров зависят от места доставки. Сохраняем
+    # прежний формат для профилей, в которых адрес ещё не выбирали.
+    # Ревизия отличает возвращение в ту же точку от непрерывной сессии.
+    if address or point or destination_rev:
+        payload = repr((payload, address.strip().casefold(), point, destination_rev))
     return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:12]
 
 
 def stamp_of(basket_id: int) -> str:
     """Отпечаток корзины по её номеру. По нему телефон видит, менялась ли она с прошлой сборки."""
+    from app import location, repo
+
+    return _stamp(repo.basket_items(int(basket_id)), link_rev=_link_rev(),
+                  address=location.address() or "", point=location.point_key() or "",
+                  destination_rev=repo.get_setting(location.KEY_DESTINATION_REV) or "")
+
+
+def basket_is_current(basket_id: int | None, stamp: str) -> bool:
+    """Проверить номер и отпечаток выбранной корзины перед записью ответа телефона."""
     from app import repo
 
-    return _stamp(repo.basket_items(int(basket_id)), link_rev=_link_rev())
+    if basket_id is None or not stamp:
+        return False
+    baskets = repo.list_baskets()
+    if not baskets:
+        return False
+    ids = [int(b["id"]) for b in baskets]
+    try:
+        active = int(repo.get_setting("basket:last") or 0)
+    except (TypeError, ValueError):
+        active = 0
+    if active not in ids:
+        active = ids[0]
+    return active == basket_id and stamp_of(active) == stamp
+
+
+@contextmanager
+def checkout_lock(basket_id: int | None):
+    """Упорядочить регистрацию выбора и обработку отчёта в одной корзине."""
+    from app import config
+
+    key = (str(config.db_path()), int(basket_id or 0))
+    with _CHECKOUT_LOCKS_GUARD:
+        entry = _CHECKOUT_LOCKS.setdefault(key, [threading.RLock(), 0])
+        entry[1] += 1
+    try:
+        with entry[0]:
+            yield
+    finally:
+        with _CHECKOUT_LOCKS_GUARD:
+            entry[1] -= 1
+            if not entry[1]:
+                _CHECKOUT_LOCKS.pop(key, None)
+
+
+def _checkout_parts(value: object) -> tuple[str, int, int] | None:
+    if not isinstance(value, dict):
+        return None
+    install, selection, run = value.get("install"), value.get("selection"), value.get("run")
+    if not isinstance(install, str) or not re.fullmatch(r"[0-9a-f]{32}", install):
+        return None
+    if any(isinstance(n, bool) or not isinstance(n, int) or n < 1 or n > 2**63 - 1
+           for n in (selection, run)):
+        return None
+    return install, selection, run
+
+
+def _checkout_state(basket_id: int) -> dict:
+    from app import repo
+
+    try:
+        state = json.loads(repo.get_setting(f"cartrun.checkout.{basket_id}") or "{}")
+        return state if isinstance(state, dict) else {}
+    except (TypeError, ValueError):
+        return {}
+
+
+def checkout_register(basket_id: int | None, stamp: str, code: str, value: object) -> bool:
+    """Первый progress регистрирует выбор и попытку без сравнения часов."""
+    from app import repo
+
+    parts = _checkout_parts(value)
+    if parts is None or basket_id is None:
+        return False
+    install, selection, run = parts
+    with _WRITE:
+        if not basket_is_current(basket_id, stamp):
+            return False
+        state = _checkout_state(basket_id)
+        devices = state.get("devices")
+        if not isinstance(devices, dict):
+            devices = {}
+        previous = devices.get(install)
+        if not isinstance(previous, dict):
+            previous = {"selection": 0, "runs": {}}
+        prior_selection = previous.get("selection", 0)
+        if not isinstance(prior_selection, int) or selection < prior_selection:
+            return False
+        if selection > prior_selection:
+            previous = {"selection": selection, "runs": {}}
+            devices[install] = previous
+            state["active"] = [install, selection]
+        elif state.get("active") != [install, selection]:
+            return False
+        runs = previous.get("runs")
+        if not isinstance(runs, dict):
+            return False
+        prior_run = runs.get(code, 0)
+        if not isinstance(prior_run, int) or run < prior_run:
+            return False
+        runs[code] = run
+        state["devices"] = devices
+        repo.set_setting(f"cartrun.checkout.{basket_id}", json.dumps(state, ensure_ascii=False))
+        return True
+
+
+def _checkout_current_locked(basket_id: int | None, code: str, value: object) -> bool:
+    parts = _checkout_parts(value)
+    if parts is None or basket_id is None:
+        return False
+    install, selection, run = parts
+    state = _checkout_state(basket_id)
+    if state.get("active") != [install, selection]:
+        return False
+    devices = state.get("devices") if isinstance(state.get("devices"), dict) else {}
+    previous = devices.get(install) if isinstance(devices.get(install), dict) else {}
+    runs = previous.get("runs") if isinstance(previous.get("runs"), dict) else {}
+    return previous.get("selection") == selection and runs.get(code) == run
+
+
+def checkout_is_current(basket_id: int | None, code: str, value: object) -> bool:
+    with _WRITE:
+        return _checkout_current_locked(basket_id, code, value)
 
 
 def _lines(code: str, basket_id: int):
@@ -922,14 +1064,16 @@ def progress(report: dict, *, by: str = DEVICE) -> Row:
                   basket_id=basket_id, basket_name=basket_name, stamp=stamp,
                   started_at=current.started_at if same else _now(),
                   finished_at=None if state == GOING else _now())
-        return save(row)
+        return save(row, expected_basket_stamp=report.get("basket_stamp") if "basket_stamp" in report else None,
+                    order_run=report.get("order_run"))
 
 
 def attach_link_bg(phone: str, code: str, basket_id: int, stamp: str) -> bool:
     """Асинхронно получить MCP-ссылку на корзину (например, Лента) и прикрепить к строке без помех телефону."""
     if not phone or not stamp or code not in ("lenta", "vkusvill"):
         return False
-    cur = get(code)
+    initial_raw = _all().get(code)
+    cur = Row.of(initial_raw)
     if cur is not None and cur.link and cur.basket_id == int(basket_id) and cur.stamp == stamp:
         return False
 
@@ -937,37 +1081,73 @@ def attach_link_bg(phone: str, code: str, basket_id: int, stamp: str) -> bool:
         from app import cartplan, handover, repo, users
         users.activate(phone)
         try:
+            def still_current() -> bool:
+                # Такой же выбор активной корзины, как при запуске фоновой сборки в SPA.
+                baskets = repo.list_baskets()
+                if not baskets:
+                    return False
+                ids = [int(b["id"]) for b in baskets]
+                try:
+                    active = int(repo.get_setting("basket:last") or 0)
+                except (TypeError, ValueError):
+                    active = 0
+                if active not in ids:
+                    active = ids[0]
+                return active == int(basket_id) and stamp_of(active) == stamp
+
+            if not still_current():
+                return
             lines = _lines(code, int(basket_id))
-            if not lines:
+            if not lines or not still_current():
                 return
             got = handover.for_store(code, lines)
             if not got.link:
                 return
             with _WRITE:
-                stored = _all()
-                now_row = Row.of(stored.get(code))
-                if now_row and now_row.basket_id == int(basket_id) and now_row.stamp == stamp:
-                    now_row.link = got.link
-                    stored[code] = now_row.as_dict()
-                    repo.set_setting(KEY, json.dumps(stored, ensure_ascii=False))
-                elif now_row is None or now_row.state in (IDLE, READY):
-                    store = repo.get_store(code)
-                    plan = cartplan.build(code, lines, force=True)
-                    total, _ = _ours(plan.lines)
-                    basket = _basket(int(basket_id))
-                    fresh = Row(
-                        code=code, name=store.name if store else code, road=road(code),
-                        state=DONE, by=SERVER, planned=len(plan.lines),
-                        unknown=list(plan.unknown)[:LIST_LIMIT],
-                        total=total, link=got.link,
-                        basket_id=int(basket_id),
-                        basket_name=str((basket or {}).get("name") or ""),
-                        stamp=stamp, started_at=_now(), finished_at=_now(),
-                        beat=time.time(),
-                        note=got.note or "Ссылка на корзину готова (MCP).",
-                    )
-                    stored[code] = fresh.as_dict()
-                    repo.set_setting(KEY, json.dumps(stored, ensure_ascii=False))
+                # Блокируем запись в эту БД между проверкой состава и сохранением:
+                # иначе изменение корзины может попасть точно между ними.
+                conn = repo.get_conn()
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    if not still_current():
+                        return
+                    stored = _all()
+                    now_row = Row.of(stored.get(code))
+                    if now_row and now_row.basket_id == int(basket_id) and now_row.stamp == stamp:
+                        # Отчёт телефона мог прийти, пока получали ссылку. Дополняем его,
+                        # не меняя поля и не заменяя ссылку, которую он уже принёс.
+                        if now_row.link:
+                            return
+                        stored[code]["link"] = got.link
+                    elif stored.get(code) == initial_raw and (
+                        now_row is None or now_row.state in (IDLE, READY, DONE)
+                    ):
+                        # Старую завершённую строку можно заменить только если после
+                        # запуска не поступил более новый отчёт или ход телефона.
+                        store = repo.get_store(code)
+                        plan = cartplan.build(code, lines, force=True)
+                        total, _ = _ours(plan.lines)
+                        basket = _basket(int(basket_id))
+                        fresh = Row(
+                            code=code, name=store.name if store else code, road=road(code),
+                            state=DONE, by=SERVER, planned=len(plan.lines),
+                            unknown=list(plan.unknown)[:LIST_LIMIT],
+                            total=total, link=got.link,
+                            basket_id=int(basket_id),
+                            basket_name=str((basket or {}).get("name") or ""),
+                            stamp=stamp, started_at=_now(), finished_at=_now(),
+                            beat=time.time(),
+                            note=got.note or "Ссылка на корзину готова (MCP).",
+                        )
+                        stored[code] = fresh.as_dict()
+                    else:
+                        return
+                    conn.execute("INSERT INTO settings (key, value) VALUES (?, ?) "
+                                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                                 (KEY, json.dumps(stored, ensure_ascii=False)))
+                    conn.commit()
+                finally:
+                    conn.close()
         except Exception:  # noqa: BLE001
             log.debug("%s: фоновая MCP-ссылка не собралась", code, exc_info=True)
         finally:
@@ -1032,11 +1212,6 @@ def accept(report: dict, *, by: str = DEVICE) -> Row:
     store = repo.get_store(code)
     basket_id, basket_name = _basket_of(report, current)
     stamp = _stamp_text(report.get("stamp")) or (current.stamp if current else "")
-    kept_link = (
-        current.link
-        if (current and current.link and current.basket_id == basket_id and current.stamp == stamp)
-        else None
-    )
     row = Row(code=code, name=store.name if store else code,
               road=current.road if current else road(code),
               state=state, by=by if by in (SERVER, DEVICE) else DEVICE,
@@ -1044,7 +1219,7 @@ def accept(report: dict, *, by: str = DEVICE) -> Row:
               planned=len(landed) + len(missing), landed=landed, missing=missing,
               unknown=_names(report.get("unknown")),
               total=Total.of(report.get("total")),
-              link=report.get("link") or kept_link,
+              link=report.get("link") or None,
               basket_id=basket_id, basket_name=basket_name,
               stamp=stamp,
               started_at=current.started_at if current else None, finished_at=_now(),
@@ -1054,7 +1229,8 @@ def accept(report: dict, *, by: str = DEVICE) -> Row:
               at=len(landed) + len(missing))
     log.info("%s: отчёт о сборке принят (%s): легло %d, не легло %d", code, row.by,
              len(landed), len(missing))
-    return save(row)
+    return save(row, expected_basket_stamp=report.get("basket_stamp") if "basket_stamp" in report else None,
+                order_run=report.get("order_run"))
 
 
 __all__ = ["Row", "Total", "NETWORK", "OURS", "KEY", "LINK", "BROWSER", "API", "PHONE",

@@ -37,7 +37,7 @@ import java.util.regex.Pattern;
 
 /**
  * Нативный HTTP-движок живого зеркалирования корзин для сетей без JS-антибота:
- * Магнит, METRO, Перекрёсток, Самокат, Впрок.
+ * Магнит, METRO, Перекрёсток, Самокат.
  *
  * Работает напрямую через HttpURLConnection + CookieManager в выделенном пуле потоков
  * без создания скрытых Chromium WebView (0 рендера DOM/JS, параллельность без фризов).
@@ -60,7 +60,6 @@ final class NativeCartEngine {
         SUPPORTED.add("metro");
         SUPPORTED.add("perekrestok");
         SUPPORTED.add("samokat");
-        SUPPORTED.add("vprok");
     }
 
     private static final Pattern MAGNIT_OUT = Pattern.compile("unavail|out_of_stock|not_available|sold_out", Pattern.CASE_INSENSITIVE);
@@ -74,8 +73,8 @@ final class NativeCartEngine {
             "order_type basket { products { article quantity price } } out_of_stock { article } "
           + "totals { total_amount products_price delivery_price products_count }";
     private static final String SAMOKAT_API = "https://api-web.samokat.ru";
-    private static final long SAMOKAT_SESSION_TTL_MS = 5L * 60 * 1000;
-    private static final long VPROK_CART_TTL_MS = 60L * 1000;
+    // Погрешность точки дома, а не радиус зоны доставки: соседний район не подходит.
+    private static final int SAMOKAT_NEAR_M = 200;
 
     private final SharedPreferences prefs;
     private final Handler mainHandler;
@@ -83,11 +82,6 @@ final class NativeCartEngine {
     private final ConcurrentHashMap<String, Pacer> pacers = new ConcurrentHashMap<>();
     private final Set<String> supersededKeys = Collections.newSetFromMap(new ConcurrentHashMap<>());
     private final ConcurrentHashMap<String, String> samokatSlugs = new ConcurrentHashMap<>();
-
-    private volatile String samokatToken = "";
-    private volatile long samokatTokenAt = 0;
-    private volatile JSONObject vprokMemoParsed = null;
-    private volatile long vprokMemoAt = 0;
 
     NativeCartEngine(Context context, Handler mainHandler) {
         this.prefs = context.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
@@ -183,6 +177,38 @@ final class NativeCartEngine {
         final List<Op> drops = new ArrayList<>();
     }
 
+    private static int ownedAt(int owned, int lastSeen, int live) {
+        if (lastSeen < 0) return 0;
+        return Math.min(Math.max(0, live), Math.max(0, owned - Math.max(0, lastSeen - live)));
+    }
+
+    private static final class UnknownQuantity extends RuntimeException { }
+
+    private static int packs(JSONObject item, String field, int quantum) {
+        double value = item.optDouble(field, Double.NaN) / quantum;
+        if (!(value >= 0 && value <= Integer.MAX_VALUE)) throw new UnknownQuantity();
+        // Не округляем чужой весовой товар до целой упаковки.
+        return value == Math.rint(value) ? (int) value : -1;
+    }
+
+    private static JSONObject ownAt(JSONObject input, Map<String, Integer> live) throws Exception {
+        JSONObject want = input.optJSONObject("want"), saved = input.optJSONObject("mine");
+        for (Map.Entry<String, Integer> e : live.entrySet()) {
+            if (e.getValue() < 0 && ((want != null && want.has(e.getKey())) || (saved != null && saved.has(e.getKey()))))
+                throw new UnknownQuantity();
+        }
+        if (!input.has("_cartBefore")) input.put("_cartBefore", mapToJson(live));
+        JSONObject mine = input.optJSONObject("mine"), seen = input.optJSONObject("seen"), out = new JSONObject();
+        if (mine == null || seen == null) return out;
+        Iterator<String> keys = mine.keys();
+        while (keys.hasNext()) {
+            String sku = keys.next();
+            if (!seen.has(sku)) continue;
+            out.put(sku, ownedAt(mine.optInt(sku, 0), seen.optInt(sku, -1), live.getOrDefault(sku, 0)));
+        }
+        return out;
+    }
+
     private static Plan computeOps(Map<String, Integer> live, List<JSONObject> lines,
                                    JSONObject mine, JSONObject want, boolean drop) {
         Plan plan = new Plan();
@@ -249,6 +275,7 @@ final class NativeCartEngine {
         final long startedAt;
         final long deadlineAt;
         int requests = 0;
+        boolean skippedSuperseded;
         long pacedMs = 0;
 
         RunCtx(String chain, String key, String userAgent, int pauseMs, int burst, long budgetMs) {
@@ -269,7 +296,8 @@ final class NativeCartEngine {
     private HttpRes httpReq(RunCtx ctx, String method, String urlStr,
                             Map<String, String> headers, String body, boolean withCookies) {
         long left = ctx.deadlineAt > 0 ? ctx.deadlineAt - SystemClock.uptimeMillis() : MAX_READ_TIMEOUT_MS;
-        if (left <= 0) {
+        ctx.skippedSuperseded = isSuperseded(ctx.key);
+        if (left <= 0 || ctx.skippedSuperseded) {
             return new HttpRes(0, 0, "", null, true);
         }
         ctx.requests++;
@@ -439,6 +467,26 @@ final class NativeCartEngine {
         return o;
     }
 
+    // HTTP 200 ещё не подтверждает снятие. Магазин может вернуть прежнюю
+    // корзину или изменить количество. Сверяемся с остатком, включая ноль.
+    private static boolean confirmedDrops(List<Op> drops, Map<String, Integer> cart) {
+        for (Op d : drops) {
+            if (cart.getOrDefault(d.sku, 0) != d.to) return false;
+        }
+        return true;
+    }
+
+    private static JSONObject unconfirmed(RunCtx ctx, Map<String, Integer> cart) {
+        return makeFail(ctx, "verify", 0, "Магазин не подтвердил изменения. Проверьте количество в корзине.", cart);
+    }
+
+    // Запись уже подтверждённых строк не теряем при правке списка. Этот
+    // результат обновляет только учёт на телефоне и не подтверждает заказ.
+    private static JSONObject interruptedCart(RunCtx ctx, Map<String, Integer> cart, JSONObject lines) throws Exception {
+        return new JSONObject().put("ok", true).put("superseded", true).put("ms", ctx.elapsed())
+                .put("cart", mapToJson(cart)).put("lines", lines);
+    }
+
     private JSONObject runSync(JSONObject input, String userAgent) {
         String chain = input.optString("chain", "");
         String key = input.optString("key", "");
@@ -462,13 +510,16 @@ final class NativeCartEngine {
             else if ("metro".equals(chain)) res = runMetro(ctx, input, linesIn);
             else if ("perekrestok".equals(chain)) res = runPerekrestok(ctx, input, linesIn);
             else if ("samokat".equals(chain)) res = runSamokat(ctx, input, linesIn);
-            else if ("vprok".equals(chain)) res = runVprok(ctx, input, linesIn);
             else res = makeFail(ctx, "chain", 0, "неизвестная сеть " + chain, null);
 
+            if (isSuperseded(ctx.key)) res.put("superseded", true);
             res.put("requests", ctx.requests);
             res.put("paced_ms", ctx.pacedMs);
             res.put("native", true);
+            if (input.has("_cartBefore")) res.put("before", input.getJSONObject("_cartBefore"));
             return res;
+        } catch (UnknownQuantity badCount) {
+            return makeFail(ctx, "verify", 0, "Магазин не подтвердил точное количество. Проверьте вес и число упаковок.", null);
         } catch (Exception e) {
             Log.w(TAG, chain + ": native error", e);
             return makeFail(ctx, "js", 0, "NativeCartEngine: " + e.getMessage(), null);
@@ -556,7 +607,8 @@ final class NativeCartEngine {
         HttpRes readRes = callMagnit.apply("GET " + cartUrl, null);
         if (readRes.status == 0) return makeFail(ctx, "net", 0, "Магнит: обрыв сети", null);
         if (readRes.status == 401 || readRes.status == 403) return makeFail(ctx, "auth", readRes.status, "Магнит: нет входа на сайте сети (" + readRes.status + ")", null);
-        if (readRes.status >= 400 || readRes.json == null) return makeFail(ctx, "read", readRes.status, "Магнит: " + errText(readRes), null);
+        if (readRes.status != 200 || readRes.json == null || readRes.json.optJSONArray("items") == null)
+            return makeFail(ctx, "read", readRes.status, "Магнит не вернул состав корзины", null);
 
         Map<String, Integer> lastCart = new HashMap<>();
         Map<String, String> offers = new HashMap<>();
@@ -572,7 +624,7 @@ final class NativeCartEngine {
                 linesRes.put(sku, r);
             }
         }
-        Plan plan = computeOps(lastCart, opsLines, input.optJSONObject("mine"), input.optJSONObject("want"), input.optBoolean("drop", false));
+        Plan plan = computeOps(lastCart, opsLines, ownAt(input, lastCart), input.optJSONObject("want"), input.optBoolean("drop", false));
         for (String kSku : plan.kept) {
             linesRes.put(kSku, lineObj(true, "kept", 0, lastCart.getOrDefault(kSku, 0), 0, false, false, "", null));
         }
@@ -603,7 +655,8 @@ final class NativeCartEngine {
             HttpRes wr = callMagnit.apply("PUT " + cartUrl, body.toString());
             if (wr.status == 0) return makeFail(ctx, "net", 0, "Магнит: обрыв сети", lastCart);
             if (wr.status == 401 || wr.status == 403) return makeFail(ctx, "auth", wr.status, "Магнит: нет входа (" + wr.status + ")", lastCart);
-            if (wr.status >= 400 || wr.json == null) return makeFail(ctx, "write", wr.status, "Магнит: " + errText(wr), lastCart);
+            if (wr.status >= 300 || wr.json == null || wr.json.optJSONArray("items") == null)
+                return unconfirmed(ctx, lastCart);
             lastCart.clear();
             parseMagnitCart(wr.json, lastCart, offers);
             List<String> calls = Collections.singletonList(formatCall("PUT", cartUrl, wr));
@@ -614,7 +667,7 @@ final class NativeCartEngine {
                         landed ? "" : (q > op.from ? "сеть положила " + q + " из " + op.to : "сеть не положила"), calls));
             }
         }
-        if (!zeroOps.isEmpty()) {
+        if (!zeroOps.isEmpty() && !isSuperseded(ctx.key)) {
             JSONArray bodyItems = new JSONArray();
             for (Op op : zeroOps) {
                 JSONObject it = new JSONObject();
@@ -626,16 +679,16 @@ final class NativeCartEngine {
             JSONObject body = new JSONObject();
             body.put("items", bodyItems);
             HttpRes zr = callMagnit.apply("PUT " + cartUrl, body.toString());
-            if (zr.status >= 200 && zr.status < 300 && zr.json != null) {
-                lastCart.clear();
-                parseMagnitCart(zr.json, lastCart, offers);
-            }
+            if (ctx.skippedSuperseded) return interruptedCart(ctx, lastCart, linesRes);
+            if (zr.status == 401 || zr.status == 403)
+                return makeFail(ctx, "auth", zr.status, "Магнит: войдите в магазин заново", lastCart);
+            if (zr.status < 200 || zr.status >= 300 || zr.json == null || zr.json.optJSONArray("items") == null)
+                return unconfirmed(ctx, lastCart);
+            lastCart.clear();
+            parseMagnitCart(zr.json, lastCart, offers);
         }
 
-        int dropped = 0;
-        for (Op d : drops) {
-            dropped += Math.max(0, d.from - Math.max(d.to, lastCart.getOrDefault(d.sku, 0)));
-        }
+        if (isSuperseded(ctx.key)) return interruptedCart(ctx, lastCart, linesRes);
 
         // Preview для итога, доставки, сборки, минималки и наличия
         JSONObject total = null;
@@ -696,7 +749,7 @@ final class NativeCartEngine {
         // Сверка наличия после preview (если клали позиции)
         if (!plan.set.isEmpty() && prevOk && ctx.elapsed() < 20_000L) {
             HttpRes after = callMagnit.apply("GET " + cartUrl, null);
-            if (after.status >= 200 && after.status < 300 && after.json != null) {
+            if (after.status >= 200 && after.status < 300 && after.json != null && after.json.optJSONArray("items") != null) {
                 lastCart.clear();
                 parseMagnitCart(after.json, lastCart, offers);
                 boolean filled = false;
@@ -716,6 +769,9 @@ final class NativeCartEngine {
             }
         }
 
+        if (!confirmedDrops(drops, lastCart)) return unconfirmed(ctx, lastCart);
+        int dropped = 0;
+        for (Op d : drops) dropped += d.from - d.to;
         JSONObject out = new JSONObject();
         out.put("ok", true);
         out.put("ms", ctx.elapsed());
@@ -746,8 +802,8 @@ final class NativeCartEngine {
             String id = it.has("goodId") && !it.isNull("goodId") ? String.valueOf(it.opt("goodId"))
                     : (it.has("offerId") && !it.isNull("offerId") ? String.valueOf(it.opt("offerId")) : "");
             if (id.isEmpty()) continue;
-            double q = it.optDouble("qnty", 0);
-            if (q > 0) cart.put(id, Math.max(1, (int) Math.round(q)));
+            int q = packs(it, "qnty", 1);
+            if (q != 0) cart.put(id, q);
             String offer = it.has("offerId") && !it.isNull("offerId") ? String.valueOf(it.opt("offerId")) : id;
             offers.put(id, offer);
         }
@@ -834,7 +890,8 @@ final class NativeCartEngine {
         if (rr.status == 401 || rr.status == 403) return makeFail(ctx, "auth", rr.status, "METRO: нет входа (" + rr.status + ")", null);
         JSONObject draft = rr.json != null && rr.json.optJSONObject("data") != null
                 ? rr.json.optJSONObject("data").optJSONObject("orderDraft") : null;
-        if (draft == null) return makeFail(ctx, "read", rr.status, "METRO: " + errText(rr), null);
+        if (rr.status != 200 || !metroDraftReady(rr.json, draft))
+            return makeFail(ctx, "read", rr.status, "METRO не вернул состав корзины", null);
 
         Map<String, Integer> lastCart = new HashMap<>();
         Map<String, Double> prices = new HashMap<>();
@@ -851,7 +908,7 @@ final class NativeCartEngine {
                 linesRes.put(sku, r);
             }
         }
-        Plan plan = computeOps(lastCart, opsLines, input.optJSONObject("mine"), input.optJSONObject("want"), input.optBoolean("drop", false));
+        Plan plan = computeOps(lastCart, opsLines, ownAt(input, lastCart), input.optJSONObject("want"), input.optBoolean("drop", false));
         for (String kSku : plan.kept) {
             linesRes.put(kSku, lineObj(!gone.contains(kSku), "kept", 0, lastCart.getOrDefault(kSku, 0),
                     prices.getOrDefault(kSku, 0.0), gone.contains(kSku), false,
@@ -878,9 +935,9 @@ final class NativeCartEngine {
                 prods.put(p);
             }
             JSONObject vars = new JSONObject();
-            vars.put("products", prods);
+            vars.put("input", new JSONObject().put("products", prods));
             JSONObject mut = new JSONObject();
-            mut.put("query", "mutation($products: [OrderDraftProductInput!]!) { saveOrderDraft(input: { products: $products }) { " + METRO_DRAFT + " } }");
+            mut.put("query", "mutation kzSave($input: OrderDraftInput) { saveOrderDraft(input: $input) { " + METRO_DRAFT + " } }");
             mut.put("variables", vars);
             HttpRes wr = gql.apply(mut);
             if (wr.status == 0) return makeFail(ctx, "net", 0, "METRO: обрыв сети", lastCart);
@@ -890,7 +947,7 @@ final class NativeCartEngine {
             }
             JSONObject nextDraft = wr.json != null && wr.json.optJSONObject("data") != null
                     ? wr.json.optJSONObject("data").optJSONObject("saveOrderDraft") : null;
-            if (nextDraft == null) return makeFail(ctx, "write", wr.status, "METRO: " + errText(wr), lastCart);
+            if (wr.status != 200 || !metroDraftReady(wr.json, nextDraft)) return unconfirmed(ctx, lastCart);
             lastCart.clear(); prices.clear(); gone.clear();
             total = parseMetroDraft(nextDraft, lastCart, prices, gone);
             List<String> calls = Collections.singletonList(formatCall("POST", METRO_GRAPH, wr));
@@ -905,7 +962,8 @@ final class NativeCartEngine {
             }
         }
         int dropped = 0;
-        for (Op d : drops) dropped += Math.max(0, d.from - Math.max(d.to, lastCart.getOrDefault(d.sku, 0)));
+        if (!confirmedDrops(drops, lastCart)) return unconfirmed(ctx, lastCart);
+        for (Op d : drops) dropped += d.from - d.to;
 
         JSONObject out = new JSONObject();
         out.put("ok", true);
@@ -925,6 +983,13 @@ final class NativeCartEngine {
         return m.find() ? m.group(1) : "";
     }
 
+    private static boolean metroDraftReady(JSONObject body, JSONObject draft) {
+        if (body == null || draft == null) return false;
+        JSONArray errors = body.optJSONArray("errors");
+        JSONObject basket = draft.optJSONObject("basket");
+        return (errors == null || errors.length() == 0) && basket != null && basket.optJSONArray("products") != null;
+    }
+
     private static JSONObject parseMetroDraft(JSONObject draft, Map<String, Integer> cart,
                                               Map<String, Double> prices, Set<String> gone) throws Exception {
         JSONObject basket = draft.optJSONObject("basket");
@@ -935,8 +1000,8 @@ final class NativeCartEngine {
                     JSONObject p = prods.optJSONObject(i);
                     if (p == null || !p.has("article")) continue;
                     String sku = String.valueOf(p.opt("article"));
-                    int q = (int) Math.round(p.optDouble("quantity", 0));
-                    if (q > 0) cart.put(sku, q);
+                    int q = packs(p, "quantity", 1);
+                    if (q != 0) cart.put(sku, q);
                     double pr = p.optDouble("price", 0);
                     if (pr > 0) prices.put(sku, pr / 100.0);
                 }
@@ -1009,11 +1074,11 @@ final class NativeCartEngine {
         Set<String> gone = new HashSet<>();
         JSONObject meta = new JSONObject();
         JSONObject lastTotal = parsePerek(rr.json, lastCart, prices, quantums, gone, meta);
-        if (lastTotal == null && rr.json.optJSONObject("content") == null) {
+        if (!perekBasket(rr)) {
             return makeFail(ctx, "read", rr.status, "Перекрёсток: ответ не корзина", null);
         }
 
-        Plan plan = computeOps(lastCart, linesIn, input.optJSONObject("mine"), input.optJSONObject("want"), input.optBoolean("drop", false));
+        Plan plan = computeOps(lastCart, linesIn, ownAt(input, lastCart), input.optJSONObject("want"), input.optBoolean("drop", false));
         JSONObject linesRes = new JSONObject();
         for (String kSku : plan.kept) {
             boolean isGone = gone.contains(kSku);
@@ -1022,13 +1087,14 @@ final class NativeCartEngine {
         }
 
         for (Op op : plan.set) {
-            if (isSuperseded(ctx.key)) break;
+            if (isSuperseded(ctx.key)) return interruptedCart(ctx, lastCart, linesRes);
             List<String> calls = new ArrayList<>();
             int have = op.from;
             if (have == 0) {
                 ctx.pacedMs += pace(ctx.chain, ctx.pauseMs, ctx.burst, ctx.deadlineAt);
                 String plusUrl = baseUrl + "/plu" + op.sku + "/plus";
                 HttpRes pr = httpReq(ctx, "PUT", plusUrl, hdrs.apply(true), "{}", true);
+                if (ctx.skippedSuperseded) return interruptedCart(ctx, lastCart, linesRes);
                 calls.add(formatCall("PUT", plusUrl, pr));
                 if (pr.status == 401) return makeFail(ctx, "auth", 401, "Перекрёсток: 401", lastCart);
                 if (pr.status == 0) return makeFail(ctx, "net", 0, "Перекрёсток: обрыв сети", lastCart);
@@ -1038,11 +1104,16 @@ final class NativeCartEngine {
                     linesRes.put(op.sku, lineObj(false, "request", 0, 0, 0, "нет в наличии".equals(why), false, why, calls));
                     continue;
                 }
-                if (pr.json != null) {
-                    lastCart.clear(); prices.clear(); quantums.clear(); gone.clear();
-                    lastTotal = parsePerek(pr.json, lastCart, prices, quantums, gone, meta);
+                if (!perekBasket(pr)) return unconfirmed(ctx, lastCart);
+                lastCart.clear(); prices.clear(); quantums.clear(); gone.clear();
+                lastTotal = parsePerek(pr.json, lastCart, prices, quantums, gone, meta);
+                have = lastCart.getOrDefault(op.sku, 0);
+                if (have <= 0) {
+                    linesRes.put(op.sku, lineObj(false, "request", 0, 0, 0, true, false, "магазин не добавил товар", calls));
+                    continue;
                 }
-                have = lastCart.getOrDefault(op.sku, 1);
+                linesRes.put(op.sku, lineObj(true, "request", have, have, prices.getOrDefault(op.sku, 0.0),
+                        false, false, "", calls));
             }
             if (op.to > have) {
                 int qtm = quantums.getOrDefault(op.sku, 1000);
@@ -1050,10 +1121,12 @@ final class NativeCartEngine {
                 String amtUrl = baseUrl + "/plu" + op.sku + "/amount";
                 JSONObject b = new JSONObject(); b.put("amount", op.to * qtm);
                 HttpRes ar = httpReq(ctx, "PUT", amtUrl, hdrs.apply(true), b.toString(), true);
+                if (ctx.skippedSuperseded) return interruptedCart(ctx, lastCart, linesRes);
                 calls.add(formatCall("PUT", amtUrl, ar));
                 if (ar.status == 401) return makeFail(ctx, "auth", 401, "Перекрёсток: 401", lastCart);
                 if (ar.status == 0) return makeFail(ctx, "net", 0, "Перекрёсток: обрыв сети", lastCart);
-                if (ar.status < 400 && ar.json != null) {
+                if (ar.status < 400) {
+                    if (!perekBasket(ar)) return unconfirmed(ctx, lastCart);
                     lastCart.clear(); prices.clear(); quantums.clear(); gone.clear();
                     lastTotal = parsePerek(ar.json, lastCart, prices, quantums, gone, meta);
                 }
@@ -1068,30 +1141,32 @@ final class NativeCartEngine {
 
         int dropped = 0;
         for (Op d : plan.drops) {
-            if (isSuperseded(ctx.key)) break;
+            if (isSuperseded(ctx.key)) return interruptedCart(ctx, lastCart, linesRes);
             ctx.pacedMs += pace(ctx.chain, ctx.pauseMs, ctx.burst, ctx.deadlineAt);
+            HttpRes changed;
             if (d.to == 0) {
-                HttpRes dr = httpReq(ctx, "DELETE", baseUrl + "/item/plu" + d.sku, hdrs.apply(false), null, true);
-                if (dr.status < 400 && dr.status > 0) {
-                    dropped += d.from;
-                    if (dr.json != null) {
-                        lastCart.clear(); prices.clear(); quantums.clear(); gone.clear();
-                        lastTotal = parsePerek(dr.json, lastCart, prices, quantums, gone, meta);
-                    }
-                }
+                changed = httpReq(ctx, "DELETE", baseUrl + "/item/plu" + d.sku, hdrs.apply(false), null, true);
             } else {
                 int qtm = quantums.getOrDefault(d.sku, 1000);
-                JSONObject b = new JSONObject(); b.put("amount", d.to * qtm);
-                HttpRes ar = httpReq(ctx, "PUT", baseUrl + "/plu" + d.sku + "/amount", hdrs.apply(true), b.toString(), true);
-                if (ar.status < 400 && ar.status > 0) {
-                    dropped += (d.from - d.to);
-                    if (ar.json != null) {
-                        lastCart.clear(); prices.clear(); quantums.clear(); gone.clear();
-                        lastTotal = parsePerek(ar.json, lastCart, prices, quantums, gone, meta);
-                    }
-                }
+                JSONObject b = new JSONObject().put("amount", d.to * qtm);
+                changed = httpReq(ctx, "PUT", baseUrl + "/plu" + d.sku + "/amount", hdrs.apply(true), b.toString(), true);
             }
+            if (ctx.skippedSuperseded) return interruptedCart(ctx, lastCart, linesRes);
+            if (changed.status == 401)
+                return makeFail(ctx, "auth", 401, "Перекрёсток: войдите в магазин заново", lastCart);
+            if (changed.status < 200 || changed.status >= 300) return unconfirmed(ctx, lastCart);
+            // Успешный DELETE без тела не говорит о количестве. Один раз читаем корзину.
+            if (!perekBasket(changed)) {
+                ctx.pacedMs += pace(ctx.chain, ctx.pauseMs, ctx.burst, ctx.deadlineAt);
+                changed = httpReq(ctx, "GET", baseUrl, hdrs.apply(false), null, true);
+                if (!perekBasket(changed)) return unconfirmed(ctx, lastCart);
+            }
+            lastCart.clear(); prices.clear(); quantums.clear(); gone.clear();
+            lastTotal = parsePerek(changed.json, lastCart, prices, quantums, gone, meta);
+            if (lastCart.getOrDefault(d.sku, 0) != d.to) return unconfirmed(ctx, lastCart);
+            dropped += d.from - d.to;
         }
+        if (!confirmedDrops(plan.drops, lastCart)) return unconfirmed(ctx, lastCart);
 
         JSONObject out = new JSONObject();
         out.put("ok", true);
@@ -1102,6 +1177,11 @@ final class NativeCartEngine {
         if (lastTotal != null) out.put("total", lastTotal);
         out.put("meta", meta);
         return out;
+    }
+
+    private static boolean perekBasket(HttpRes res) {
+        JSONObject content = res.json == null ? null : res.json.optJSONObject("content");
+        return res.status >= 200 && res.status < 300 && content != null && content.optJSONArray("items") != null;
     }
 
     private static JSONObject parsePerek(JSONObject json, Map<String, Integer> cart, Map<String, Double> prices,
@@ -1118,7 +1198,7 @@ final class NativeCartEngine {
                 if (md == null || !md.has("plu")) continue;
                 String sku = String.valueOf(md.opt("plu"));
                 int qtm = Math.max(1, md.optInt("quantum", 1000));
-                int q = (int) Math.round(it.optDouble("amount", 0) / qtm);
+                int q = packs(it, "amount", qtm);
                 double price = q > 0 ? (it.optDouble("cost", 0) / q / 100.0) : 0;
                 cart.put(sku, q);
                 prices.put(sku, price);
@@ -1152,17 +1232,77 @@ final class NativeCartEngine {
     // 4. САМОКАТ (api-web.samokat.ru + /api/auth/session JWT)
     // ═══════════════════════════════════════════════════════════════
 
+    private static boolean samokatCustomer(String token) {
+        // Только отличаем гостя от покупателя. Действительность сессии проверяет сама сеть.
+        try {
+            String[] parts = token.split("\\.");
+            if (parts.length != 3) return false;
+            byte[] data = android.util.Base64.decode(parts[1], android.util.Base64.URL_SAFE | android.util.Base64.NO_WRAP);
+            JSONObject user = new JSONObject(new String(data, StandardCharsets.UTF_8)).optJSONObject("user");
+            if (user == null || user.isNull("userType")) return false;
+            String type = user.optString("userType", "").trim();
+            return !type.isEmpty() && !"ANONYMOUS".equalsIgnoreCase(type);
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private static JSONObject samokatPoint(JSONObject addr) throws Exception {
+        if (addr == null) return null;
+        JSONObject nested = addr.optJSONObject("coordinates");
+        double lat = addr.optDouble("lat", nested == null ? 0 : nested.optDouble("latitude", 0));
+        double lon = addr.optDouble("lon", nested == null ? 0 : nested.optDouble("longitude", 0));
+        if (!(Math.abs(lat) <= 90 && Math.abs(lon) <= 180) || lat == 0 || lon == 0) return null;
+        return addr.put("lat", lat).put("lon", lon);
+    }
+
+    private static double samokatDistance(JSONObject a, JSONObject b) throws Exception {
+        double dy = Math.toRadians(a.getDouble("lat") - b.getDouble("lat"));
+        double dx = Math.toRadians(a.getDouble("lon") - b.getDouble("lon"))
+                * Math.cos(Math.toRadians((a.getDouble("lat") + b.getDouble("lat")) / 2));
+        return 6371000 * Math.hypot(dx, dy);
+    }
+
+    private static String samokatShop(HttpRes response) {
+        JSONArray shops = response.json == null ? null : response.json.optJSONArray("showcases");
+        if (shops == null) {
+            try { shops = new JSONArray(response.text); }
+            catch (Exception ignored) { return ""; }
+        }
+        for (String type : new String[]{"MINIMARKET", "SUPERMARKET", ""}) {
+            for (int i = 0; i < shops.length(); i++) {
+                JSONObject shop = shops.optJSONObject(i);
+                if (shop == null || (!type.isEmpty() && !type.equals(shop.optString("type")))) continue;
+                String field = shop.isNull("showcaseId") ? "id" : "showcaseId";
+                if (!shop.isNull(field) && !shop.optString(field, "").isEmpty()) return shop.optString(field);
+            }
+        }
+        return "";
+    }
+
+    private static void selectSamokatAddress(String origin, JSONObject address) throws Exception {
+        JSONObject picked = new JSONObject();
+        for (String key : new String[]{"id", "region", "city", "settlement", "street", "place", "livingArea",
+                "district", "division", "house", "block", "lat", "lon"}) picked.put(key, address.opt(key));
+        for (String key : new String[]{"flat", "entrance", "intercom", "floor", "comment"})
+            picked.put(key, address.isNull(key) ? "" : address.opt(key));
+        CookieManager cm = CookieManager.getInstance();
+        cm.setCookie(origin, "SELECTED_ADDRESS_KEY=" + URLEncoder.encode(picked.toString(), "UTF-8").replace("+", "%20")
+                + "; path=/; max-age=31536000; secure");
+        cm.flush();
+    }
+
     private JSONObject runSamokat(RunCtx ctx, JSONObject input, List<JSONObject> linesIn) throws Exception {
         String origin = "https://samokat.ru";
-        String token = samokatToken;
-        if (token.isEmpty() || SystemClock.uptimeMillis() - samokatTokenAt > SAMOKAT_SESSION_TTL_MS) {
-            HttpRes sr = httpReq(ctx, "GET", origin + "/api/auth/session", null, null, true);
-            if (sr.status == 0) return makeFail(ctx, "net", 0, "Самокат: обрыв сети", null);
-            token = sr.json != null ? sr.json.optString("accessToken", "") : "";
-            if (token.isEmpty()) return makeFail(ctx, "auth", sr.status, "Самокат: нет входа на сайте сети", null);
-            samokatToken = token;
-            samokatTokenAt = SystemClock.uptimeMillis();
-        }
+        // Вход и адрес могут поменяться в окне магазина между двумя сборками.
+        // Витрина из настроек старой версии к покупателю и адресу не привязана.
+        ctx.pacedMs += pace(ctx.chain, ctx.pauseMs, ctx.burst, ctx.deadlineAt);
+        HttpRes sr = httpReq(ctx, "GET", origin + "/api/auth/session", null, null, true);
+        if (sr.status != 200 && sr.status != 401)
+            return makeFail(ctx, "net", sr.status, "Самокат: не удалось проверить вход", null);
+        String token = sr.json == null ? "" : sr.json.optString("accessToken", "");
+        if (sr.status == 401 || !samokatCustomer(token))
+            return makeFail(ctx, "auth", 401, "Самокат: войдите в магазин под своим номером", null);
         String devId = prefs.getString("samokat_device_id", "");
         if (devId.isEmpty()) {
             devId = UUID.randomUUID().toString();
@@ -1176,49 +1316,59 @@ final class NativeCartEngine {
             h.put("Authorization", "Bearer " + fTok);
             h.put("Origin", origin);
             h.put("Referer", origin + "/");
-            h.put("X-Application-Platform", "web");
+            h.put("X-Application-Platform", "mWeb");
+            h.put("deviceid", fDev);
             h.put("X-Device-Uid", fDev);
             if (hasBody) h.put("Content-Type", "application/json");
             return h;
         };
 
-        // Resolve showcaseId from cache or /users/profile + /showcases/list
-        String showcaseId = prefs.getString("samokat_showcase", "");
-        if (showcaseId.isEmpty()) {
+        String selectedKey = unquoteCookie(getCookie(origin, "SELECTED_ADDRESS_KEY"));
+        JSONObject selected = null;
+        if (selectedKey != null && selectedKey.startsWith("{")) {
+            try {
+                JSONObject saved = new JSONObject(selectedKey);
+                selectedKey = saved.optString("id", "");
+                selected = samokatPoint(saved);
+            } catch (Exception ignored) { selectedKey = ""; }
+        }
+        JSONObject home = samokatPoint(input.optJSONObject("place"));
+        JSONObject addr = selected;
+        if (home != null || selected == null) {
             ctx.pacedMs += pace(ctx.chain, ctx.pauseMs, ctx.burst, ctx.deadlineAt);
             HttpRes prof = httpReq(ctx, "GET", SAMOKAT_API + "/users/profile", hdrs.apply(false), null, false);
-            if (prof.status == 401) {
-                samokatToken = "";
-                return makeFail(ctx, "auth", 401, "Самокат: нет входа на сайте сети", null);
-            }
-            JSONArray addrs = prof.json != null ? prof.json.optJSONArray("addresses") : null;
-            double lat = 0, lon = 0;
-            if (addrs != null && addrs.length() > 0) {
-                String selKey = unquoteCookie(getCookie(origin, "SELECTED_ADDRESS_KEY"));
-                JSONObject chosen = addrs.optJSONObject(0);
-                for (int i = 0; i < addrs.length(); i++) {
-                    JSONObject a = addrs.optJSONObject(i);
-                    if (a != null && selKey != null && selKey.equals(a.optString("id", ""))) { chosen = a; break; }
+            if (prof.status == 401) return makeFail(ctx, "auth", 401, "Самокат: войдите в магазин заново", null);
+            if (prof.status != 200 || prof.json == null)
+                return makeFail(ctx, "net", prof.status, "Самокат: не удалось прочитать адреса", null);
+            JSONArray addrs = prof.json.optJSONArray("addresses");
+            boolean byId = selectedKey != null && !selectedKey.isEmpty();
+            addr = null;
+            double nearest = SAMOKAT_NEAR_M;
+            for (int i = 0; addrs != null && i < addrs.length(); i++) {
+                JSONObject a = samokatPoint(addrs.optJSONObject(i));
+                if (a == null) continue;
+                if (home != null) {
+                    double distance = samokatDistance(home, a);
+                    if (distance <= nearest) { addr = a; nearest = distance; }
+                } else if (byId) {
+                    if (selectedKey.equals(a.optString("id", ""))) { addr = a; break; }
+                } else if (addr == null || a.optLong("id", 0) > addr.optLong("id", 0)) {
+                    addr = a;
                 }
-                JSONObject coords = chosen != null ? chosen.optJSONObject("coordinates") : null;
-                if (coords != null) {
-                    lat = coords.optDouble("latitude", 0);
-                    lon = coords.optDouble("longitude", 0);
-                }
             }
-            if (lat == 0 && lon == 0) {
-                return makeFail(ctx, "address", 0, "Самокат: укажите адрес доставки на сайте сети", null);
-            }
-            ctx.pacedMs += pace(ctx.chain, ctx.pauseMs, ctx.burst, ctx.deadlineAt);
-            HttpRes sh = httpReq(ctx, "GET", String.format(Locale.US, SAMOKAT_API + "/showcases/list?lat=%.6f&lon=%.6f", lat, lon),
-                    hdrs.apply(false), null, false);
-            JSONArray list = sh.json != null ? sh.json.optJSONArray("showcases") : null;
-            if (list != null && list.length() > 0 && list.optJSONObject(0) != null) {
-                showcaseId = list.optJSONObject(0).optString("id", "");
-                if (!showcaseId.isEmpty()) prefs.edit().putString("samokat_showcase", showcaseId).apply();
-            }
-            if (showcaseId.isEmpty()) return makeFail(ctx, "address", sh.status, "Самокат: адрес вне зоны доставки", null);
         }
+        if (addr == null) return makeFail(ctx, "address", 0, home == null
+                ? "Самокат: выберите адрес доставки в магазине"
+                : "Самокат: добавьте в магазине адрес, указанный в приложении", null);
+        ctx.pacedMs += pace(ctx.chain, ctx.pauseMs, ctx.burst, ctx.deadlineAt);
+        HttpRes sh = httpReq(ctx, "GET", String.format(Locale.US, SAMOKAT_API + "/showcases/list?lat=%.6f&lon=%.6f",
+                addr.getDouble("lat"), addr.getDouble("lon")), hdrs.apply(false), null, false);
+        if (sh.status == 401) return makeFail(ctx, "auth", 401, "Самокат: войдите в магазин заново", null);
+        if (sh.status != 200) return makeFail(ctx, "net", sh.status, "Самокат: не удалось проверить зону доставки", null);
+        String showcaseId = samokatShop(sh);
+        if (showcaseId.isEmpty()) return makeFail(ctx, "address", sh.status, "Самокат не доставляет по выбранному адресу", null);
+        if (home != null && !isSuperseded(ctx.key) && (selected == null || samokatDistance(addr, selected) > 1
+                || !addr.optString("id").equals(selected.optString("id")))) selectSamokatAddress(origin, addr);
 
         // Read cart
         JSONObject getBody = new JSONObject();
@@ -1231,7 +1381,6 @@ final class NativeCartEngine {
         HttpRes rr = httpReq(ctx, "POST", SAMOKAT_API + "/v2/carts/get", hdrs.apply(true), getBody.toString(), false);
         if (rr.status == 0) return makeFail(ctx, "net", 0, "Самокат: обрыв сети", null);
         if (rr.status == 401 || rr.status == 403) {
-            samokatToken = "";
             return makeFail(ctx, "auth", rr.status, "Самокат: нет входа (" + rr.status + ")", null);
         }
         if (rr.status >= 400 || rr.json == null || rr.json.optJSONObject("cart") == null) {
@@ -1245,11 +1394,13 @@ final class NativeCartEngine {
         Set<String> gone = new HashSet<>();
         JSONObject meta = new JSONObject();
         JSONObject cartJson = rr.json.optJSONObject("cart");
+        if (cartJson.optJSONArray("products") == null)
+            return makeFail(ctx, "verify", rr.status, "Самокат не вернул состав корзины. Проверьте её в магазине.", null);
         JSONObject total = parseSamokatCart(cartJson, live, keyToUuid, prices, leftMap, gone, meta);
         String cartId = cartJson.optString("cartId", "");
         int version = cartJson.optInt("version", 0);
 
-        Plan plan = computeOps(live, linesIn, input.optJSONObject("mine"), input.optJSONObject("want"), input.optBoolean("drop", false));
+        Plan plan = computeOps(live, linesIn, ownAt(input, live), input.optJSONObject("want"), input.optBoolean("drop", false));
         JSONObject linesRes = new JSONObject();
         for (String kSku : plan.kept) {
             boolean isGone = gone.contains(kSku);
@@ -1263,7 +1414,8 @@ final class NativeCartEngine {
         List<Op> toWrite = new ArrayList<>();
         for (Op op : plan.set) {
             String uuid = keyToUuid.get(op.sku);
-            if (uuid == null) uuid = samokatSlugs.get(op.sku);
+            String cacheKey = showcaseId + "/" + op.sku;
+            if (uuid == null) uuid = samokatSlugs.get(cacheKey);
             if (uuid == null) {
                 String slug = op.sku;
                 String u = lineUrls.get(op.sku);
@@ -1276,7 +1428,8 @@ final class NativeCartEngine {
                         hdrs.apply(false), null, false);
                 if (pr.status >= 200 && pr.status < 300 && pr.json != null) {
                     uuid = pr.json.optString("uuid", pr.json.optString("id", ""));
-                    if (!uuid.isEmpty()) samokatSlugs.put(op.sku, uuid);
+                    if (pr.json.has("quantity") && pr.json.optInt("quantity", -1) == 0) uuid = "";
+                    if (!uuid.isEmpty()) samokatSlugs.put(cacheKey, uuid);
                 }
             }
             if (uuid == null || uuid.isEmpty()) {
@@ -1295,34 +1448,43 @@ final class NativeCartEngine {
         }
 
         if (!toWrite.isEmpty() || !drops.isEmpty()) {
-            // Build full desired products list for PUT /v2/carts/{cartId}
-            Map<String, Integer> desired = new LinkedHashMap<>();
-            JSONArray rawProds = cartJson.optJSONArray("products");
-            if (rawProds != null) {
-                for (int i = 0; i < rawProds.length(); i++) {
-                    JSONObject p = rawProds.optJSONObject(i);
-                    if (p == null) continue;
-                    String pid = p.optString("productId", "");
-                    int q = p.optInt("quantity", 0);
-                    if (!pid.isEmpty() && q > 0) desired.put(pid, q);
-                }
+            // Самокат записывает всю корзину за один раз. Не перезаписываем наборы,
+            // дубли и непривычные позиции, которые нельзя перенести без потерь.
+            if (cartId.isEmpty() || cartJson.isNull("version")) return unconfirmed(ctx, live);
+            Map<String, JSONObject> desired = new LinkedHashMap<>();
+            JSONArray rawProds = cartJson.getJSONArray("products");
+            for (int i = 0; i < rawProds.length(); i++) {
+                JSONObject p = rawProds.optJSONObject(i);
+                if (p == null || p.isNull("productId")) return unconfirmed(ctx, live);
+                String pid = p.optString("productId", "");
+                String kind = p.optString("type", "");
+                if (pid.isEmpty() || desired.containsKey(pid) || !(p.opt("quantity") instanceof Number)
+                        || p.optInt("quantity", 0) <= 0 || p.optInt("quantity") != p.optDouble("quantity")
+                        || !("PRODUCT".equals(kind) || "IMPULSE_PRODUCT".equals(kind) || "CUTLERY".equals(kind)))
+                    return makeFail(ctx, "verify", 0, "В корзине Самоката есть набор или другая особая позиция. Проверьте её в магазине.", live);
+                desired.put(pid, new JSONObject().put("productId", pid).put("quantity", p.getInt("quantity")).put("type", kind));
             }
-            for (Op op : toWrite) desired.put(keyToUuid.get(op.sku), op.to);
+            if (!cartJson.isNull("promocode") && !(cartJson.opt("promocode") instanceof String))
+                return makeFail(ctx, "verify", 0, "Проверьте промокод в корзине Самоката.", live);
+            for (Op op : toWrite) {
+                String pid = keyToUuid.get(op.sku);
+                JSONObject item = desired.get(pid);
+                if (item == null) item = new JSONObject().put("productId", pid).put("type", "PRODUCT");
+                else if (item.getInt("quantity") != op.from) return unconfirmed(ctx, live);
+                desired.put(pid, item.put("quantity", op.to));
+            }
             for (Op d : drops) {
-                if (d.to <= 0) desired.remove(keyToUuid.get(d.sku));
-                else desired.put(keyToUuid.get(d.sku), d.to);
+                String pid = keyToUuid.get(d.sku);
+                if (!desired.containsKey(pid)) return unconfirmed(ctx, live);
+                if (d.to <= 0) desired.remove(pid);
+                else desired.get(pid).put("quantity", d.to);
             }
             JSONArray outProds = new JSONArray();
-            for (Map.Entry<String, Integer> e : desired.entrySet()) {
-                if (e.getValue() <= 0) continue;
-                JSONObject p = new JSONObject();
-                p.put("productId", e.getKey());
-                p.put("quantity", e.getValue());
-                outProds.put(p);
-            }
+            for (JSONObject p : desired.values()) outProds.put(p);
             JSONObject putBody = new JSONObject();
             putBody.put("showcaseId", showcaseId);
             putBody.put("version", version);
+            if (!cartJson.isNull("promocode")) putBody.put("promocode", cartJson.getString("promocode"));
             putBody.put("products", outProds);
             putBody.put("buyout", false);
             putBody.put("offerCode", "BASIC_OFFER");
@@ -1330,10 +1492,21 @@ final class NativeCartEngine {
             putBody.put("embedProductsToResponse", true);
             ctx.pacedMs += pace(ctx.chain, ctx.pauseMs, ctx.burst, ctx.deadlineAt);
             HttpRes wr = httpReq(ctx, "PUT", SAMOKAT_API + "/v2/carts/" + cartId, hdrs.apply(true), putBody.toString(), false);
-            if (wr.status == 0) return makeFail(ctx, "net", 0, "Самокат: обрыв сети", live);
-            if (wr.status >= 400 || wr.json == null || wr.json.optJSONObject("cart") == null) {
-                return makeFail(ctx, "write", wr.status, "Самокат: " + errText(wr), live);
+            if (wr.status == 401) return makeFail(ctx, "auth", 401, "Самокат: войдите в магазин заново", live);
+            if (wr.status != 200 || wr.json == null) return unconfirmed(ctx, live);
+            if ("VERSION_MISMATCH".equals(wr.json.optString("status", ""))) {
+                // На другом устройстве могла поменяться любая строка. Один повтор
+                // с новым чтением и планом, никогда не повторяем прежний PUT.
+                if (!input.optBoolean("_retried") && !isSuperseded(ctx.key)) {
+                    input.put("_retried", true);
+                    input.remove("_cartBefore");
+                    return runSamokat(ctx, input, linesIn);
+                }
+                return makeFail(ctx, "verify", 200, "Корзина Самоката изменилась. Проверьте её в магазине.", live);
             }
+            JSONObject updated = wr.json.optJSONObject("cart");
+            if (!"ACTUAL".equals(wr.json.optString("status")) || updated == null || updated.optJSONArray("products") == null)
+                return unconfirmed(ctx, live);
             live.clear(); prices.clear(); leftMap.clear(); gone.clear(); meta = new JSONObject();
             total = parseSamokatCart(wr.json.optJSONObject("cart"), live, keyToUuid, prices, leftMap, gone, meta);
             List<String> calls = Collections.singletonList(formatCall("PUT", SAMOKAT_API + "/v2/carts/" + cartId, wr));
@@ -1349,7 +1522,8 @@ final class NativeCartEngine {
         }
 
         int dropped = 0;
-        for (Op d : drops) dropped += Math.max(0, d.from - Math.max(d.to, live.getOrDefault(d.sku, 0)));
+        if (!confirmedDrops(plan.drops, live)) return unconfirmed(ctx, live);
+        for (Op d : drops) dropped += d.from - d.to;
 
         JSONObject out = new JSONObject();
         out.put("ok", true);
@@ -1377,7 +1551,7 @@ final class NativeCartEngine {
                 String uuid = p.optString("productId", pr != null ? pr.optString("uuid", "") : "");
                 String key = (pr != null && !pr.optString("slug", "").isEmpty()) ? pr.optString("slug") : uuid;
                 if (key.isEmpty()) continue;
-                int q = p.optInt("quantity", 0);
+                int q = packs(p, "quantity", 1);
                 double unit = p.has("price") ? p.optDouble("price", 0)
                         : (pr != null && pr.optJSONObject("prices") != null ? pr.optJSONObject("prices").optDouble("current", 0) : 0);
                 live.put(key, q);
@@ -1388,7 +1562,7 @@ final class NativeCartEngine {
                     leftMap.put(key, rem);
                     if (rem <= 0) gone.add(key);
                 }
-                count += q;
+                count += Math.max(0, q);
                 double full = p.optDouble("totalPrice", 0);
                 base += full;
                 goods += p.has("totalDiscountAmount") && !p.isNull("totalDiscountAmount") ? p.optDouble("totalDiscountAmount", full) : full;
@@ -1427,195 +1601,6 @@ final class NativeCartEngine {
             return tot;
         }
         return null;
-    }
-
-    // ═══════════════════════════════════════════════════════════════
-    // 5. ВПРОК (/web/api/v1/checkout/dropDownV2 + positionV2)
-    // ═══════════════════════════════════════════════════════════════
-
-    private JSONObject runVprok(RunCtx ctx, JSONObject input, List<JSONObject> linesIn) throws Exception {
-        String origin = "https://www.vprok.ru";
-        String readUrl = origin + "/web/api/v1/checkout/dropDownV2";
-        String writeUrl = origin + "/web/api/v1/checkout/positionV2";
-        String delivRaw = getCookie(origin, "deliveryTypeId");
-        int delivery = 8;
-        if (delivRaw != null && delivRaw.matches("^\\d+$")) delivery = Integer.parseInt(delivRaw);
-        final int fDelivery = delivery;
-
-        java.util.function.Function<Boolean, Map<String, String>> hdrs = (hasBody) -> {
-            Map<String, String> h = new HashMap<>();
-            h.put("Accept", "application/json, text/plain, */*");
-            h.put("Origin", origin);
-            h.put("Referer", origin + "/");
-            h.put("x-api-context-bff-request", "true");
-            h.put("x-api-context-delivery-type-id", String.valueOf(fDelivery));
-            h.put("x-api-context-is-cart", "false");
-            String xsrf = getCookie(origin, "XSRF-TOKEN");
-            if (xsrf != null && !xsrf.isEmpty()) {
-                try { h.put("X-XSRF-TOKEN", URLDecoder.decode(xsrf, "UTF-8")); } catch (Exception ignored) { }
-            }
-            if (hasBody) h.put("Content-Type", "application/json");
-            return h;
-        };
-
-        JSONObject curJson = null;
-        if (input.optBoolean("touch", false) && vprokMemoParsed != null
-                && vprokMemoAt >= input.optLong("since", 0)
-                && Math.abs(System.currentTimeMillis() - vprokMemoAt) < VPROK_CART_TTL_MS) {
-            curJson = vprokMemoParsed;
-        }
-        vprokMemoParsed = null;
-
-        if (curJson == null) {
-            ctx.pacedMs += pace(ctx.chain, ctx.pauseMs, ctx.burst, ctx.deadlineAt);
-            HttpRes rr = httpReq(ctx, "GET", readUrl, hdrs.apply(false), null, true);
-            if (rr.status == 0) return makeFail(ctx, "net", 0, "Впрок: обрыв сети", null);
-            if (rr.status == 429) return makeFail(ctx, "wall", 429, "Впрок: защита сети просит подождать (429)", null);
-            if (rr.status == 401 || rr.status == 403) return makeFail(ctx, "auth", rr.status, "Впрок: нет входа (" + rr.status + ")", null);
-            if (rr.status != 200 || rr.json == null || !rr.json.has("totalRub")) {
-                return makeFail(ctx, "read", rr.status, "Впрок: ответ не корзина", null);
-            }
-            curJson = rr.json;
-        }
-
-        Map<String, Integer> cart = new HashMap<>();
-        Set<String> frac = new HashSet<>();
-        Map<String, Double> prices = new HashMap<>();
-        Set<String> gone = new HashSet<>();
-        JSONObject meta = new JSONObject();
-        parseVprok(curJson, cart, frac, prices, gone, meta);
-
-        JSONObject linesRes = new JSONObject();
-        List<JSONObject> opsLines = new ArrayList<>();
-        for (JSONObject ln : linesIn) {
-            String sku = ln.optString("sku", "");
-            if (!sku.matches("^\\d+$") || frac.contains(sku)) {
-                JSONObject r = new JSONObject(); r.put("retry", true);
-                linesRes.put(sku, r);
-            } else opsLines.add(ln);
-        }
-
-        Plan plan = computeOps(cart, opsLines, input.optJSONObject("mine"), input.optJSONObject("want"), input.optBoolean("drop", false));
-        for (String kSku : plan.kept) {
-            boolean isGone = gone.contains(kSku);
-            linesRes.put(kSku, lineObj(!isGone, "kept", 0, cart.getOrDefault(kSku, 0),
-                    prices.getOrDefault(kSku, 0.0), isGone, false, isGone ? "нет в наличии у сети" : "", null));
-        }
-
-        Set<String> inSet = new HashSet<>();
-        for (Op op : plan.set) inSet.add(op.sku);
-        List<Op> drops = new ArrayList<>();
-        List<Op> writeOps = new ArrayList<>(plan.set);
-        for (Op d : plan.drops) {
-            if (!inSet.contains(d.sku) && !(frac.contains(d.sku) && d.to > 0)) {
-                drops.add(d);
-                writeOps.add(d);
-            }
-        }
-
-        List<String> calls = new ArrayList<>();
-        Map<String, String> refused = new HashMap<>();
-        if (!writeOps.isEmpty()) {
-            JSONObject[] latestRef = {curJson};
-            JSONObject writeFail = writeVprokBatch(ctx, writeUrl, hdrs, fDelivery, writeOps, calls, refused, latestRef, cart);
-            if (writeFail != null) return writeFail;
-            curJson = latestRef[0];
-            cart.clear(); frac.clear(); prices.clear(); gone.clear(); meta = new JSONObject();
-            parseVprok(curJson, cart, frac, prices, gone, meta);
-        }
-
-        for (Op op : plan.set) {
-            int q = cart.getOrDefault(op.sku, 0);
-            boolean isGone = gone.contains(op.sku);
-            boolean landed = q >= op.to && !isGone && !refused.containsKey(op.sku);
-            linesRes.put(op.sku, lineObj(landed, "request", Math.max(0, q - op.from), q,
-                    prices.getOrDefault(op.sku, 0.0), isGone, false,
-                    landed ? "" : (refused.containsKey(op.sku) ? refused.get(op.sku)
-                            : (isGone ? "нет в наличии у сети" : (q > op.from ? "сеть положила " + q + " из " + op.to : "сеть не положила"))),
-                    calls));
-        }
-        int dropped = 0;
-        for (Op d : drops) dropped += Math.max(0, d.from - Math.max(d.to, cart.getOrDefault(d.sku, 0)));
-
-        vprokMemoParsed = curJson;
-        vprokMemoAt = System.currentTimeMillis();
-
-        JSONObject out = new JSONObject();
-        out.put("ok", true);
-        out.put("ms", ctx.elapsed());
-        out.put("lines", linesRes);
-        out.put("cart", mapToJson(cart));
-        out.put("dropped", dropped);
-        out.put("meta", meta);
-        out.put("tpl", false);
-        return out;
-    }
-
-    private JSONObject writeVprokBatch(RunCtx ctx, String writeUrl,
-                                       java.util.function.Function<Boolean, Map<String, String>> hdrs,
-                                       int delivery, List<Op> opList, List<String> calls,
-                                       Map<String, String> refused, JSONObject[] latestRef,
-                                       Map<String, Integer> cart) throws Exception {
-        JSONArray items = new JSONArray();
-        for (Op op : opList) {
-            JSONObject it = new JSONObject();
-            it.put("productId", Long.parseLong(op.sku));
-            it.put("count", op.to);
-            it.put("isPackage", false);
-            items.put(it);
-        }
-        JSONObject body = new JSONObject();
-        body.put("items", items);
-        body.put("lastMileTypeId", delivery);
-        ctx.pacedMs += pace(ctx.chain, ctx.pauseMs, ctx.burst, ctx.deadlineAt);
-        HttpRes res = httpReq(ctx, "PUT", writeUrl, hdrs.apply(true), body.toString(), true);
-        calls.add(formatCall("PUT", writeUrl, res));
-        if (res.status == 200 && res.json != null && res.json.has("totalRub")) {
-            latestRef[0] = res.json;
-            return null;
-        }
-        if (res.status != 429) {
-            if (res.status == 0) return makeFail(ctx, "net", 0, "Впрок: обрыв сети", cart);
-            if (res.status == 401 || res.status == 403) return makeFail(ctx, "auth", res.status, "Впрок: нет входа (" + res.status + ")", cart);
-            return makeFail(ctx, "write", res.status, "Впрок: " + errText(res), cart);
-        }
-        if (opList.size() == 1) {
-            refused.put(opList.get(0).sku, "Впрок не принял товар (429)");
-            return null;
-        }
-        for (Op single : opList) {
-            JSONObject bad = writeVprokBatch(ctx, writeUrl, hdrs, delivery, Collections.singletonList(single), calls, refused, latestRef, cart);
-            if (bad != null) return bad;
-        }
-        return null;
-    }
-
-    private static void parseVprok(JSONObject json, Map<String, Integer> cart, Set<String> frac,
-                                   Map<String, Double> prices, Set<String> gone, JSONObject meta) throws Exception {
-        JSONArray rows = json.optJSONArray("positions");
-        if (rows == null) rows = json.optJSONArray("items");
-        if (rows != null) {
-            for (int i = 0; i < rows.length(); i++) {
-                JSONObject p = rows.optJSONObject(i);
-                if (p == null) continue;
-                String sku = p.has("productId") && !p.isNull("productId") ? String.valueOf(p.opt("productId"))
-                        : (p.optJSONObject("product") != null && p.optJSONObject("product").has("id")
-                            ? String.valueOf(p.optJSONObject("product").opt("id")) : "");
-                if (sku.isEmpty()) continue;
-                double q = p.optDouble("count", 0);
-                if (p.optBoolean("isFractional", false) || q != Math.rint(q)) frac.add(sku);
-                cart.put(sku, cart.getOrDefault(sku, 0) + (q > 0 ? Math.max(1, (int) Math.round(q)) : 0));
-                double pr = p.optDouble("price", 0);
-                if (pr > 0) prices.put(sku, pr);
-                if (p.optBoolean("isNotAvailable", false) || (p.has("isInStock") && !p.optBoolean("isInStock", true))) {
-                    gone.add(sku);
-                }
-            }
-        }
-        JSONObject opts = json.optJSONObject("options");
-        if (opts != null && opts.optDouble("minSum", 0) > 0) {
-            meta.put("min_order", opts.optDouble("minSum"));
-        }
     }
 
     // ── Small cookie/JSON helpers ──

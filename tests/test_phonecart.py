@@ -87,6 +87,26 @@ def test_phone_gets_the_whole_cart_on_the_chains_own_cards(web):
     assert data["total"] > 0, "наш расчёт рядом с итогом сети — чтобы было с чем сравнить"
 
 
+def test_sku_limit_applies_after_merging_and_line_overflow_is_visible(web, monkeypatch):
+    from app import cartplan
+
+    def row(sku, qty, pid):
+        return cartplan.PlanLine(sku, qty, f"Товар {pid}", unit="pcs",
+                                 price=qty * 10, product_id=pid)
+
+    lines = [row("common", 21, 1)]
+    lines.extend(row(str(i), 1, i) for i in range(2, 61))
+    lines += [row("excess", 2, 61), row("common", 13, 62)]
+    monkeypatch.setattr(cartplan, "build", lambda *a, **k: cartplan.CartPlan("magnit", lines=lines))
+    data = logged_in(web).post("/api/device/cartplan", json={"store": "magnit"}).get_json()
+    assert len(data["lines"]) == cart.LINE_LIMIT
+    first = data["lines"][0]
+    assert first["product_ids"] == [1, 62] and first["qty"] == 34
+    assert first["clicks"] == cart.QTY_LIMIT and "30" in first["rounding"]
+    assert data["unknown"] == ["Товар 61"] and "60" in data["note"]
+    assert data["total"] == 950  # 34 + 59 + 2, стоимость всего списка до ограничений телефона
+
+
 def test_the_buttons_rules_are_the_servers_own(web):
     data = logged_in(web).post("/api/device/cartplan", json={"store": "dixy"}).get_json()
 
@@ -444,6 +464,27 @@ def test_magnit_cart_page_gives_the_network_total_with_discount(web):
     assert row.total.source == cartrun.NETWORK
     assert (row.total.sum, row.total.goods, row.total.discount, row.total.delivery, row.total.count) \
         == (1600.4, 1748.98, 187.58, 0.0, 11)
+
+
+def test_old_android_subtotals_are_not_the_payable_amount(web):
+    """Ранние версии принимали любую строку со словом «Сумма» за итог."""
+    from app import cartrun
+
+    report = dict(REPORT, api_totals={}, page_totals=[
+        {"kind": "total", "label": "Сумма 1000 ₽", "amount": 1000},
+        {"kind": "total", "label": "Сумма сборки 50 ₽", "amount": 50},
+        {"kind": "total", "label": "Сумма товаров", "amount": 1000},
+        {"kind": "total", "label": "Сумма доставки", "amount": 100},
+        {"kind": "total", "label": "Общая сумма скидок", "amount": 30},
+        {"kind": "total", "label": "Итого", "amount": 1120},
+    ])
+    logged_in(web).post("/api/device/cartreport", json=report)
+
+    users.open_workspace(PHONE)
+    total = cartrun.get("magnit").total
+    assert (total.sum, total.goods, total.service, total.delivery, total.discount) == (1120, 1000, 50, 100, 30)
+    assert total.source == cartrun.NETWORK
+    assert phonecart.last("magnit")["page_totals"][0]["label"] == ""
 
 
 def test_a_goods_only_page_is_not_a_network_total(web):
@@ -1390,8 +1431,9 @@ def test_rules_carry_the_card_address_rule():
         "lenta": "https://lenta.com/product/rk-gorbusha-naturalnaya-rossiya-240g-21/",
         "monetka": "https://monetka.ru/product/sok-dobryjj-yabloko-1l-rossiya-810000639/",
         "fixprice": "https://fix-price.com/catalog/produkty-i-napitki/p-1660028-sahar-1-kg",
-        "vprok": "https://www.vprok.ru/product/linakva-linakva-bebi-0-9-aerozol-150-ml--1284993",
     }
+    with pytest.raises(ValueError, match="не открывает"):
+        phonecart.rules("vprok")
     for store, url in cards.items():
         sku = fromurl.sku_of(store, url)
         assert sku and as_the_app(phonecart.rules(store)["sku_url"], url) == sku, store
@@ -1669,6 +1711,12 @@ def test_a_repeated_plan_request_waits_for_the_first_answer(monkeypatch):
     monkeypatch.setattr(phonecart, "_plan", slow)
     magnit = {"store": "magnit", "ask": ask}
     assert together(1, magnit, dict(magnit)) == [{"ok": True, "n": 1}] * 2, "повтор наряд не считал"
+    # Время работы разных телефонов может совпасть. Разные корзины и даже
+    # разные количества из одного списка всегда требуют отдельных планов.
+    request = dict(magnit, basket=1, lines=[{"product_id": 7, "qty": 2}])
+    together(1, request, dict(reversed(list(request.items()))))
+    together(4, request, dict(request, basket=2), dict(request, lines=[{"product_id": 7, "qty": 3}]),
+             dict(request, drop=[{"sku": "800001"}]))
     # Первый упал — повтор считает сам.
     assert together(1, dict(magnit, fail=True), dict(magnit, fail=True)) == ["упал", {"ok": True, "n": 2}]
     # Другая сеть, другой вопрос и запрос без номера (прежние версии, «Собрать») первого не ждут.

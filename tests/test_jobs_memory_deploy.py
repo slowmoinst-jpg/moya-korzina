@@ -30,7 +30,7 @@ def deploy(memory):
     )
 
 
-@pytest.mark.parametrize("value, expected", [(None, "2300m"), ("2600", "2600m")])
+@pytest.mark.parametrize("value, expected", [(None, "2800m"), ("2600", "2600m")])
 def test_only_jobs_is_memory_limited(value, expected):
     result = deploy(value)
     assert result.returncode == 0, result.stderr
@@ -39,6 +39,7 @@ def test_only_jobs_is_memory_limited(value, expected):
     assert len(runs) == 3
     jobs = [line for line in runs if line.startswith("DOCKER run -d --name korzina-jobs ")]
     assert len(jobs) == 1
+    assert "--init" in jobs[0]
     assert f"--memory {expected} --memory-swap {expected}" in jobs[0]
     assert "-v korzina-data:/app/data" in jobs[0]
     assert "python -m app.catalog.worker" in jobs[0]

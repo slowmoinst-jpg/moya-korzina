@@ -1,12 +1,12 @@
-"""Проверка Этапа 5: FixPrice, Перекрёсток, Впрок, Монетка (docs/plans/korzina-vo-vseh-setyah-2026-10-24.md).
+"""Проверка активных сетей Этапа 5: FixPrice, Перекрёсток и Монетка.
 
-- Для всех четырёх сетей:
+- Для всех трёх сетей:
   - cartrun.road(code) == 'phone';
   - phonecart.rules(code) отдаёт рабочие селекторы кнопки «в корзину», адрес корзины и хосты;
   - телефонный наряд phonecart.plan строится с позициями и правилами;
   - отчёт телефона accept_report обновляет цены в базе (note_device_prices) и оживляет строки;
   - строка сети переходит в DONE с сетевым итогом (Total.source == NETWORK);
-  - humansteps.board() отражает все 4 сети на дороге phone.
+  - humansteps.board() отражает все 3 сети на дороге phone.
 """
 from __future__ import annotations
 
@@ -34,7 +34,6 @@ def basket(db):
     skus = {
         "fixprice": ("112233", "445566"),
         "perekrestok": ("3342904", "3342905"),
-        "vprok": ("1284993", "1284994"),
         "monetka": ("556677", "889900"),
     }
     for code, (sku1, sku2) in skus.items():
@@ -51,13 +50,13 @@ def basket(db):
     return b_id
 
 
-@pytest.mark.parametrize("chain", ["fixprice", "perekrestok", "vprok", "monetka"])
+@pytest.mark.parametrize("chain", ["fixprice", "perekrestok", "monetka"])
 def test_stage5_stores_road_is_phone(chain):
-    """Все четыре сети собираются исключительно телефоном владельца."""
+    """Все три сети собираются исключительно телефоном владельца."""
     assert cartrun.road(chain) == cartrun.PHONE
 
 
-@pytest.mark.parametrize("chain", ["fixprice", "perekrestok", "vprok", "monetka"])
+@pytest.mark.parametrize("chain", ["fixprice", "perekrestok", "monetka"])
 def test_stage5_rules_and_selectors(chain):
     """Каждая сеть имеет селекторы кнопок, адрес корзины и хост."""
     rules = phonecart.rules(chain)
@@ -110,12 +109,12 @@ def test_stage5_accept_report_updates_prices_and_total(basket):
     assert row.total.sum == 248.0
 
 
-def test_board_shows_all_11_stores_with_correct_roads(basket):
-    """Сводка humansteps.board() отражает все 11 сетей."""
+def test_board_shows_active_stores_with_correct_roads(basket):
+    """Сводка показывает активные сети, но не закрытый Впрок."""
     board = humansteps.board()
     codes = {item["code"] for item in board}
     expected = {
         "magnit", "pyaterochka", "samokat", "lenta", "vkusvill",
-        "dixy", "metro", "perekrestok", "fixprice", "vprok", "monetka",
+        "dixy", "metro", "perekrestok", "fixprice", "monetka",
     }
-    assert codes == expected, f"Все 11 сетей должны быть в сводке: {expected - codes}"
+    assert codes == expected, f"Сети в сводке отличаются от ожидаемых: {codes ^ expected}"

@@ -1,0 +1,216 @@
+"""Проверка входа в сети и восстановления карты через настоящий SPA в Chrome."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import time
+import urllib.request
+from urllib.parse import urlparse
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+pw = pytest.importorskip("playwright.sync_api")
+
+
+@pytest.fixture(scope="module")
+def spa_server(tmp_path_factory):
+    node = shutil.which("node")
+    tsx = ROOT / "node_modules/tsx/dist/cli.mjs"
+    if not node or not tsx.exists():
+        pytest.skip("Для проверки SPA нужны Node.js и установленные зависимости")
+
+    task_dir = tmp_path_factory.mktemp("onboarding-spa")
+    source = (ROOT / "src/server.ts").read_text(encoding="utf-8")
+    for old, new in (
+        ("from 'cookie-parser'", f"from '{(ROOT / 'node_modules/cookie-parser/index.js').as_uri()}'"),
+        ("from 'express'", f"from '{(ROOT / 'node_modules/express/index.js').as_uri()}'"),
+        ("from './middleware/auth.js'", f"from '{(ROOT / 'src/middleware/auth.ts').as_uri()}'"),
+        ("from './routes/api.js'", f"from '{(ROOT / 'src/routes/api.ts').as_uri()}'"),
+        ("import('vite')", f"import('{(ROOT / 'node_modules/vite/dist/node/index.js').as_uri()}')"),
+    ):
+        assert old in source
+        source = source.replace(old, new)
+    source = source.replace(
+        "viteServer = await createViteServer({",
+        f"viteServer = await createViteServer({{\n      cacheDir: {json.dumps(str(task_dir / 'vite-cache'))},",
+    )
+    server = task_dir / "server.mts"
+    server.write_text(source, encoding="utf-8")
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    env = os.environ.copy()
+    env.update(PORT=str(port), TEMP=str(task_dir), TMP=str(task_dir))
+    env.pop("INSTALL_PIN", None)
+    process = subprocess.Popen(
+        [node, str(tsx), str(server)], cwd=ROOT, env=env,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    base = f"http://127.0.0.1:{port}"
+    try:
+        for _ in range(300):
+            if process.poll() is not None:
+                pytest.fail("Локальный SPA-сервер завершился при запуске")
+            try:
+                with urllib.request.urlopen(base + "/api/health", timeout=1) as response:
+                    if response.status == 200:
+                        break
+            except (OSError, TimeoutError):
+                time.sleep(0.1)
+        else:
+            pytest.fail("Локальный SPA-сервер не запустился")
+        yield base
+    finally:
+        process.terminate()
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=10)
+
+
+@pytest.fixture
+def browser():
+    with pw.sync_playwright() as engine:
+        try:
+            instance = engine.chromium.launch(channel="chrome", headless=True)
+        except pw.Error as exc:
+            pytest.skip(f"Chrome недоступен: {exc}")
+        yield instance
+        instance.close()
+
+
+def page_at(browser, base, *, bridge=False):
+    context = browser.new_context(viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True)
+    if bridge:
+        context.add_init_script("""window.__bridgeCalls=[]; window.Korzina={
+          info:()=>JSON.stringify({version:'test'}),
+          login:(s)=>{window.__bridgeCalls.push('login:'+s);return true},
+          openStore:(s)=>{window.__bridgeCalls.push('open:'+s);return true},
+          receiptStatus:()=>JSON.stringify({}), setAuthToken:()=>{},
+          busy:()=>JSON.stringify({going:[],soon:[]})};""")
+    page = context.new_page()
+    return context, page
+
+
+def block_external(route):
+    host = urlparse(route.request.url).hostname
+    if host not in ("127.0.0.1", "localhost"):
+        route.abort()
+    else:
+        route.continue_()
+
+
+def enter_settings(page, base, *, demo=False):
+    page.goto(base, wait_until="domcontentloaded")
+    if demo:
+        page.get_by_role("button", name="Посмотреть демо-корзину").click()
+    else:
+        page.get_by_label("Номер телефона").fill("+7 999 170-99-91")
+        page.get_by_role("button", name="Войти", exact=True).click()
+    page.get_by_role("button", name="Настройки", exact=True).last.click()
+    page.get_by_role("heading", name="Настройки", exact=True).wait_for()
+
+
+def test_store_bonuses_do_not_create_a_session(browser, spa_server):
+    context, page = page_at(browser, spa_server)
+    try:
+        page.route("**/*", block_external)
+        enter_settings(page, spa_server)
+        page.get_by_role("button", name="Магнит Войти / бонусы").click()
+        dialog = page.get_by_role("dialog")
+        assert dialog.locator("textarea").count() == 0
+        dialog.get_by_label("Бонусы сети, ₽").fill("100")
+        dialog.get_by_role("button", name="Сохранить", exact=True).click()
+        assert page.get_by_text("0 из 10", exact=True).count() == 1
+        assert page.get_by_text("Впрок", exact=True).count() == 0
+        page.wait_for_timeout(1800)  # локальное сохранение и отложенная синхронизация
+        page.reload(wait_until="domcontentloaded")
+        page.get_by_role("button", name="Магнит", exact=False).first.click()
+        dialog = page.get_by_role("dialog")
+        assert dialog.get_by_label("Бонусы сети, ₽").input_value() == "100"
+        assert dialog.get_by_text("Аккаунт подключён", exact=False).count() == 0
+    finally:
+        context.close()
+
+
+def test_demo_store_settings_never_open_real_store(browser, spa_server):
+    context, page = page_at(browser, spa_server, bridge=True)
+    try:
+        page.route("**/*", block_external)
+        enter_settings(page, spa_server, demo=True)
+        for name in ("Монетка", "Лента"):
+            page.get_by_role("button", name=name, exact=False).first.click()
+            dialog = page.get_by_role("dialog")
+            dialog.get_by_text("В демо вход в магазины недоступен", exact=False).wait_for()
+            assert dialog.get_by_text("Аккаунт подключён").count() == 0
+            assert dialog.get_by_text("Отключить", exact=True).count() == 0
+            assert dialog.locator("a").count() == 0
+            assert page.evaluate("window.__bridgeCalls") == []
+            dialog.get_by_role("button", name="Закрыть").click()
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize("failure", ["network", "empty_script"])
+def test_map_script_failure_can_be_retried(browser, spa_server, failure):
+    context, page = page_at(browser, spa_server)
+    attempted = []
+
+    def network(route):
+        url = urlparse(route.request.url)
+        if url.path.endswith("/static/leaflet/leaflet.js"):
+            attempted.append(url.path)
+            if len(attempted) == 1:
+                if failure == "network":
+                    return route.abort()
+                return route.fulfill(status=200, content_type="application/javascript", body="/* empty */")
+        if "/api/map/tile/" in url.path:
+            return route.fulfill(status=503, body="")
+        return block_external(route)
+
+    try:
+        page.route("**/*", network)
+        enter_settings(page, spa_server)
+        page.get_by_role("button", name="Указать на карте").click()
+        page.get_by_text("Не удалось загрузить карту.", exact=True).wait_for()
+        page.get_by_role("button", name="Повторить", exact=True).click()
+        page.get_by_text("Нажмите на дом или перетащите точку", exact=True).wait_for()
+        assert len(attempted) == 2
+    finally:
+        context.close()
+
+
+def test_login_failure_allows_retry_and_invalid_discount_cannot_be_saved(browser, spa_server):
+    context, page = page_at(browser, spa_server, bridge=True)
+    try:
+        page.route("**/*", block_external)
+        enter_settings(page, spa_server)
+        page.evaluate("window.Korzina.login=()=>false")
+        page.get_by_role("button", name="Магнит Войти в приложении").click()
+        dialog = page.get_by_role("dialog")
+        dialog.get_by_text("Не удалось открыть вход", exact=False).wait_for()
+        dialog.get_by_role("button", name="Войти в Магнит").click()
+        assert dialog.is_visible()
+        save = dialog.get_by_role("button", name="Сохранить", exact=True)
+        for label, value, warning in [
+            ("Скидка, %", "91", "90 %"),
+            ("Бонусы сети, ₽", "-1", "не ниже нуля"),
+            ("Списание бонусов, %", "105", "100 %"),
+        ]:
+            field = dialog.get_by_label(label, exact=True)
+            field.fill(value)
+            dialog.get_by_text(warning, exact=False).wait_for()
+            assert save.is_disabled()
+            field.fill("0")
+            assert save.is_enabled()
+        page.evaluate("window.Korzina.login=()=>true")
+        dialog.get_by_role("button", name="Войти в Магнит").click()
+        dialog.wait_for(state="hidden")
+    finally:
+        context.close()

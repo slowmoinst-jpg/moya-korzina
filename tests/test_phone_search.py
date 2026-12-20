@@ -1754,8 +1754,8 @@ def test_finishrun_early_and_starttail():
     assert '"ищу в сети после знакомых"' in body
     assert "tailLater(r)" in body
     assert "!early" in body
-    line_with_remember = next(line for line in body.splitlines() if "remember(r, " in line)
-    assert "!early" in line_with_remember
+    final_only = method_body(body, "if (!early && stoppedWhy.isEmpty())")
+    assert "remember(r, " in final_only and body.count("remember(r, ") == 1
     later = method_body(clean, "private void tailLater(")
     assert "startTail(r)" in later
     assert "TAIL_QUIET_MS" in later
@@ -1887,7 +1887,9 @@ def test_found_by_search_is_remembered_by_card_address():
     assert 'line.put("sku"' not in done, "в строку наряда найденный артикул не пишем: по нему шла бы сверка запроса сети"
     tap = method_body(clean, "private void tapAdd(")
     assert "ownSku(r, line)" in tap, "лежащее в корзине сети — тоже в память"
-    lying = tap[tap.index("ownSku(r, line)"):tap.index("r.cart.put(sku, r.have)")]
+    lying = tap[tap.index("ownSku(r, line)"):tap.index("r.seen.put(sku, r.have)")]
+    assert "r.cart.put(sku, ownedAt(r.cart.optInt(sku, 0), previous, r.have))" in lying
+    assert "r.cart.put(sku, r.have)" not in tap, "остальные товары покупателя не принадлежат приложению"
     same = method_body(clean, "private static boolean sameCard(")
     assert "sameCard(line, " in lying and "nameWhy(line, title)" in same and "packWhy(line, title)" in same, \
         "чужой товар, который человек положил сам, своим не числим: та же сверка названия и фасовки, что перед касанием"
@@ -1942,7 +1944,9 @@ def test_an_empty_plan_is_remembered_and_the_report_names_why_requests_failed():
     (why) сервер разбирает по словам сети («войдите», «выберите магазин»), текст ответа сети туда нельзя."""
     clean = strip_comments(source())
     finish = method_body(clean, "private void finishRun(")
-    assert "if (!early && stoppedWhy.isEmpty()) remember(r, r.items.length() > 0 || !hasExcess(r), false);" in finish
+    final_only = method_body(finish, "if (!early && stoppedWhy.isEmpty())")
+    assert "remember(r, shouldRememberSuccess(r.items.length(), someFailed(r), hasExcess(r)), false);" in final_only
+    assert "return !excess && (items == 0 || !failed);" in method_body(clean, "private static boolean shouldRememberSuccess(")
     assert "r.apiWhy = why;" in method_body(clean, "private void apiGaveUp(")
     assert re.search(r'\? "запросом не легла, положу касаниями" : "ищу в сети после знакомых"\)\s+'
                      r'\.put\("note", fitWhy\(r\.apiWhy\)\)', finish)
@@ -1971,7 +1975,9 @@ def test_a_run_overtaken_by_the_next_edit_is_told_so_and_its_reckoned_cart_is_no
                      change)
     result = method_body(clean, "private void handleCartApiResult(")
     assert 'final boolean reckoned = res.optBoolean("stale", false);' in result
-    assert "if (reckoned) q = Math.max(q, r.cart.optInt(s, 0));" in result
+    verified = method_body(result, "if (resCart != null && !reckoned)")
+    assert "ownedAfter(" in verified and "r.seen.put(s, after)" in verified
+    assert "saveLedger(r)" in verified, "пересчитывать владение можно только по ответу сети"
     # Расчёт без итога в отчёт не идёт: сборка начинается заново раньше, чем дойдёт до finishRun.
     again = re.search(r"if \(reckoned && r\.slot != null\) \{(.+?)supersede\(r\);\s+return;", result, re.S)
     assert again and "r.slot.pending = r.stamp;" in again.group(1)
@@ -2005,7 +2011,9 @@ def test_a_searched_line_carries_the_pack_and_a_bound_report_drops_the_kept_plan
     assert begin.index("finishRun(r, new JSONObject(), \"\");") < begin.index("cartApi(r);")
     # Карточка другой фасовки, уже лежащая в корзине сети, — не «лежит».
     tap = method_body(clean, "private void tapAdd(")
-    lying = tap[tap.index("ownSku(r, line)"):tap.index("r.cart.put(sku, r.have)")]
+    lying = tap[tap.index("ownSku(r, line)"):tap.index("r.seen.put(sku, r.have)")]
+    assert "r.cart.put(sku, ownedAt(r.cart.optInt(sku, 0), previous, r.have))" in lying
+    assert "r.cart.put(sku, r.have)" not in tap, "остальные товары покупателя не принадлежат приложению"
     assert re.search(r'String different = strangerPack\(line, got\.optString\("title", ""\)\);\s+'
                      r'if \(!different\.isEmpty\(\)\) \{\s+lineDone\(r, false, different, new JSONArray\(\)\);\s+return;', lying)
     # Позиция, которая уже лежит, несёт адрес карточки: иначе положенное до 1.48 не получило бы артикул.

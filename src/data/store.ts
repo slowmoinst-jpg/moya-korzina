@@ -1,4 +1,5 @@
 import { matchesProductQuery } from '../shared/searchRank.js';
+import { isAvailableStore } from '../shared/storeAvailability.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -38,7 +39,6 @@ export const PHONE_CHAINS = [
   'metro',
   'perekrestok',
   'fixprice',
-  'vprok',
   'monetka',
 ];
 
@@ -52,7 +52,6 @@ export const ORDERABLE_STORES = new Set([
   'metro',
   'perekrestok',
   'fixprice',
-  'vprok',
   'monetka',
 ]);
 
@@ -66,7 +65,6 @@ export const SEED_STORES: Store[] = [
   { id: 7, code: 'metro', name: 'METRO', delivery_fee: 0, free_delivery_from: 5000, min_order: 1500, connector_type: 'metro' },
   { id: 8, code: 'perekrestok', name: 'Перекрёсток', delivery_fee: 199, free_delivery_from: 3000, min_order: 800, connector_type: 'perekrestok' },
   { id: 9, code: 'fixprice', name: 'FixPrice', delivery_fee: 199, free_delivery_from: 2500, min_order: 500, connector_type: 'fixprice' },
-  { id: 10, code: 'vprok', name: 'Впрок', delivery_fee: 199, free_delivery_from: 3000, min_order: 800, connector_type: 'vprok' },
   { id: 11, code: 'monetka', name: 'Монетка', delivery_fee: 199, free_delivery_from: 2500, min_order: 500, connector_type: 'monetka' },
 ];
 
@@ -80,7 +78,6 @@ export const SEARCH_URL_TEMPLATES: Record<string, string> = {
   lenta: 'https://lenta.com/search/?searchText={q}',
   perekrestok: 'https://www.perekrestok.ru/cat/search?search={q}',
   fixprice: 'https://fix-price.com/catalog?q={q}',
-  vprok: 'https://www.vprok.ru/catalog/search?text={q}',
   monetka: 'https://monetka.ru/catalog?search={q}',
 };
 
@@ -206,6 +203,7 @@ function loadSeed(): CatalogSeed {
   };
 
   for (const r of fallbackPrices) {
+    if (!isAvailableStore(r.store_code)) continue;
     const matchedName = matchProductName(r.name);
     if (!matchedName) continue;
     let storeMap = pricesByProductName.get(matchedName);
@@ -400,6 +398,7 @@ function buildWorkspace(phone: string): Workspace {
         store_code: st.code,
         store_name: st.name,
         product_id: prod ? prod.id : null,
+        recommendable: Boolean(prod?.active),
         raw_name: r.name,
         qty: r.qty,
         unit_price: r.unit_price,
@@ -434,6 +433,7 @@ function buildWorkspace(phone: string): Workspace {
         store_code: vv.code,
         store_name: vv.name,
         product_id: prod ? prod.id : null,
+        recommendable: Boolean(prod?.active),
         raw_name: r.name,
         qty: r.qty,
         unit_price: unitP,
@@ -621,7 +621,7 @@ export function searchProducts(
     if (!p.active) continue;
     if (!matchesProductQuery(p, tokens, q)) continue;
     const pMap = ws.prices.get(p.id);
-    const chainsCount = pMap ? pMap.size : 0;
+    const chainsCount = pMap ? [...pMap.keys()].filter(isAvailableStore).length : 0;
     const parts: string[] = [];
     if (p.weight_g) parts.push(`${Math.round(p.weight_g)} г`);
     else parts.push(p.unit === 'kg' ? 'на вес' : 'шт');
@@ -733,6 +733,7 @@ export function buildBasketLines(ws: Workspace, basketId: number): {
     const adjust: Record<string, number> = {};
 
     for (const [code, snap] of storePrices.entries()) {
+      if (!isAvailableStore(code)) continue;
       const value = Math.round(snap.price * item.qty * 100) / 100;
       prices[code] = value;
       inStock[code] = snap.in_stock;
@@ -989,7 +990,7 @@ export function buildOrdersList(ws: Workspace): Array<{
   }>();
 
   for (const row of ws.history) {
-    if (!ORDERABLE_STORES.has(row.store_code)) continue;
+    if (!ORDERABLE_STORES.has(row.store_code) && row.store_code !== 'vprok') continue;
     const key = row.receipt_key || `${row.date}|${row.store_code}`;
     let order = map.get(key);
     if (!order) {
@@ -1035,6 +1036,7 @@ export function groupByMonth<T extends { date: string }>(items: T[]): Array<[str
 }
 
 export function buildStoreLink(storeCode: string, lines: Array<{ product_id: number; qty: number; product_name: string }>): string {
+  if (!isAvailableStore(storeCode)) return '';
   const q = lines.slice(0, 5).map((l) => l.product_name).join(', ');
   const tmpl = SEARCH_URL_TEMPLATES[storeCode];
   if (tmpl) {

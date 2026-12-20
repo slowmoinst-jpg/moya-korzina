@@ -293,6 +293,16 @@ def now() -> str:
     return datetime.now().isoformat(timespec="microseconds")
 
 
+def active_chain_sql(column: str) -> str:
+    """SQL-условие для внутренних запросов к каталогу, без изменения сохранённых строк."""
+    from app.chains import INACTIVE
+
+    if not INACTIVE:
+        return ""
+    values = ",".join("'" + code.replace("'", "''") + "'" for code in sorted(INACTIVE))
+    return f" AND LOWER(TRIM({column})) NOT IN ({values})"
+
+
 def path() -> str:
     p = config.get("catalog.db_path") or "data/catalog.db"
     return p if os.path.isabs(p) else os.path.join(config.ROOT, p)
@@ -573,6 +583,19 @@ def finish_run(run_id: int, status: str, *, seen: int = 0, added: int = 0, updat
                      " gone=?, note=? WHERE id=?",
                      (now(), status, seen, added, updated, gone, note, run_id))
         conn.commit()
+
+
+def interrupt_runs(chain: str, note: str) -> dict:
+    """Закрыть оборванные обходы сети: процесс убит сторожем, finally не сработал."""
+    _ready()
+    with connect() as conn:
+        row = conn.execute("SELECT seen, added, updated, gone FROM crawl_runs"
+                           " WHERE chain=? AND finished_at IS NULL ORDER BY id DESC LIMIT 1",
+                           (chain,)).fetchone()
+        conn.execute("UPDATE crawl_runs SET finished_at=?, status='failed', note=?"
+                     " WHERE chain=? AND finished_at IS NULL", (now(), note, chain))
+        conn.commit()
+        return dict(row) if row is not None else {}
 
 
 def known_pairs() -> set[tuple[str, str]]:
@@ -880,8 +903,8 @@ def fresh_chains(hours: float) -> dict[str, str]:
         return {row["chain"]: row["at"] for row in rows}
 
 
-def upsert_products(chain: str, products: Iterable[ChainProduct], seen_at: str | None = None
-                    ) -> tuple[int, int, int]:
+def upsert_products(chain: str, products: Iterable[ChainProduct], seen_at: str | None = None,
+                    *, run_id: int | None = None) -> tuple[int, int, int]:
     """Сложить товары сети в каталог. Возвращает (увидено, новых, изменённых).
 
     Товар узнаётся по (chain, sku). Изменённым считается тот, у кого поменялось
@@ -976,6 +999,11 @@ def upsert_products(chain: str, products: Iterable[ChainProduct], seen_at: str |
                 (p.name, p.brand, weight, p.unit, category, p.url, p.image, p.image, p.image, p.barcode or None,
                  p.barcode or None, code, p.price, stock, price_seen, stamp, row["id"]))
             updated += int(changed)
+        if run_id is not None:
+            # При обрыве процесса в журнале остаются ровно те пачки, что попали в каталог.
+            conn.execute("UPDATE crawl_runs SET seen=seen+?, added=added+?, updated=updated+?"
+                         " WHERE id=? AND chain=? AND status='running'",
+                         (seen, added, updated, run_id, chain))
         conn.commit()
     return seen, added, updated
 
@@ -990,7 +1018,7 @@ def unmatched_count() -> int:
     try:
         with connect() as conn:
             row = conn.execute("SELECT COUNT(*) AS n FROM chain_products"
-                               " WHERE active=1 AND item_id IS NULL").fetchone()
+                               " WHERE active=1 AND item_id IS NULL" + active_chain_sql("chain")).fetchone()
     except sqlite3.OperationalError:
         return 0
     return int(row["n"] or 0)
@@ -1126,6 +1154,8 @@ def chain_counts() -> dict[str, dict]:
     штрихкодом. Это и есть ответ на «наполнение работает?» — его видно на экране
     «Магазины», а не только в журнале обхода.
     """
+    from app import chains
+
     _ready()
     out: dict[str, dict] = {}
     with connect() as conn:
@@ -1135,6 +1165,8 @@ def chain_counts() -> dict[str, dict]:
                 " SUM(brand IS NOT NULL AND brand <> '') AS branded,"
                 " SUM(barcode IS NOT NULL AND barcode <> '') AS barcoded"
                 " FROM chain_products WHERE active=1 GROUP BY chain"):
+            if not chains.is_active(row["chain"]):
+                continue
             out[row["chain"]] = {"products": row["n"], "linked": row["linked"] or 0,
                                  "priced": row["priced"] or 0, "stocked": row["stocked"] or 0,
                                  "branded": row["branded"] or 0,
@@ -1142,6 +1174,8 @@ def chain_counts() -> dict[str, dict]:
         for row in conn.execute(
                 "SELECT r.chain, r.finished_at, r.status, r.note, r.seen FROM crawl_runs r"
                 " WHERE r.id IN (SELECT MAX(id) FROM crawl_runs GROUP BY chain)"):
+            if not chains.is_active(row["chain"]):
+                continue
             out.setdefault(row["chain"], {"products": 0, "linked": 0}).update(
                 {"last_run": row["finished_at"], "status": row["status"], "note": row["note"],
                  "seen": row["seen"]})
@@ -1471,6 +1505,7 @@ def item(item_id: int) -> dict | None:
         out = dict(row)
         out["chains"] = [dict(r) for r in conn.execute(
             f"SELECT p.* FROM chain_products p WHERE p.item_id=? AND p.active=1{_NOT_PLACEHOLDER}"
+            + active_chain_sql("p.chain") +
             " ORDER BY p.chain", (item_id,))]
         return out
 
@@ -1561,13 +1596,15 @@ def rows_by_skus(pairs, conn: sqlite3.Connection | None = None) -> list[dict]:
             conn.close()
 
 
-def item_rows(item_id: int, conn: sqlite3.Connection | None = None) -> list[dict]:
+def item_rows(item_id: int, conn: sqlite3.Connection | None = None, *,
+              include_disabled: bool = False) -> list[dict]:
     """Живые строки сетей единого товара, без заглушек."""
     own = conn is None
     conn = conn or connect()
     try:
         return [dict(r) for r in conn.execute(
             f"SELECT p.* FROM chain_products p WHERE p.item_id=? AND p.active=1{_NOT_PLACEHOLDER}"
+            + ("" if include_disabled else active_chain_sql("p.chain")) +
             " ORDER BY p.chain, p.sku", (int(item_id),))]
     finally:
         if own:
@@ -1589,7 +1626,8 @@ def batch_item_rows(item_ids: Iterable[int],
             marks = ",".join("?" * len(chunk))
             for r in conn.execute(
                 f"SELECT p.* FROM chain_products p WHERE p.item_id IN ({marks})"
-                f" AND p.active=1{_NOT_PLACEHOLDER} ORDER BY p.item_id, p.chain, p.sku",
+                f" AND p.active=1{_NOT_PLACEHOLDER}" + active_chain_sql("p.chain") +
+                " ORDER BY p.item_id, p.chain, p.sku",
                 chunk,
             ):
                 iid = int(r["item_id"])
@@ -1697,13 +1735,15 @@ def search_folded(terms, limit: int = 80, conn: sqlite3.Connection | None = None
     try:
         likes = [f"% {t}%" for t in picked]
         hits = " + ".join("(i.fnorm LIKE ?)" for _ in picked)
+        live = (" AND EXISTS (SELECT 1 FROM chain_products cp WHERE cp.item_id=i.id"
+                " AND cp.active=1" + active_chain_sql("cp.chain") + ")")
         fts_q = _fts_expr(picked, col="fnorm", op="OR")
         if fts_q:
             try:
                 rows = conn.execute(
                     "SELECT i.* FROM catalog_items_fts f"
                     " JOIN catalog_items i ON i.id = f.rowid"
-                    " WHERE catalog_items_fts MATCH ?"
+                    " WHERE catalog_items_fts MATCH ?" + live +
                     f" ORDER BY ({hits}) DESC, LENGTH(i.name), i.id LIMIT ?",
                     [fts_q, *likes, int(limit)],
                 ).fetchall()
@@ -1717,7 +1757,7 @@ def search_folded(terms, limit: int = 80, conn: sqlite3.Connection | None = None
                 pass
         where = " OR ".join("i.fnorm LIKE ?" for _ in picked)
         return [dict(r) for r in conn.execute(
-            f"SELECT i.* FROM catalog_items i WHERE {where}"
+            f"SELECT i.* FROM catalog_items i WHERE ({where})" + live +
             f" ORDER BY ({hits}) DESC, LENGTH(i.name), i.id LIMIT ?",
             likes + likes + [int(limit)])]
     finally:
@@ -1738,6 +1778,7 @@ def search_items(query: str, limit: int = 20, conn: sqlite3.Connection | None = 
     import re
 
     from app.catalog.match import ordered_words
+    from app import chains as chain_rules
     from app.matcher.normalize import NOISE_WORDS
 
     norm_words = ordered_words(query)
@@ -1763,7 +1804,13 @@ def search_items(query: str, limit: int = 20, conn: sqlite3.Connection | None = 
         forms += [("i.name", (w, w.capitalize(), w.upper())) for w in noise_words]
     if not forms:
         return []
-    active_chains = [chain] if chain else sorted({c.strip().lower() for c in (chains or ()) if c and c.strip()})
+    if chain and not chain_rules.is_active(chain):
+        return []
+    active_chains = ([chain] if chain else
+                     sorted({c.strip().lower() for c in (chains or ())
+                             if c and c.strip() and chain_rules.is_active(c)}))
+    if chains and not chain and not active_chains:
+        return []
     where = " AND ".join("(" + " OR ".join(f"{col} LIKE ?" for _ in f) + ")" for col, f in forms)
     chain_params: list[str] = []
     if active_chains:
@@ -1784,7 +1831,7 @@ def search_items(query: str, limit: int = 20, conn: sqlite3.Connection | None = 
     prefix = " OR ".join(f"{column} LIKE ?" for _ in head)
     head_rank = f"CASE WHEN {whole} THEN 0 WHEN {prefix} THEN 1 ELSE 2 END"
     params: list = ([f"%{w}%" for _, f in forms for w in f] + chain_params)
-    join = "LEFT JOIN"
+    join = "JOIN"
     if purchased is not None:
         join = "JOIN"
         if active_chains:
@@ -1811,6 +1858,7 @@ def search_items(query: str, limit: int = 20, conn: sqlite3.Connection | None = 
     sql = ("SELECT i.*, COUNT(DISTINCT p.chain) AS chains_n,"
            " GROUP_CONCAT(DISTINCT p.chain) AS chain_codes"
            f" FROM catalog_items i {join} chain_products p ON p.item_id=i.id AND p.active=1"
+           + active_chain_sql("p.chain")
            + (_NOT_PLACEHOLDER if by_name else "") +
            f" WHERE {where} GROUP BY i.id"
            f" ORDER BY {order_expr} LIMIT ?")
@@ -1829,6 +1877,7 @@ def search_items(query: str, limit: int = 20, conn: sqlite3.Connection | None = 
         " FROM catalog_items_fts f"
         " CROSS JOIN catalog_items i ON i.id = f.rowid"
         f" {join} chain_products p ON p.item_id=i.id AND p.active=1"
+        + active_chain_sql("p.chain")
         + (_NOT_PLACEHOLDER if by_name else "") +
         f" WHERE catalog_items_fts MATCH ? AND {where} GROUP BY i.id"
         f" ORDER BY {order_expr} LIMIT ?"
@@ -1862,9 +1911,11 @@ def search_items(query: str, limit: int = 20, conn: sqlite3.Connection | None = 
 def item_count() -> dict:
     _ready()
     with connect() as conn:
-        items = conn.execute("SELECT COUNT(*) AS n FROM catalog_items").fetchone()["n"]
+        items = conn.execute("SELECT COUNT(DISTINCT item_id) AS n FROM chain_products"
+                             " WHERE item_id IS NOT NULL AND active=1" + active_chain_sql("chain")).fetchone()["n"]
         multi = conn.execute("SELECT COUNT(*) AS n FROM (SELECT item_id FROM chain_products"
-                             " WHERE item_id IS NOT NULL AND active=1 GROUP BY item_id"
+                             " WHERE item_id IS NOT NULL AND active=1" + active_chain_sql("chain") +
+                             " GROUP BY item_id"
                              " HAVING COUNT(DISTINCT chain) > 1)").fetchone()["n"]
         last = conn.execute("SELECT finished_at FROM match_runs ORDER BY id DESC LIMIT 1").fetchone()
     return {"items": items, "multi": multi, "matched_at": last["finished_at"] if last else None}
@@ -1956,6 +2007,9 @@ def search_variants(terms, limit: int = 80, conn: sqlite3.Connection | None = No
     try:
         likes = [f"% {t}%" for t in picked]
         score = " + ".join("(v.folded LIKE ?)" for _ in picked)
+        live = (" AND EXISTS (SELECT 1 FROM chain_products cp WHERE cp.item_id=i.id"
+                " AND cp.active=1" + active_chain_sql("cp.chain") + ")")
+        source = active_chain_sql("v.chain")
         fts_q = _fts_expr(picked, col="folded", op="OR")
         if fts_q:
             try:
@@ -1965,7 +2019,7 @@ def search_variants(terms, limit: int = 80, conn: sqlite3.Connection | None = No
                     " FROM name_variants_fts f"
                     " JOIN name_variants v ON v.id = f.rowid"
                     " JOIN catalog_items i ON i.id = v.item_id"
-                    " WHERE name_variants_fts MATCH ?"
+                    " WHERE name_variants_fts MATCH ?" + live + source +
                     " ORDER BY score DESC, v.hits DESC, v.item_id LIMIT ?",
                     [*likes, fts_q, int(limit)],
                 ).fetchall()
@@ -1980,7 +2034,7 @@ def search_variants(terms, limit: int = 80, conn: sqlite3.Connection | None = No
         rows = conn.execute(
             f"SELECT v.item_id, v.source, v.chain, v.variant, v.hits,"
             f" {score} AS score FROM name_variants v JOIN catalog_items i ON i.id = v.item_id"
-            f" WHERE {where}"
+            f" WHERE ({where})" + live + source +
             f" ORDER BY score DESC, v.hits DESC, v.item_id LIMIT ?", likes + likes + [int(limit)])
         return [dict(r) for r in rows]
     except sqlite3.OperationalError:      # база прежней версии: таблицы ещё нет

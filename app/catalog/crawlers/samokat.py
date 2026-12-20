@@ -19,7 +19,7 @@ import re
 from typing import Iterator
 
 from app import config, homeexit
-from app.catalog.crawlers import Pace, blocked_page, store_product_rows
+from app.catalog.crawlers import Pace, blocked_page, closing_browser, store_product_rows
 from app.catalog.model import ChainProduct, CrawlBlocked, Crawler, Progress
 from app.matcher.normalize import parse_weight, unit_from_name
 
@@ -229,17 +229,18 @@ class SamokatCrawler(Crawler):
         proxy_opts = {"server": proxy_url} if proxy_url else None
 
         with sync_playwright() as pw:
-            browser = pw.chromium.launch(headless=True, args=launch_args, proxy=proxy_opts)
-            saved_state = shopstore.load(self.code)
-            context = browser.new_context(
-                locale="ru-RU",
-                timezone_id="Europe/Moscow",
-                user_agent=UA,
-                viewport={"width": 1366, "height": 900},
-                storage_state=saved_state if isinstance(saved_state, dict) else None,
-            )
-            page = context.new_page()
-            try:
+            with closing_browser(
+                pw.chromium.launch(headless=True, args=launch_args, proxy=proxy_opts)
+            ) as browser:
+                saved_state = shopstore.load(self.code)
+                context = browser.new_context(
+                    locale="ru-RU",
+                    timezone_id="Europe/Moscow",
+                    user_agent=UA,
+                    viewport={"width": 1366, "height": 900},
+                    storage_state=saved_state if isinstance(saved_state, dict) else None,
+                )
+                page = context.new_page()
                 for cat in self.categories:
                     cat_url = f"{SITE}/category/{cat}"
                     say(f"самокат: обход раздела {cat}")
@@ -310,8 +311,6 @@ class SamokatCrawler(Crawler):
                             found_in_cat += 1
                             yield p
                     say(f"самокат: раздел {cat} дал {found_in_cat} товаров")
-            finally:
-                browser.close()
 
     def _from_store_products(self) -> Iterator[ChainProduct]:
         """Товары Самоката из баз всех людей и из общей (чеки, прайс, закладка)."""
