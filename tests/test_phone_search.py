@@ -133,6 +133,15 @@ def method_body(src: str, header: str) -> str:
     return body_of(src, start)
 
 
+def record_line_body(src: str) -> str:
+    """Оба пути после проверки входа передают исходные данные в запись строки."""
+    args = "(final CartRun r, boolean ok, String why, JSONArray calls, boolean taken)"
+    finish = method_body(src, "private void lineDone" + args)
+    assert "checkMagnitLoginForm(r, () -> recordLine(r, ok, why, calls, taken))" in finish
+    assert finish.rstrip().endswith("recordLine(r, ok, why, calls, taken);")
+    return method_body(src, "private void recordLine" + args)
+
+
 def test_the_java_file_is_where_we_think_it_is():
     assert os.path.exists(JAVA), f"нет MainActivity.java: {JAVA}"
 
@@ -191,10 +200,7 @@ def test_a_short_query_success_is_marked_in_the_report():
     clean = strip_comments(source())
     ask = method_body(clean, "private void askCard(")
     assert "нашёл по короткому запросу" in ask, "успех по короткому запросу не помечен"
-    done = method_body(
-        clean,
-        "private void lineDone(final CartRun r, boolean ok, String why, "
-        "JSONArray calls, boolean taken)")
+    done = record_line_body(clean)
     assert '.put("note"' in done, "пометка не попадает в строку отчёта"
 
 
@@ -249,58 +255,31 @@ def test_a_missing_button_reloads_the_card_once():
         "флаг перезахода не сбрасывается на следующей позиции — он сгорит на первой"
 
 
-def test_consent_js_closes_only_the_consent_button():
-    """Баннер согласия поверх карточки: жмём только слова согласия и ничего больше.
-
-    Живой прогон 20.10.2026: у Самоката карточка открылась, но её накрыл баннер, и
-    сборка сказала «страница не похожа на карточку товара: нет заголовка (рядом:
-    «Соглашаюсь»)». Перед проверкой карточки баннер надо закрыть — но только его.
-    """
+def test_consent_js_detects_the_notice_without_agreeing_for_the_buyer():
+    """Кнопка «Принять» сама по себе ничего не говорит о том, что подтверждает человек."""
     clean = strip_comments(source())
     start = clean.find("private static final String CONSENT_JS")
-    assert start >= 0, "пропал CONSENT_JS — баннер согласия снова закроет карточку"
     end = clean.find("private String wallText", start)
-    assert end > start, "не найти конец CONSENT_JS"
-    raw = clean[start:end]
-    js = raw.lower()
+    assert 0 <= start < end
+    js = clean[start:end].lower()
     for word in ("соглашаюсь", "согласен", "принять", "принимаю", "принять все",
                  "хорошо", "понятно", "разрешить", "accept", "i agree", "allow all"):
-        assert word in js, f"CONSENT_JS не знает слова согласия «{word}»"
-    # Защита: слова действия не трогаем, даже если рядом стоит «Принять».
-    for guard in ("оплат", "войти", "подпис", "оформ"):
-        assert guard in js, f"CONSENT_JS не защищён от «{guard}»"
-    for attr in ("aria-label", "title", "innerText"):
-        assert attr in raw, f"CONSENT_JS не смотрит на {attr}"
-    assert "querySelectorAll('button,[role=button],a')" in raw, \
-        "CONSENT_JS ищет не кнопки и ссылки"
-    assert ".click()" in raw, "CONSENT_JS не нажимает найденную кнопку"
-    assert "return t" in js, "CONSENT_JS не говорит, что баннер закрыт"
+        assert word in js
+    assert "cookie" in js and "куки" in js
+    assert ".click(" not in js and "dispatchevent" not in js and ".submit(" not in js
 
 
-def test_consent_is_closed_before_the_card_is_checked():
-    """Согласие закрывается до проверок карточки и попадает в отчёт строки."""
+def test_cookie_notice_is_checked_before_adding_the_item():
     clean = strip_comments(source())
     oncard = method_body(clean, "private void onCard(")
-    assert "dismissConsent(r" in oncard, "onCard не закрывает баннер согласия"
-    assert oncard.find("dismissConsent(r") < oncard.find("tapAdd(r"), \
-        "согласие закрывается после проверки карточки — баннер уже помешал"
-    assert "watchScript" in oncard, "сторож запросов ставится не на карточке"
-
-    dismiss = method_body(clean, "private void dismissConsent(")
-    assert "CONSENT_JS" in dismiss, "dismissConsent не выполняет CONSENT_JS"
-    assert "CONSENT_WAIT_MS" in dismiss, \
-        "после согласия карточка не ждёт перерисовки (handler.postDelayed)"
-    assert "закрыл баннер согласия" in dismiss, \
-        "нажатие согласия не отмечается для отчёта"
+    assert 0 <= oncard.find("CONSENT_JS") < oncard.find("tapAdd(r")
+    assert "watchScript" in oncard
+    assert "CONSENT_WAIT_MS" in oncard
+    assert "уведомление о cookie" in oncard
     match = re.search(r"CONSENT_WAIT_MS\s*=\s*(\d+)\s*;", clean)
-    assert match, "пропала константа CONSENT_WAIT_MS"
-    assert 1200 <= int(match.group(1)) <= 2500, \
-        f"CONSENT_WAIT_MS = {match.group(1)}: живой прогон просил около 1.5 с"
+    assert match and 1200 <= int(match.group(1)) <= 2500
 
-    done = method_body(
-        clean,
-        "private void lineDone(final CartRun r, boolean ok, String why, "
-        "JSONArray calls, boolean taken)")
+    done = record_line_body(clean)
     assert done.count("r.consent") >= 2, \
         "отметка о баннере не попадает ни в why отказа, ни в note успеха"
     assert '.put("why", say)' in done, "why отказа не несёт отметки о баннере"
@@ -431,10 +410,7 @@ def test_a_long_reason_is_cut_to_two_hundred():
         "fitWhy не режет строку до предела"
     assert "…" in body, "обрезанная причина не показывает, что она обрезана"
 
-    done = method_body(
-        clean,
-        "private void lineDone(final CartRun r, boolean ok, String why, "
-        "JSONArray calls, boolean taken)")
+    done = record_line_body(clean)
     assert re.search(r"if\s*\(\s*!\s*ok\s*\)\s*say\s*=\s*fitWhy\(say\)", done), \
         "итоговый why отказа не обрезается (успех трогать нельзя)"
 
@@ -442,10 +418,7 @@ def test_a_long_reason_is_cut_to_two_hundred():
 def test_the_dump_is_not_taken_when_the_line_is_laid():
     """Успех страницу не читает: дамп — только для причины отказа."""
     clean = strip_comments(source())
-    done = method_body(
-        clean,
-        "private void lineDone(final CartRun r, boolean ok, String why, "
-        "JSONArray calls, boolean taken)")
+    done = record_line_body(clean)
     assert "pageDump" not in done, "строка отчёта читает страницу даже у успеха"
     check = method_body(
         clean,
@@ -459,19 +432,14 @@ def test_the_dump_is_not_taken_when_the_line_is_laid():
         "фасовка, чужое название, признак корзины)"
 
 
-def test_the_card_is_checked_again_after_consent():
-    """Самокат: согласие закрылось, а карточку проверяли сразу — падала на живой.
-
-    После закрытого баннера один повтор проверки через CONSENT_WAIT_MS; отказ с
-    дампом возможен только после него.
-    """
+def test_the_card_is_checked_again_after_cookie_notice():
+    """Если появился баннер, даём витрине один раз перерисовать карточку."""
     clean = strip_comments(source())
     oncard = method_body(clean, "private void onCard(")
     assert "consentRetry" in oncard, "повтор после согласия не однократный"
     assert "CONSENT_WAIT_MS" in oncard, "повтор не ждёт перерисовки карточки"
     assert "onCard(r)" in oncard, "карточка после согласия не проверяется повторно"
-    assert oncard.find("dismissConsent(r") < oncard.find("onCard(r)"), \
-        "повтор стоит до закрытия баннера согласия"
+    assert 0 <= oncard.find("CONSENT_JS") < oncard.find("onCard(r)")
     assert "handler.postDelayed" in oncard, "повтор не отложен"
     assert "tapAdd(r" in oncard, "карточка после согласия вообще не проверяется"
 
@@ -867,10 +835,7 @@ def test_search_failures_pause_before_the_next_line():
     pause = int(match.group(1))
     assert 1500 <= pause <= 2000, f"SEARCH_PAUSE_MS = {pause}, живой прогон просил 1,5–2 с"
 
-    done = method_body(
-        clean,
-        "private void lineDone(final CartRun r, boolean ok, String why, "
-        "JSONArray calls, boolean taken)")
+    done = record_line_body(clean)
     assert "searchPause" in done, "неудача поиска не помечается для паузы"
     assert re.search(r"searchPause\s*=\s*!ok", done), \
         "пауза ставится и на успех, и на отказ карточки — не только на поиск"
@@ -1034,10 +999,7 @@ def test_the_phone_reads_the_price_from_the_card_text(text, want):
 def test_the_report_price_falls_back_to_the_card_and_is_not_multiplied():
     """Цена из ответа корзины главнее; ответа не было — берём цену карточки."""
     clean = strip_comments(source())
-    done = method_body(
-        clean,
-        "private void lineDone(final CartRun r, boolean ok, String why, "
-        "JSONArray calls, boolean taken)")
+    done = record_line_body(clean)
     assert 'r.prices.optDouble(sku, 0)' in done, \
         "цена из ответа корзины больше не читается"
     assert re.search(r'if\s*\(\s*one\s*<=\s*0\s*\)\s*one\s*=\s*r\.cardPrice\s*;', done), \
@@ -1079,10 +1041,7 @@ def test_the_phone_reads_no_stock_from_the_card_text():
 def test_the_report_says_no_stock_only_when_it_is_known():
     """false — карточка сказала «нет»; true — позиция легла; иначе поля нет."""
     clean = strip_comments(source())
-    done = method_body(
-        clean,
-        "private void lineDone(final CartRun r, boolean ok, String why, "
-        "JSONArray calls, boolean taken)")
+    done = record_line_body(clean)
     assert re.search(
         r'if\s*\(\s*r\.cardGone\s*\)\s*item\.put\("in_stock",\s*false\)\s*;\s*'
         r'else\s+if\s*\(\s*ok\s*&&\s*r\.put\s*>\s*0\s*\)\s*item\.put\("in_stock",\s*true\)',
@@ -1228,10 +1187,7 @@ def test_the_server_answer_saves_the_network_article_in_the_line():
     assert body.find('line.put("sku", foundSku)') < body.find("cardLine(r, line)"), \
         "артикул пишется после cardLine — в отчёт попал бы пустой sku"
 
-    done = method_body(
-        clean,
-        "private void lineDone(final CartRun r, boolean ok, String why, "
-        "JSONArray calls, boolean taken)")
+    done = record_line_body(clean)
     assert 'line.optString("sku", "")' in done, \
         "lineDone больше не берёт артикул из строки наряда"
     assert '.put("sku", sku)' in done, "отчёт строки не несёт артикул"
@@ -1262,10 +1218,7 @@ def test_the_server_answer_saves_the_networks_own_name_in_the_line():
     # Наше имя из строки наряда не подменяется: `name` — для отчёта и сверки карточки.
     assert 'line.put("name"' not in body, "название нашей позиции подменяется именем сети"
 
-    done = method_body(
-        clean,
-        "private void lineDone(final CartRun r, boolean ok, String why, "
-        "JSONArray calls, boolean taken)")
+    done = record_line_body(clean)
     assert 'line.optString("found_name", "")' in done, \
         "lineDone больше не берёт имя сети из строки наряда"
     assert '.put("found_name", foundName)' in done, "отчёт строки не несёт имя сети"
@@ -1307,10 +1260,7 @@ def test_the_server_reason_is_named_and_reaches_the_report():
     assert "сервер не нашёл точного совпадения" in why, \
         "у пустого ответа сервера нет причины"
 
-    done = method_body(
-        clean,
-        "private void lineDone(final CartRun r, boolean ok, String why, "
-        "JSONArray calls, boolean taken)")
+    done = record_line_body(clean)
     assert 'line.optString("server_why", "")' in done, \
         "отчёт отказа не читает причину серверного поиска"
     assert "say.contains(server)" in done, \
@@ -1494,7 +1444,7 @@ def test_nextline_calls_failed_recently_only_under_slot_check():
 def test_linedone_calls_notefail():
     """lineDone зовёт noteFail."""
     clean = strip_comments(source())
-    body = method_body(clean, "private void lineDone(final CartRun r, boolean ok, String why, JSONArray calls, boolean taken)")
+    body = record_line_body(clean)
     assert "noteFail(r, line," in body
 
 
@@ -1882,7 +1832,7 @@ def test_found_by_search_is_remembered_by_card_address():
     assert 'r.rules.optString("sku_url"' in own and "Pattern.compile(rule)" in own
     assert 'line.has("search")' in own, "артикул из адреса — только у строки поиска"
     assert "isHostOf(r.chain, url)" in own, "чужой адрес артикулом этой сети не становится"
-    done = method_body(clean, "private void lineDone(final CartRun r, boolean ok, String why, JSONArray calls, boolean taken)")
+    done = record_line_body(clean)
     assert "ownSku(r, line)" in done and "r.cart.put(own," in done
     assert 'line.put("sku"' not in done, "в строку наряда найденный артикул не пишем: по нему шла бы сверка запроса сети"
     tap = method_body(clean, "private void tapAdd(")

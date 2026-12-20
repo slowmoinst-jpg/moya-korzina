@@ -399,6 +399,44 @@ def test_a_bare_address_is_not_asked_but_the_catalog_one_is(db, home_exit, site,
     assert browser["fetch"] == [URL] and snaps[0].price == 438.90
 
 
+@pytest.mark.parametrize("url", [
+    "https://dixy.ru/product/2000329470",
+    "http://dixy.ru/product/avokado-2000329470/",
+    "https://dixy.ru.evil.test/product/avokado-2000329470/",
+    "https://dixy.ru@evil.test/product/avokado-2000329470/",
+    "https://dixy.ru:444/product/avokado-2000329470/",
+    "https://dixy.ru/product/other%2favokado-2000329470/",
+    "https://dixy.ru/catalog/../ovoshchi/2000329470/",
+    "https://dixy.ru/product/avokado-2000329471/",
+    "https://dixy.ru/catalog/ovoshchi/2000329471/",
+])
+def test_cart_url_never_accepts_a_different_sku_or_wrong_host(url):
+    assert not dixy.is_cart_card_url(url, SKU)
+
+
+def test_cart_url_prefers_saved_card_and_uses_only_the_same_sku_from_catalog(monkeypatch):
+    asked = []
+    monkeypatch.setattr(catalog, "product_url", lambda chain, sku: asked.append((chain, sku)) or URL)
+    saved = "https://dixy.ru/product/staroe-nazvanie-2000329470/"
+    assert dixy.cart_card_url(SKU, saved) == saved
+    assert asked == []
+    assert dixy.cart_card_url(SKU, "https://dixy.ru/product/2000329470") == URL
+    assert asked == [("dixy", SKU)]
+
+    monkeypatch.setattr(catalog, "product_url", lambda chain, sku: URL.replace(SKU, "2000329471"))
+    assert dixy.cart_card_url(SKU, "https://dixy.ru/product/2000329470") == ""
+    monkeypatch.setattr(catalog, "product_url", lambda *_: None)
+    assert dixy.cart_card_url(SKU, None) == ""
+
+
+def test_cart_url_keeps_same_sku_legacy_card_and_accepts_dixy_letters(monkeypatch):
+    monkeypatch.setattr(catalog, "product_url", lambda *args: pytest.fail("saved URL is usable"))
+    legacy = "https://dixy.ru/catalog/ovoshchi-frukty/ekzotika/2000329470/"
+    assert dixy.cart_card_url(SKU, legacy) == legacy
+    alphanumeric = "https://dixy.ru/product/tovar-di00078791/"
+    assert dixy.cart_card_url("DI00078791", alphanumeric) == alphanumeric
+
+
 # ---------- темп, пауза и предохранитель ----------
 def test_requests_through_home_keep_a_slower_pace(home_exit):
     assert homeexit.pace_interval("dixy") == pytest.approx(2.0)

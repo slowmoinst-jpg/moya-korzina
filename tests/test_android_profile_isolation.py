@@ -132,6 +132,8 @@ final Handler handler = new Handler(); final Runnable peekLoop = () -> {{}};
 final Map<String,Object> prefetchedPlans = new HashMap<>(), prefetchedPlanAt = new HashMap<>(),
     prefetchInFlight = new HashMap<>(), prefetchWaiters = new HashMap<>();
 final Map<String,Slot> slots = new HashMap<>();
+final Map<String,CartRun> endingManual = new HashMap<>();
+int storeActionPage = 4;
 final SharedPreferences prefs = new SharedPreferences();
 NativeEngine nativeEngine = new NativeEngine(); CartRun cartRun;
 final long CARTAPI_WAIT_MS = 45000;
@@ -192,6 +194,7 @@ public static void main(String[] args) {{
   a.prefs.values.put("ledger.magnit", "ledger"); JSONObject.item = new JSONObject("");
   Slot slot = new Slot(); CartRun old = new CartRun(); old.slot=slot; old.apiAt=1; slot.run=old;
   a.slots.put("magnit",slot); a.prefetchedPlans.put("old", new Object());
+  a.endingManual.put("dixy", new CartRun()); // callback of the old profile will be discarded
   a.setAuthToken("A");
   a.leaveReceiptProfile();
   a.setAuthToken("B");
@@ -204,6 +207,7 @@ public static void main(String[] args) {{
   check(!a.prefs.values.containsKey("failed.magnit") && !a.prefs.values.containsKey("apifail.magnit"));
   check("keep".equals(a.prefs.values.get("in.magnit")) && !JSONObject.item.productId);
   check(a.lastCollect == null && a.prefetchedPlans.isEmpty() && slot.run == old && old.retiredProfileWrite);
+  check(a.endingManual.isEmpty() && a.storeActionPage == -1);
   check(a.nativeEngine.marked && !a.alive(old));
   a.handler.jobs.get(3).run(); // old write timed out before the next login finished
   check(old.retiredWriteTimedOut && Toast.count == 0);

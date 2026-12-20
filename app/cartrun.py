@@ -1055,11 +1055,17 @@ def progress(report: dict, *, by: str = DEVICE) -> Row:
                 # строку телефон начинает заново, и время начала сбрасывается — иначе
                 # оценка «осталось» считалась бы от брошенной попытки.
                 and alive(current))
+        # Пауза у формы магазина не подтверждает всю корзину. Сохраняем только
+        # уже принятые позиции этой попытки, без итога и позиций прошлой сборки.
+        planned, at = _int(report.get("planned")), _int(report.get("at"))
+        partial = []
+        if by == DEVICE and state in (LOGIN, FAILED) and code != "metro":
+            partial = _names(report.get("confirmed_before_pause"))[:min(at, planned)]
         row = Row(code=code, name=store.name if store else code,
                   road=current.road if current else road(code), state=state, login=login,
                   by=by if by in (SERVER, DEVICE) else DEVICE,
                   note=" ".join(str(report.get("note") or "").split())[:600],
-                  planned=_int(report.get("planned")), at=_int(report.get("at")),
+                  planned=planned, at=at, landed=partial,
                   now=" ".join(str(report.get("now") or "").split())[:160],
                   basket_id=basket_id, basket_name=basket_name, stamp=stamp,
                   started_at=current.started_at if same else _now(),

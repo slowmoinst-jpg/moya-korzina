@@ -372,7 +372,39 @@ def test_dixy_item():
     p = dixy.to_product({"id": "2000642072", "name": "Молоко Neo High Protein 0,5% 950г", "brand": "Neo",
                          "categories": [{"id": "13688", "name": "Молоко"}], "image_url": "https://d/1.webp"})
     assert p.sku == "2000642072" and p.brand == "Neo" and p.category == "Молоко"
-    assert p.url == "https://dixy.ru/product/2000642072" and p.price is None
+    assert p.url is None and p.price is None
+
+
+def test_dixy_engine_preserves_existing_card_url_and_inserts_new_item_without_one(catalog):
+    sku, new_sku = "2000329470", "2000655453"
+    url = f"https://dixy.ru/product/avokado-khass-{sku}/"
+    store.upsert_products("dixy", [ChainProduct(sku, "Авокадо", url=url, price=100)])
+    with store.connect() as conn:
+        item = conn.execute("INSERT INTO catalog_items (name, created_at, updated_at)"
+                            " VALUES ('Авокадо', '2026-01-01', '2026-01-01')").lastrowid
+        conn.execute("UPDATE chain_products SET item_id=?, link_method='words', link_score=0.99"
+                     " WHERE chain='dixy' AND sku=?", (item, sku))
+        conn.commit()
+    current = dixy.to_product({"id": sku, "name": "Авокадо"})
+    new = dixy.to_product({"id": new_sku, "name": "Молоко"})
+    store.upsert_products("dixy", [current, new])
+    with store.connect() as conn:
+        rows = {row["sku"]: dict(row) for row in conn.execute(
+            "SELECT sku, url, price, item_id, link_method FROM chain_products WHERE chain='dixy'")}
+    assert rows[sku]["url"] == url and rows[sku]["price"] == 100
+    assert rows[sku]["item_id"] == item and rows[sku]["link_method"] == "words"
+    assert rows[new_sku]["url"] is None
+
+
+@pytest.mark.parametrize("shelf_url", [None, "/product/drugoy-tovar-2000329471/",
+                                      "https://other.example/product/avokado-2000329470/"])
+def test_dixy_shelf_does_not_erase_or_replace_sitemap_url_with_another_sku(shelf_url):
+    sku = "2000329470"
+    original = f"https://dixy.ru/product/avokado-khass-{sku}/"
+    shelf = dixy.shelf_product({"xml_id": sku, "title": "Авокадо", "url": shelf_url})
+    assert shelf.url is None
+    product = ChainProduct(sku, "avokado", url=original)
+    assert dixy.with_shelf(product, {sku: shelf}).url == original
 
 
 def test_worker_defaults():

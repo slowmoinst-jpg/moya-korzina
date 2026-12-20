@@ -185,8 +185,11 @@ export function CheckoutDialog({ ws, variant, basket, close, login, refresh, set
           }
         };
         return <section key={code} className="checkout-store">
-          <div className="checkout-title"><ChainMark code={code}/><strong>{s.store_name}</strong><span>{rub(s.total + s.discount)}</span></div>
-          {s.discount > 0 && <p className="spa-modal-desc">К оплате {rub(s.total + s.discount)} · С учётом кэшбэка {rub(s.total)}</p>}
+          <div className="checkout-title">
+            <ChainMark code={code}/><strong>{s.store_name}</strong>
+            <span>{s.network_total != null ? 'В магазине' : 'Расчёт'} {rub(s.network_total ?? (s.total + s.discount))}</span>
+          </div>
+          {s.discount > 0 && <p className="spa-modal-desc">С учётом кэшбэка {rub(s.total)}</p>}
           <details><summary>{goods(s.lines.length)} · Состав</summary>
             {s.lines.map(l => <p key={l.product_id}>{describe(l)} · {rub(l.price)}</p>)}
           </details>
@@ -195,8 +198,8 @@ export function CheckoutDialog({ ws, variant, basket, close, login, refresh, set
             <p className="checkout-warning" key={text}>{text}</p>)}
           {threshold?.type === 'min' && <p className="checkout-warning">До минимального заказа не хватает {rub(threshold.shortfall)}</p>}
           <p className="spa-modal-desc">{waiting ? 'Собираем корзину…' :
-            link && code === 'lenta' ? 'Если «Лента» покажет список, нажмите «Добавить в корзину». Магазин может выбрать самовывоз. Проверьте способ получения, адрес и цены.' :
-            link ? 'Проверьте товары по ссылке, количество и адрес доставки.' :
+            link && code === 'lenta' ? 'Если видите список, нажмите «Добавить в корзину». Проверьте адрес и способ получения — «Лента» может выбрать самовывоз. Обновите страницу корзины и сверьте цены и минимум заказа. Стоимость сборки и доставки смотрите в разделе «Подробнее».' :
+            link ? 'Сверьте товары по ссылке, количество, цены и адрес доставки.' :
             distributeFirst ? 'Сначала распределите список между магазинами.' :
             canRequestLink ? 'Можно передать эти товары по ссылке. Адрес и цены проверьте в магазине.' :
             needsLogin && android ? 'Для сборки войдите в магазин на этом телефоне.' :

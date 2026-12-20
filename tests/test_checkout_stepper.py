@@ -87,3 +87,44 @@ def test_open_cart_uses_only_the_menu_and_never_places_an_order(chromium):
         page.locator("body").evaluate("(e,v)=>e.innerText=v", message)
         assert page.evaluate(script.replace("%s", "true")) == state
     page.close()
+
+
+def test_dixy_cart_is_a_panel_on_the_same_page(chromium):
+    """После «Собрать» на главной видны товары и баннер, корзина появляется позже."""
+    import json
+    page = chromium.new_page(viewport={"width": 360, "height": 740})
+    page.set_content("""
+      <script>window.taps=[]</script>
+      <p>Итого 900 ₽</p><p>Кефир 900 мл</p>
+      <button onclick="taps.push('add')">В корзину</button>
+      <button onclick="taps.push('checkout')">Оформить заказ</button>
+      <button class="fixed-cart" onclick="taps.push('cart')">Корзина<br>1</button>
+      <div class="cart cart-js" hidden>
+        <div class="items"><div class="item">
+          <div>Молоко Лебедянь 3,4-6% 1,4л отборное пастеризованное</div>
+          <div>1 ШТ</div>
+        </div></div>
+        <div>Минимальная сумма заказа - 1000 руб.</div>
+        <div>1 товар<br>1.43 кг<br>189.99 руб.</div>
+        <div>Экономия<br>-20.00 руб.</div><div>Сервисный сбор<br>29.00 руб.</div>
+        <div>Итого<br>198.99 руб.</div>
+        <div>Минимальный заказ - 1000 руб.</div><div>Не хватает 830.01 руб.</div>
+      </div>
+    """)
+    menu = _script("CHECKOUT_PAGE_JS").replace("%s", "true")
+    assert page.evaluate(menu) == "opened"
+    assert page.evaluate(menu) != "opened"
+    page.locator(".cart-js").evaluate("(e)=>{e.hidden=false; e.classList.add('active')}")
+    assert page.evaluate(menu) == "active"
+    assert page.evaluate("taps") == ["cart"]
+    info = json.loads(page.evaluate(_script("READ_JS")))
+    assert {t["kind"]: t["amount"] for t in info["totals"]} == {
+        "min": 1000, "goods": 189.99, "discount": 20, "service": 29, "total": 198.99,
+    }
+    assert [v["amount"] for v in info["totals"] if v["kind"] == "total"] == [198.99]
+    args = json.dumps({"names": ["Молоко Лебедянь 3,4-6% 1,4л отборное пастеризованное",
+                                 "Кефир 900 мл"], "gone": "нет в наличии"}, ensure_ascii=False)
+    checked = json.loads(page.evaluate(_script("CART_GONE_JS").replace("%s", args)))
+    assert checked["seen"] == [0]
+    assert checked["pieces"] == {"0": 1}
+    page.close()

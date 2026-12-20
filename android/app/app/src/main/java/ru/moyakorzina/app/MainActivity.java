@@ -465,7 +465,11 @@ public class MainActivity extends Activity {
       + "  for(var kk in x){if(Object.prototype.hasOwnProperty.call(x,kk)&&x[kk]&&typeof x[kk]==='object')walk(x[kk],d+1);}"
       + " })(o,0);if(n>0)window.__kzCart={at:Date.now(),path:path,items:items,prices:prices,n:n};}catch(e){}}"
       + "function note(m,u,code,t){try{if(!own(u))return;var path=tpl(new URL(u,location.href).pathname);"
-      + " if(!CARTISH.test(path))return;if(window.__kzCalls.length<40)window.__kzCalls.push(m+' '+path+' '+code);"
+      + " if(!CARTISH.test(path))return;var calls=window.__kzCalls;"
+      // При частом опросе корзины сохраняем ответ на изменение вместо одного из чтений.
+      + " if(calls.length===40&&m!=='GET'&&m!=='HEAD'){"
+      + "  var i=calls.findIndex(function(s){return /^(GET|HEAD) /.test(s);});if(i>=0)calls.splice(i,1);}"
+      + " if(calls.length<40)calls.push(m+' '+path+' '+code);"
       + " if(t){keep(path,t);if(code>=200&&code<300&&(window.__kzFull||[]).indexOf(path)>=0)whole(path,t);}}catch(e){}}"
       // Последний удачный запрос ЗАПИСИ в корзину — целиком, но только в памяти страницы
       // (window.__kzLast): по нему сборка повторит запрос сети для остальных позиций.
@@ -725,12 +729,25 @@ public class MainActivity extends Activity {
     private static final String COORDS_JS =
         "(function(){var e=document.querySelector('[data-korzina-add]');if(!e)return JSON.stringify({found:false});"
       + "var r=e.getBoundingClientRect();if(r.width<=0||r.height<=0)return JSON.stringify({found:false});"
+      // После поиска кнопки её может перекрыть окно сети, например запрос на cookie.
+      + "var b=e.closest('button,a,[role=button]')||e;"
+      + "if(b.disabled||b.getAttribute('aria-disabled')==='true')return JSON.stringify({found:false});"
+      // Карточка METRO сначала показывает «Магазин», затем подтягивает способ
+      // получения. Раннее нажатие открывает выбор адреса и ничего не добавляет.
+      + "if(location.hostname==='online.metro-cc.ru'&&location.pathname.indexOf('/products/')===0){"
+      + " var head=(document.body.innerText||'').slice(0,280);"
+      + " if(/магазин\\s*:/i.test(head)&&!/(?:самовывоз|доставка)\\s*:/i.test(head))"
+      + "  return JSON.stringify({found:false,methodPending:true});}"
+      + "var hit=document.elementFromPoint(r.left+r.width/2,r.top+r.height/2);"
+      + "if(!hit||!b.contains(hit)){var miss={found:false,covered:!!hit};"
+      + " if(hit&&hit.closest('[class*=cookie i],[id*=cookie i]'))miss.cookie=true;"
+      + " return JSON.stringify(miss);}"
       + "var vv=window.visualViewport,ox=vv?vv.offsetLeft:0,oy=vv?vv.offsetTop:0,vw=vv?vv.width:window.innerWidth;"
       + "return JSON.stringify({found:true,x:r.left+r.width/2-ox,y:r.top+r.height/2-oy,vw:vw});})()";
 
     /** Забрать записанные сторожем запросы к корзине и начать запись заново. */
     private static final String CALLS_JS =
-        "(function(){var c=(window.__kzCalls||[]).slice(0,10);window.__kzCalls=[];return JSON.stringify({calls:c});})()";
+        "(function(){var c=(window.__kzCalls||[]).slice(0,40);window.__kzCalls=[];return JSON.stringify({calls:c});})()";
 
     /**
      * Кнопка «−» на карточке своего товара (приложение 1.19): ею снимаем положенное самим
@@ -863,14 +880,16 @@ public class MainActivity extends Activity {
       + "  if(s!==e&&s.tagName===e.tagName&&s.className===c)return true;return false;}"
       + "var names=(p.names||[]).map(norm),latin=names.map(function(n){return !/[а-я]/.test(n);}),out=[];"
       + "function exact(x,k){var n=names[k];return n.length>=4&&(latin[k]?lat(x):x).indexOf(n)>=0;}"
-      + "var w=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT),m;"
+      // В Дикси под открытой корзиной остаётся вся витрина, в том числе рекомендации.
+      + "var scope=document.querySelector('.cart.cart-js.active .items')||document.querySelector('.cart.cart-js.active')||document.body;"
+      + "var w=document.createTreeWalker(scope,NodeFilter.SHOW_TEXT),m;"
       + "while((m=w.nextNode())){var t=norm(m.nodeValue);if(!t||t.length>25||!g.test(t))continue;"
       + " var el=m.parentElement;if(!el)continue;var r=el.getBoundingClientRect();if(r.width<=0||r.height<=0)continue;"
       + " for(var i=0;i<8&&el;i++,el=el.parentElement){var x=norm(el.innerText);if(x.length>300)break;"
       + "  var hits=[];names.forEach(function(n,k){if(exact(x,k))hits.push(k);});"
       + "  if(hits.length===1){if(out.indexOf(hits[0])<0)out.push(hits[0]);break;}"
       + "  if(hits.length>1||(x.length>=30&&item(el)))break;}}"
-      + "var body=document.body.innerText,page=norm(body),pageLat=lat(page),seen=[];"
+      + "var body=scope.innerText,page=norm(body),pageLat=lat(page),seen=[];"
       + "var words=names.map(function(n){return n.split(' ').filter(function(x){return x.length>=3&&!/^\\d+(?:%|г|кг|мл|л|g|kg|ml|l)?$/.test(x);});});"
       + "function includes(hay,n){return (' '+hay+' ').indexOf(' '+n+' ')>=0;}"
       + "names.forEach(function(n,k){var hay=latin[k]?pageLat:page,ws=words[k];"
@@ -922,7 +941,15 @@ public class MainActivity extends Activity {
       + "function kind(t){for(var i=0;i<KIND.length;i++)if(KIND[i][1].test(t))return KIND[i][0];return null;}"
       + "function amount(s){return parseFloat(s.replace(/[\\s\\u00a0\\u202f]/g,'').replace(',','.'));}"
       + "function generic(t){return /^(сумма|всего)(?=\\s*[:·–—-]?\\s*(?:\\d|$))/i.test(t);}"
-      + "var out=[],seen={},goods=null,els=document.querySelectorAll('body *');"
+      // Порог рекламного предложения не является скидкой или стоимостью доставки.
+      // Реальную строку со снятой суммой «−200 ₽» оставляем.
+      + "function firstOrderAd(t){if(/[−–-]\\s*\\d[\\d\\s\\u00a0\\u202f.,]*\\s*(?:₽|руб)/i.test(t))return false;"
+      // У Магнита вторая строка акции «От 1000₽ по промокоду БЕРИ35» бывает отдельным блоком.
+      + " if(/^от\\s*\\d[\\d\\s.,]*\\s*(?:₽|руб\\.?)\\s*по\\s+промокоду/i.test(t))return true;"
+      + " return /(?:перв(?:ый|ого|ому|ом|ую|ым)|1\\s*[-–—]?\\s*(?:й|ый|го|му|м)?)\\s+заказ/i.test(t)"
+      + " && /скидк[аи]\\s*\\d+(?:[.,]\\d+)?\\s*%|промокод|только\\s+в\\s+доставк/i.test(t);}"
+      + "var scope=document.querySelector('.cart.cart-js.active')||document.body;"
+      + "var out=[],seen={},goods=null,els=scope.querySelectorAll('*');"
       + "for(var i=0;i<els.length&&out.length<20;i++){var e=els[i];if(e.children.length>3)continue;"
       + " var own=(e.innerText||'').replace(/\\s+/g,' ').trim();if(!own||own.length>40)continue;"
       + " var gm=own.match(/^(\\d+)\\s+товар/i);if(gm&&goods===null)goods=parseInt(gm[1],10);"
@@ -935,7 +962,7 @@ public class MainActivity extends Activity {
       + "  if(m.length){val=amount(m[m.length-1]);if(m.length>1)base=amount(m[0]);break;}"
       + "  if(k==='delivery'&&/бесплатн/i.test(text)){val=0;break;}"
       + "  row=row.parentElement;}"
-      + " if(val===null||!isFinite(val))continue;var key=k+'|'+val+(k==='total'&&generic(own)?'g':'');if(seen[key])continue;seen[key]=1;"
+      + " if(val===null||!isFinite(val)||((k==='discount'||k==='delivery')&&firstOrderAd(text)))continue;var key=k+'|'+val+(k==='total'&&generic(own)?'g':'');if(seen[key])continue;seen[key]=1;"
       + " out.push({kind:k,label:own,amount:val,base:(base!==null&&isFinite(base))?base:null,row:text.slice(0,120)});}"
       // «Сумма 900 ₽» над доставкой бывает промежуточной. Явное «К оплате» важнее.
       + "if(out.some(function(t){return t.kind==='total'&&!generic(t.label);}))"
@@ -1195,6 +1222,8 @@ public class MainActivity extends Activity {
     private FrameLayout stage;
     /** Фоновые сборки: скрытое окно и сборка на сеть, по коду сети. Трогаются только с главного потока. */
     private final Map<String, Slot> slots = new HashMap<>();
+    // Пока сервер записывает паузу, новый запуск в той же сети может обогнать её.
+    private final Map<String, CartRun> endingManual = new HashMap<>();
     /** Выученный образец запроса «положить в корзину» по коду сети: живёт в памяти между сборками. */
     private final Map<String, String> tpls = new HashMap<>();
     private SharedPreferences prefs;
@@ -1304,6 +1333,9 @@ public class MainActivity extends Activity {
     private String checkoutStartUrl;
     private boolean checkoutMenuPending;
     private int checkoutPage;
+    // Сайт может закончить загрузку после показа формы входа. Пока открыта та же
+    // страница, её адрес не должен заменять подсказку о следующем действии.
+    private int storeActionPage = -1;
     private boolean checkoutBlocked;
     private Button externalCartBtn;
     private boolean loginBlocked;
@@ -2084,7 +2116,7 @@ public class MainActivity extends Activity {
                     // Записанное раньше лежит в sessionStorage и переживает перезагрузку.
                     view.evaluateJavascript(recScript(currentChain), null);
                     if (cartRun == null) say(Sign.GOING, "", "запись · " + shortenUrl(url), "Идёт запись — " + shortenUrl(url));
-                } else if (cartRun == null && !loginMode) {
+                } else if (cartRun == null && !loginMode && storeActionPage != checkoutPage) {
                     // Во время сборки строку состояния ведёт она: «кладу 3 из 9», при входе — checkLogin.
                     say(CHAINS[currentChain][0] + " — " + shortenUrl(url), false);
                     if (checkoutStartUrl != null) probeCheckoutPage(view, url, 500);
@@ -2230,6 +2262,9 @@ public class MainActivity extends Activity {
       + "if(/разверните картинку|подтвердите, что вы (?:не робот|человек)|пройдите проверку безопасности/i.test(h))return 'challenge';"
       + "if(/выберите магазин или\\s+адрес|укажите адрес доставки,? чтобы/i.test(h))return 'address';"
       // Строго «Корзина» с возможным числом. Исключаем «В корзину» и действия заказа.
+      + "if(menu){var panel=document.querySelector('.cart.cart-js.active');"
+      + " if(panel&&panel.getBoundingClientRect().width>0&&panel.getBoundingClientRect().height>0"
+      + " &&getComputedStyle(panel).visibility!=='hidden')return 'active';}"
       + "if(menu&&!window.__kzCartOpened){var els=document.querySelectorAll('button,[role=button]');"
       + " for(var i=0;i<els.length;i++){var b=els[i],t=(b.innerText||'').trim();"
       + "  if(!/^корзина(?:\\s+\\d+)?$/i.test(t)||b.disabled||b.getAttribute('aria-disabled')==='true'||b.form)continue;"
@@ -2376,6 +2411,7 @@ public class MainActivity extends Activity {
     }
 
     private void exitChainMode() {
+        storeActionPage = -1;
         // Снятие режима сети — это и есть уход на наш экран. Заказ ставится, только
         // когда режим правда был: openOurApp зовёт этот метод и на обычных переходах
         // между нашими экранами, а там историю чистить нельзя.
@@ -2601,7 +2637,7 @@ public class MainActivity extends Activity {
         boolean healLogged = false;  // ожидание лечения куки уже записано в хронику (1.54): begin зовётся каждые 250 мс
         boolean wall = false;        // сеть не пустила (403, «Выключите VPN»): правка корзины не будит её
         String cartHint = "";        // дорога к корзине не нашлась: что похожее было на странице
-        String consent = "";         // на этой позиции закрыли баннер согласия — это видно в отчёте
+        String consent = "";         // уведомление о cookie на странице этой позиции
         boolean consentRetry = false; // после баннера карточку уже проверили повторно — один раз
         double cardPrice = 0;         // цена за упаковку из текста карточки этой позиции
         boolean cardGone = false;     // карточка/её текст сказали «нет в наличии»
@@ -2699,6 +2735,9 @@ public class MainActivity extends Activity {
         prefetchedPlanAt.clear();
         prefetchInFlight.clear();
         prefetchWaiters.clear();
+        // Ответы прежнего профиля отбрасываются и снять ожидание в sendEnd уже не смогут.
+        endingManual.clear();
+        storeActionPage = -1;
         for (Slot s : slots.values()) {
             if (s.soon != null) handler.removeCallbacks(s.soon);
             if (s.keepAlive != null) handler.removeCallbacks(s.keepAlive);
@@ -2862,8 +2901,10 @@ public class MainActivity extends Activity {
             String item = line == null ? "" : line.optString("name", "");
             boolean named = text.startsWith(r.name + ": ");
             String why = named ? text.substring(r.name.length() + 2) : text;
-            say(bad ? Sign.FAIL : Sign.GOING, total > 0 ? Math.min(r.at, total) + "/" + total : "",
-                bad ? why : item, named ? text : r.name + ": " + text);
+            // Нажатие на последний товар ещё не подтверждает, что он в корзине.
+            boolean checking = !bad && total > 0 && r.at >= total;
+            say(bad ? Sign.FAIL : Sign.GOING, !checking && total > 0 ? Math.min(r.at, total) + "/" + total : "",
+                bad ? why : checking ? "Проверяю корзину магазина…" : item, named ? text : r.name + ": " + text);
         }
         beat(r, false);
     }
@@ -3048,6 +3089,10 @@ public class MainActivity extends Activity {
 
     private void toggleCart() {
         if (currentChain < 0 || !isChainActive(CHAINS[currentChain][1])) return;
+        if (cartRun == null && endingManual.containsKey(CHAINS[currentChain][1])) {
+            say(Sign.ACT, "", "Сохраняю результат. Через несколько секунд нажмите «Собрать».");
+            return;
+        }
         if (cartRun != null) {
             if (writing(cartRun)) {
                 say(Sign.ACT, "", "Запись в магазин ещё идёт. Дождитесь её окончания.");
@@ -3098,6 +3143,7 @@ public class MainActivity extends Activity {
             busy.pending = "";
             touchBusy();
         }
+        storeActionPage = -1;
         cartRun = r;
         setChainButtons(false);
         cartBtn.setEnabled(true);
@@ -4094,13 +4140,8 @@ public class MainActivity extends Activity {
         "return /искать в каталоге|ничего не найдено|ничего не нашлось|нет подходящих товаров/.test(t)?'1':'';})()";
 
     /**
-     * БАННЕР СОГЛАСИЯ ПОВЕРХ КАРТОЧКИ. Живой прогон 20.10.2026: у Самоката карточку
-     * накрыл баннер, и сборка сказала «страница не похожа на карточку товара: нет
-     * заголовка (рядом: «Соглашаюсь»)», хотя карточка была открыта. Перед проверками
-     * карточки жмём первую видимую кнопку ровно из списка согласия. Слова сравниваем
-     * по отдельности — innerText, aria-label, title, — регистр не важен, пробелы
-     * нормализованы. «Оплатить», «Войти», «Подписаться», «Оформить» не трогаем: это
-     * не согласие, а действие человека.
+     * Баннер иногда появляется поверх уже загруженной карточки. Проверяем контекст
+     * кнопки, оставляя решение о cookie и других условиях владельцу.
      */
     private static final String CONSENT_JS =
         "(function(){try{"
@@ -4113,8 +4154,11 @@ public class MainActivity extends Activity {
       + "var els=[].slice.call(document.querySelectorAll('button,[role=button],a'));"
       + "for(var j=0;j<els.length;j++){var e=els[j];if(e.disabled)continue;"
       + " var r=e.getBoundingClientRect();if(r.width<=0||r.height<=0||r.bottom<=0||r.top>=(window.innerHeight||100000))continue;"
-      + " var t=pick(e);if(!t)continue;e.click();return t;}"
-      + "return '';}catch(e){return '';}})()";
+      + " if(!pick(e))continue;var box=e.parentElement;"
+      + " for(var n=0;n<5&&box&&box!==document.body;n++,box=box.parentElement){"
+      + "  var ctx=norm(box.innerText);if(ctx.length>1200)break;"
+      + "  if(/cookie|куки|обработк.{0,30}данных/.test(ctx))return true;}}"
+      + "return false;}catch(e){return false;}})()";
 
     /**
      * ПРЕДЕЛ ПРИЧИНЫ ОТКАЗА. why уезжает на сервер, а он режет её до 200 знаков
@@ -4125,7 +4169,7 @@ public class MainActivity extends Activity {
 
     /**
      * ЧТО ВИДИТ ТЕЛЕФОН НА СТРАНИЦЕ. Живой прогон 21.10.2026 (APK 78 693): причины уже
-     * называют запрос («искали «Баранка самокат 300 г»») и закрывают баннер согласия,
+     * называют запрос («искали «Баранка самокат 300 г»») и отмечают баннер согласия,
      * но по ним не понять, что на странице Магнита, Ленты, Самоката и Дикси — пустая
      * выдача, стена, чужой экран или карточка, которую витрина ещё не дорисовала.
      *
@@ -4722,9 +4766,10 @@ public class MainActivity extends Activity {
             public void run() {
                 if (!alive(r)) return;
                 final Runnable again = this;
-                r.view.evaluateJavascript(STATE_JS, value -> {
+                r.view.evaluateJavascript(withMetroCartLogin(r, STATE_JS), value -> {
                     if (!alive(r)) return;
                     JSONObject st = asObject(value);
+                    if (pauseIfMetroLogin(r, st)) return;
                     String path = trimSlash(st.optString("p", ""));
                     String state = st.optString("s", "");
                     long now = SystemClock.uptimeMillis();
@@ -4767,40 +4812,18 @@ public class MainActivity extends Activity {
 
     private void onCard(final CartRun r) {
         if (!alive(r)) return;
-        // Сначала согласие, потом карточка: у Самоката баннер накрывал её, и проверка
-        // «нет заголовка» срабатывала на живой карточке (живой прогон 20.10.2026).
-        dismissConsent(r, () -> {
+        r.view.evaluateJavascript(CONSENT_JS, value -> {
             if (!alive(r)) return;
-            if (!r.consent.isEmpty() && !r.consentRetry) {
-                // Самокат, прогон 21.10.2026: баннер закрылся, а карточка ещё перерисовывалась,
-                // и проверка сразу после согласия падала. Один повторный заход через
-                // CONSENT_WAIT_MS; только его неудача становится отказом (с дампом страницы).
+            if ("true".equals(value) && !r.consentRetry) {
+                // Даём странице время на перерисовку. Если окно перекрывает кнопку,
+                // COORDS_JS остановит касание, и покупатель сам выберет настройки.
+                r.consent = "на странице есть уведомление о cookie";
                 r.consentRetry = true;
                 handler.postDelayed(() -> onCard(r), CONSENT_WAIT_MS);
                 return;
             }
             r.view.evaluateJavascript(watchScript(r), null);
             tapAdd(r, r.have > 0);
-        });
-    }
-
-    /**
-     * Закрыть баннер согласия, если он есть, и только потом проверять карточку. Нажатие
-     * настоящее, глазами страницы (click), но выбор узкий: только слова согласия из
-     * CONSENT_JS. Ждём CONSENT_WAIT_MS: после согласия витрина перерисовывает карточку.
-     */
-    private void dismissConsent(final CartRun r, final Runnable then) {
-        if (!alive(r)) return;
-        r.view.evaluateJavascript(CONSENT_JS, value -> {
-            if (!alive(r)) return;
-            String hit = value == null ? "" : value.replace("\"", "").trim();
-            if (hit.isEmpty()) {
-                then.run();
-                return;
-            }
-            r.consent = "закрыл баннер согласия";
-            status(r, r.consent, false);
-            handler.postDelayed(then, CONSENT_WAIT_MS);
         });
     }
 
@@ -5044,13 +5067,38 @@ public class MainActivity extends Activity {
 
     private void tapMarked(final CartRun r) {
         if (!alive(r)) return;
+        if (r.slot == null && "magnit".equals(r.code)) {
+            checkMagnitLoginForm(r, () -> tapMarkedAfterLoginCheck(r));
+            return;
+        }
+        tapMarkedAfterLoginCheck(r);
+    }
+
+    private void tapMarkedAfterLoginCheck(final CartRun r) {
+        if (!alive(r)) return;
         r.view.evaluateJavascript(COORDS_JS, value -> {
             if (!alive(r)) return;
-            if (!tapAt(r.view, asObject(value))) {
+            JSONObject coords = asObject(value);
+            if (!tapAt(r.view, coords)) {
                 // Сайт перерисовал блок покупки между поиском кнопки и касанием — найти её снова.
                 if (r.tries < PICK_TRIES) {
                     r.tries++;
                     handler.postDelayed(() -> tapAdd(r, r.put > 0 || r.have > 0), 600);
+                    return;
+                }
+                if (r.slot == null && r.put == 0 && coords.optBoolean("methodPending")) {
+                    pauseForStoreAction(r, "address", "Выберите доставку или самовывоз в METRO.",
+                        "Проверьте адрес или магазин в METRO, затем нажмите «Собрать».");
+                    return;
+                }
+                if (r.slot == null && r.put == 0 && coords.optBoolean("covered")) {
+                    if (coords.optBoolean("cookie") || !r.consent.isEmpty()) {
+                        pauseForStoreAction(r, "failed", "Проверьте сообщение о cookie и нажмите «Собрать».",
+                            "Сообщение о cookie закрывает кнопку добавления. Проверьте его на сайте магазина.");
+                        return;
+                    }
+                    pauseForStoreAction(r, "failed", "Уберите окно над кнопкой и нажмите «Собрать».",
+                        "Окно магазина закрывает кнопку добавления. Закройте окно и нажмите «Собрать» снова.");
                     return;
                 }
                 checkLine(r, r.put == 0 ? "кнопка «в корзину» ушла из-под пальца — карточка перерисовалась"
@@ -5060,12 +5108,104 @@ public class MainActivity extends Activity {
             r.put++;
             r.tries = 0;
             int pause = r.rules.optInt("click_pause_ms", 700);
+            // Магнит может открыть вход вместо добавления. Проверяем его до следующего
+            // касания, чтобы не продолжать сборку поверх формы покупателя.
+            if (r.slot == null && "magnit".equals(r.code)) {
+                if (r.put >= r.clicks)
+                    r.callsUntil = SystemClock.uptimeMillis() + pause + 1200 + CALLS_WAIT_MS;
+                handler.postDelayed(() -> checkMagnitLoginForm(r, () -> {
+                    if (r.put < r.clicks)
+                        handler.postDelayed(() -> checkMagnitLoginForm(r, () -> tapAdd(r, true)), 500);
+                    else checkLine(r, "");
+                }), pause);
+                return;
+            }
             if (r.put < r.clicks) {
                 handler.postDelayed(() -> tapAdd(r, true), pause + 500);
             } else {
                 r.callsUntil = SystemClock.uptimeMillis() + pause + 1200 + CALLS_WAIT_MS;
                 handler.postDelayed(() -> checkLine(r, ""), pause);
             }
+        });
+    }
+
+    // У мобильного Магнита форма не помечена role=dialog. Для этого экрана нужны
+    // обе видимые подписи и текстовое поле с inputmode=tel. Когда атрибута type
+    // нет, браузер возвращает text в свойстве type. Значения полей не читаем.
+    private static final String STORE_LOGIN_FORM_JS =
+        "(function(metro){try{"
+      + "if(metro&&(location.hostname!=='online.metro-cc.ru'||!/^\\/cart(?:\\/|$)/.test(location.pathname)))return false;"
+      + "function visible(e,inScreen){var r=e.getBoundingClientRect();"
+      + " if(r.width<=0||r.height<=0||r.right<=0||r.left>=(window.innerWidth||0))return false;"
+      + " if(inScreen&&(r.bottom<=0||r.top>=(window.innerHeight||0)))return false;"
+      + " for(var p=e;p&&p.nodeType===1;p=p.parentElement){var s=getComputedStyle(p);"
+      + "  if(s.display==='none'||s.visibility==='hidden'||s.visibility==='collapse'||Number(s.opacity)===0||p.getAttribute('aria-hidden')==='true')return false;}return true;}"
+      // Клавиатура может вытеснить кнопку за нижнюю границу окна. Поле должно быть
+      // на экране, а подписи — в том же диалоге и не скрыты сайтом.
+      + "var fields=document.querySelectorAll('input[inputmode=tel]'),modal='dialog,[role=dialog],[aria-modal=true]';"
+      + "for(var i=0;i<fields.length;i++){if(fields[i].type!=='text'||!visible(fields[i],true))continue;"
+      + "var box=fields[i].closest(modal),title=false,hint=false;"
+      + "var els=(box||document).querySelectorAll('h1,h2,h3,h4,h5,h6,p,span,div,label,strong,button');"
+      + "for(var j=0;j<els.length;j++){var e=els[j];if(e.closest(modal)!==box||!visible(e,false))continue;"
+      + " var t=(e.innerText||'').replace(/\\s+/g,' ').trim().toLowerCase();"
+      + " if(metro){if(t==='добро пожаловать')title=true;if(t==='подтвердить номер'&&e.closest('button'))hint=true;}"
+      + " else{if(t==='вход и регистрация')title=true;if(t.length<=160&&t.indexOf('нужен только номер телефона')>=0)hint=true;}"
+      + " if(title&&hint)return true;}}return false;"
+      + "}catch(e){return false;}})(%s)";
+
+    // METRO перенаправляет /cart на /cart/marketplace с формой входа. Пока ждём
+    // исходный URL, форма уже видна. Не перезагружаем её в процессе ввода номера.
+    private static String withMetroCartLogin(CartRun r, String script) {
+        if (r.slot != null || r.cartFrom == null || !"metro".equals(r.code)) return script;
+        return "(" + STORE_LOGIN_FORM_JS.replace("%s", "true")
+            + "?JSON.stringify({requiresLogin:true}):" + script + ")";
+    }
+
+    private boolean pauseIfMetroLogin(CartRun r, JSONObject result) {
+        if (!result.optBoolean("requiresLogin") || r.slot != null || !"metro".equals(r.code)) return false;
+        pauseForStoreAction(r, "login", "Войдите в METRO и проверьте корзину.",
+            "METRO просит войти. Проверьте товары в корзине перед повторной сборкой.");
+        return true;
+    }
+
+    /** Остановить ручную сборку, не закрывая форму и не выдавая касание за товар. */
+    private void pauseForMagnitLogin(final CartRun r) {
+        if (!alive(r) || r.slot != null || !"magnit".equals(r.code)) return;
+        pauseForStoreAction(r, "login", "Войдите, проверьте корзину и нажмите «Собрать».",
+            "Войдите в Магнит, проверьте корзину и нажмите «Собрать» снова.");
+    }
+
+    private void pauseForStoreAction(final CartRun r, String state, String prompt, String note) {
+        if (!alive(r) || r.slot != null) return;
+        storeActionPage = checkoutPage;
+        int confirmed = 0;
+        for (int i = 0; i < r.items.length(); i++) {
+            JSONObject item = r.items.optJSONObject(i);
+            if (item != null && item.optBoolean("ok")) confirmed++;
+        }
+        r.stopped = true;
+        cartRun = null;
+        cartBtn.setText("Собрать");
+        setChainButtons(currentChain >= 0);
+        boolean unseenCart = "login".equals(state) && "metro".equals(r.code);
+        String detail = unseenCart ? note : "Подтверждено " + confirmed + " из " + r.lines.length() + ". " + note;
+        say(Sign.ACT, unseenCart ? "" : confirmed + "/" + r.lines.length(), prompt, detail);
+        // Пульс уже мог уйти. Закрываем только ход этой сети, не посылая пустой
+        // отчёт, который заменил бы подтверждённый результат этой сети.
+        endingManual.put(r.code, r);
+        sendEnd(r, state, confirmed > 0 ? detail : note);
+    }
+
+    private void checkMagnitLoginForm(final CartRun r, final Runnable otherwise) {
+        if (!alive(r)) return;
+        if (r.slot != null || !"magnit".equals(r.code) || !isHostOf(r.chain, r.view.getUrl())) {
+            otherwise.run();
+            return;
+        }
+        r.view.evaluateJavascript(STORE_LOGIN_FORM_JS.replace("%s", "false"), value -> {
+            if (!alive(r)) return;
+            if ("true".equals(value)) pauseForMagnitLogin(r);
+            else otherwise.run();
         });
     }
 
@@ -5127,9 +5267,17 @@ public class MainActivity extends Activity {
         checkLine(r, failure, new JSONArray(), false);
     }
 
-    /**
-     * Опрос ответов сети: пока calls пуст и callsUntil не вышел, перепроверяем каждые 250 мс.
-     */
+    // Магнит читает корзину даже при появлении формы входа. Успешный GET,
+    // расчёт стоимости и перенаправление не подтверждают запись товара.
+    private static boolean magnitCartWritten(JSONArray calls) {
+        for (int i = 0; i < calls.length(); i++) {
+            String event = calls.optString(i, "");
+            if (event.matches("PUT /webgate/v1/carts/lite/? 2[0-9]{2}")) return true;
+        }
+        return false;
+    }
+
+    /** Пока нет ответа на добавление, ждём его с интервалом 250 мс. */
     private void checkLine(final CartRun r, final String failure, final JSONArray before, final boolean waited) {
         if (!alive(r)) return;
         r.view.evaluateJavascript(CALLS_JS, value -> {
@@ -5138,7 +5286,10 @@ public class MainActivity extends Activity {
             final JSONArray calls = new JSONArray();
             for (int i = 0; i < before.length(); i++) calls.put(before.opt(i));
             for (int i = 0; got != null && i < got.length(); i++) calls.put(got.opt(i));
-            if (failure.isEmpty() && calls.length() == 0 && r.put > 0 && SystemClock.uptimeMillis() < r.callsUntil) {
+            boolean missingWrite = r.slot == null && "magnit".equals(r.code)
+                && r.put > 0 && "tap".equals(r.how) && !magnitCartWritten(calls);
+            if (failure.isEmpty() && (calls.length() == 0 || missingWrite) && r.put > 0
+                    && SystemClock.uptimeMillis() < r.callsUntil) {
                 handler.postDelayed(() -> checkLine(r, failure, calls, false), 250);
                 return;
             }
@@ -5153,6 +5304,10 @@ public class MainActivity extends Activity {
             }
             boolean ok = failure.isEmpty() && r.put >= r.clicks;
             String why = failure;
+            if (missingWrite) {
+                lineDone(r, false, "Магнит не подтвердил добавление. Проверьте корзину магазина.", calls, false);
+                return;
+            }
             if (ok && !anyOk && refused > 0) {
                 ok = false;
                 why = "сеть отказала на запрос к корзине: " + refused;
@@ -5283,10 +5438,21 @@ public class MainActivity extends Activity {
     /** `taken` — сеть приняла упаковки этой позиции (и та, что «нет в наличии», лежит в её корзине). */
     private void lineDone(final CartRun r, boolean ok, String why, JSONArray calls, boolean taken) {
         if (!alive(r)) return;
+        // Между касанием и ответом сети мог открыться вход. Остаться на форме
+        // нужно и при запоздалом ответе, до учёта товара и следующего перехода.
+        if (r.slot == null && "magnit".equals(r.code) && "tap".equals(r.how) && r.put > 0) {
+            checkMagnitLoginForm(r, () -> recordLine(r, ok, why, calls, taken));
+            return;
+        }
+        recordLine(r, ok, why, calls, taken);
+    }
+
+    private void recordLine(final CartRun r, boolean ok, String why, JSONArray calls, boolean taken) {
+        if (!alive(r)) return;
         JSONObject line = r.lines.optJSONObject(r.at);
         final String sku = line == null ? "" : line.optString("sku", "");
         final String how = r.how;
-        // Баннер согласия, закрытый на карточке этой позиции, виден в отчёте: у успеха —
+        // Уведомление о cookie на карточке этой позиции видно в отчёте. У успеха —
         // в note, у отказа — в why. Иначе человек не поймёт, почему карточка стала видна.
         String say = why == null ? "" : why;
         if (!ok && !r.consent.isEmpty()) say = r.consent + ": " + say;
@@ -5320,7 +5486,7 @@ public class MainActivity extends Activity {
                 .put("ok", ok).put("why", say)
                 // Пометка строки: «нашёл по короткому запросу» — если карточка нашлась
                 // вторым, коротким адресом поиска (search_alt). У неудачи причина в why.
-                // Сюда же ложится «закрыл баннер согласия», если он был на карточке.
+                // Сообщаем, если магазин показал уведомление о cookie.
                 .put("note", note)
                 .put("put", r.put).put("times", r.clicks).put("how", how)
                 .put("calls", calls == null ? new JSONArray() : calls);
@@ -5721,9 +5887,19 @@ public class MainActivity extends Activity {
         status(r, r.name + ": читаю итог корзины сети", false);
         // Сторож нужен и здесь: страница корзины пересчитывает её своими запросами.
         r.view.evaluateJavascript(watchScript(r), null);
-        r.view.evaluateJavascript(READ_JS, value -> {
+        // У Дикси адрес корзины совпадает с главной. После перехода с карточки нужно
+        // открыть панель один раз и дождаться строк в ней, не нажимая «В корзину» снова.
+        String url = r.view.getUrl();
+        final boolean dixyMenu = r.slot == null && "dixy".equals(r.code)
+            && "/".equals(pathOf(url)) && isHostOf(r.chain, url);
+        String read = dixyMenu
+            ? "(function(){var state=" + CHECKOUT_PAGE_JS.replace("%s", "true")
+                + ";return state==='active'?" + READ_JS + ":JSON.stringify({menu:state});})()"
+            : READ_JS;
+        r.view.evaluateJavascript(withMetroCartLogin(r, read), value -> {
             if (!alive(r)) return;
             final JSONObject cart = asObject(value);
+            if (pauseIfMetroLogin(r, cart)) return;
             if (!hasTotal(cart)) {
                 String open = r.view.getUrl() == null ? "" : r.view.getUrl();
                 // Всё ещё на странице, с которой шли в корзину, — касание её не открыло:
@@ -5733,7 +5909,9 @@ public class MainActivity extends Activity {
                 // эмулятора суммы пришли позже 9 с после заголовка (18.10.2026).
                 // Фоновая сборка сети без итога сюда доходит только каждой пятой (openCart) и
                 // ждёт полностью.
-                if (!stuck && r.readTries < READ_TRIES) {
+                String menuState = cart.optString("menu", "");
+                boolean waiting = dixyMenu && (menuState.isEmpty() || "opened".equals(menuState));
+                if ((dixyMenu ? waiting : !stuck) && r.readTries < READ_TRIES) {
                     r.readTries++;
                     handler.postDelayed(() -> readCart(r), READ_RETRY_MS);
                     return;
@@ -5889,7 +6067,10 @@ public class MainActivity extends Activity {
             }
             JSONArray seen = got.optJSONArray("seen");
             JSONObject pieces = got.optJSONObject("pieces");
-            boolean checkout = r.slot == null && r.linesOverride != null && r.basket > 0;
+            // В открытой панели Дикси итог может относиться к старым товарам.
+            // И при ручном «Собрать» сверяем каждую строку так же, как при оформлении.
+            boolean checkout = r.slot == null && ((r.linesOverride != null && r.basket > 0)
+                || "dixy".equals(r.code));
             if (seen == null && checkout) seen = new JSONArray();
             if (onCart && seen != null) {
                 for (int k = 0; k < at.length(); k++) {
@@ -8422,12 +8603,28 @@ public class MainActivity extends Activity {
         rest(s);
     }
 
-    /** Сказать серверу, что сборка кончилась без отчёта (state — failed или empty) и почему: строка не ждёт PHONE_STALE. */
+    /** Только названия позиций, уже принятых магазином в этой попытке. */
+    private static JSONArray confirmedBeforePause(CartRun r) {
+        JSONArray names = new JSONArray();
+        // До входа в METRO есть только отметки на карточках, состав корзины ещё неизвестен.
+        if ("metro".equals(r.code)) return names;
+        for (int i = 0; i < r.items.length() && names.length() < 120; i++) {
+            JSONObject item = r.items.optJSONObject(i);
+            if (item == null || !item.optBoolean("ok")) continue;
+            String name = item.optString("name", "").trim();
+            if (!name.isEmpty()) names.put(name.substring(0, Math.min(name.length(), 200)));
+        }
+        return names;
+    }
+
+    /** Закрыть ход сборки без итогового отчёта, чтобы строка не ждала PHONE_STALE. */
     private void sendEnd(CartRun r, String state, String note) {
         JSONObject body = new JSONObject();
         try {
             body.put("store", r.code).put("state", state).put("note", note)
                 .put("planned", r.lines.length()).put("at", r.at);
+            if (endingManual.get(r.code) == r)
+                body.put("confirmed_before_pause", confirmedBeforePause(r));
             if ("pyaterochka".equals(r.code) && !"empty".equals(state)) {
                 long start = r.changedAt > 0 ? r.changedAt : r.startedAt;
                 body.put("phase", r.pyatPhase).put("elapsed_ms", SystemClock.uptimeMillis() - start)
@@ -8439,7 +8636,10 @@ public class MainActivity extends Activity {
             if (r.orderAt > 0 && !r.orderStamp.isEmpty()) body.put("basket_stamp", r.orderStamp);
             attachOrderRun(body, r, false);
         } catch (Exception ignored) { }
-        call("/api/device/cartprogress", body, (status, text) -> tellPage());
+        call("/api/device/cartprogress", body, (status, text) -> {
+            if (endingManual.get(r.code) == r) endingManual.remove(r.code);
+            tellPage();
+        });
     }
 
     /** Остановить фоновую сборку сети. `forHuman` — человек собирает сам: её корзина — его. */
@@ -9042,7 +9242,10 @@ public class MainActivity extends Activity {
                     onDone.run();
                     return;
                 }
-                tapAt(r.view, at);
+                if (!tapAt(r.view, at)) {
+                    onDone.run();
+                    return;
+                }
                 // Касание было — своего на одно меньше, даже если проверить нечем: так следующая
                 // сборка не снимет лишнего, что положил человек.
                 own(r, item.sku, r.cart.optInt(item.sku, 0) - 1);

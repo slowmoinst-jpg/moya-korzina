@@ -71,7 +71,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   const [layout, setLayout] = useState(loadBasketLayout);
   const updateLayout = (next: BasketLayout) => { setLayout(next); saveBasketLayout(next); };
   const [authStoreCode, setAuthStoreCode] = useState<string | null>(null);
-  const [loginFailed, setLoginFailed] = useState(false);
+  const [storeFailure, setStoreFailure] = useState<'login' | 'open' | null>(null);
   const [perkLabel, setPerkLabel] = useState('');
   const [perkPct, setPerkPct] = useState('');
   const [perkRub, setPerkRub] = useState('');
@@ -99,7 +99,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
       }
       const needsLogin = !ws.isDemo && isAndroidApp && !ws.connections[initialAuthStore]?.connected;
       if (!needsLogin || !KorzinaBridge.login(initialAuthStore)) {
-        setLoginFailed(needsLogin);
+        setStoreFailure(needsLogin ? 'login' : null);
         setAuthStoreCode(initialAuthStore);
         populatePerkForm(initialAuthStore);
       }
@@ -206,7 +206,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   const progressPct = Math.round((connectedCount / totalChains) * 100);
 
   const openStoreModal = (code: string, failed = false) => {
-    setLoginFailed(failed);
+    setStoreFailure(failed ? 'login' : null);
     setAuthStoreCode(code);
     populatePerkForm(code);
   };
@@ -257,6 +257,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   };
 
   const authStore = authStoreCode ? storeByCode.get(authStoreCode) : null;
+  const storeConnected = !!authStoreCode && connected(ws.connections[authStoreCode]);
   const authStoreLoginUrl = authStoreCode ? STORE_LOGIN_URLS[authStoreCode] || 'https://vkusvill.ru/' : '';
 
   return (
@@ -330,11 +331,11 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
             <div className="card list-c spa-mt">
               {connectedCodes.map((code) => {
                 const st = storeByCode.get(code);
-                const conn = ws.connections[code];
                 const perk = ws.storePerks?.[code];
                 const quote = ws.storeQuotes?.[code];
                 const sum = storeTotals[code];
-                const isCollecting = activeCollecting.includes(code) || quote?.status === 'collecting';
+                const currentQuote = ws.basketStamp && quote?.stamp === ws.basketStamp ? quote : null;
+                const isCollecting = activeCollecting.includes(code) || currentQuote?.status === 'collecting';
                 const bonusVal = Math.max(perk?.bonus_balance || 0, quote?.bonus_balance || 0);
                 const hasPromo =
                   (perk?.promo_percent || 0) > 0 ||
@@ -354,23 +355,18 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                       <div className="sub">
                         {ws.isDemo ? 'Скидки и бонусы' : isCollecting ? (
                           'Проверяем цены и наличие…'
-                        ) : quote?.status === 'ready' && !!ws.basketStamp && quote.stamp === ws.basketStamp ? (
+                        ) : currentQuote?.status === 'ready' && currentQuote.total_count > 0 &&
+                            (currentQuote.items_confirmed || currentQuote.source === 'network') ? (
                           <>
-                            Доступно {quote.available_count} из {quote.total_count}
-                            {quote.delivery_fee !== null && (
-                              <> · доставка {quote.delivery_fee > 0 ? rub(quote.delivery_fee) : '0 ₽'}</>
+                            Доступно {currentQuote.available_count} из {currentQuote.total_count}
+                            {currentQuote.totals_usable && currentQuote.delivery_fee != null && (
+                              <> · доставка {currentQuote.delivery_fee > 0 ? rub(currentQuote.delivery_fee) : '0 ₽'}</>
                             )}
                           </>
-                        ) : conn?.mode === 'session' ? (
-                          sum && sum > 0 ? (
-                            <>Сессия активна · корзина <MoneyWhole value={sum} /></>
-                          ) : (
-                            'Сессия активна · сбор в фоне'
-                          )
                         ) : sum && sum > 0 ? (
-                          <>Корзина на <MoneyWhole value={sum} /></>
+                          <>По расчёту <MoneyWhole value={sum} /></>
                         ) : (
-                          'Участвует в расчёте'
+                          'Состав корзины не подтверждён'
                         )}
                       </div>
                       {(bonusVal > 0 || hasPromo) && (
@@ -646,10 +642,8 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                   <h3>{authStore?.name || authStoreCode}</h3>
                   <small>
                     {ws.isDemo ? 'Демо · скидки и бонусы'
-                      : ws.connections[authStoreCode]?.connected
-                        ? ws.connections[authStoreCode]?.mode === 'manual'
-                          ? 'Вход пока не подтверждён'
-                          : 'Аккаунт подключён'
+                      : storeConnected ? 'Аккаунт подключён'
+                      : ws.connections[authStoreCode]?.connected ? 'Вход пока не подтверждён'
                         : 'Вход, скидки и бонусы'}
                   </small>
                 </div>
@@ -674,17 +668,36 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               ) : isAndroidApp ? (
                 <div className="spa-store-auth-box">
                   <p className="spa-modal-desc">
-                    Вход сохраняется на телефоне. Когда вы меняете список, приложение проверяет цены и наличие по вашему адресу и собирает корзину.
+                    {storeConnected
+                      ? 'Проверьте адрес, товары и сумму в корзине магазина. Для этого не нужно заново распределять покупки.'
+                      : 'Вход сохраняется на телефоне. Когда вы меняете список, приложение проверяет цены и наличие по вашему адресу и собирает корзину.'}
                   </p>
-                  {loginFailed && (
-                    <div className="note warn" role="alert">Не удалось открыть вход в магазин. Повторите попытку или выберите другой магазин.</div>
+                  {storeFailure && (
+                    <div className="note warn" role="alert">
+                      {storeFailure === 'open'
+                        ? 'Не удалось открыть магазин. Попробуйте ещё раз.'
+                        : 'Не удалось открыть вход в магазин. Повторите попытку или выберите другой магазин.'}
+                    </div>
+                  )}
+                  {storeConnected && (
+                    <button
+                      type="button"
+                      className="cta"
+                      onClick={() => {
+                        if (KorzinaBridge.openStore(authStoreCode)) closeStoreModal();
+                        else setStoreFailure('open');
+                      }}
+                    >
+                      Открыть магазин
+                      <Icon name="out" />
+                    </button>
                   )}
                   <button
                     type="button"
-                    className="cta"
+                    className={storeConnected ? 'bt spa-full-btn' : 'cta'}
                     onClick={() => {
                       if (KorzinaBridge.login(authStoreCode)) closeStoreModal();
-                      else setLoginFailed(true);
+                      else setStoreFailure('login');
                     }}
                   >
                     <span>

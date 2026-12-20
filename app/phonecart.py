@@ -658,6 +658,9 @@ def _plan(body: dict, shared: dict | None = None) -> dict:
     lines, service_skipped = _without_service_lines(lines)
     basket_id = _basket_id(picked)
     built = cartplan.build(store, lines, force=True)
+    if store == "dixy":
+        from app.connectors.dixy import cart_card_url
+
     rows = []
     by_sku: dict[str, dict] = {}
     for line in built.lines:
@@ -681,6 +684,8 @@ def _plan(body: dict, shared: dict | None = None) -> dict:
             # Слитую позицию телефон по касанию не правит (APK 1.27): чьи в ней штуки, видно только здесь.
             same.setdefault("product_ids", [same.get("product_id")]).append(row.get("product_id"))
             continue
+        if store == "dixy":
+            row["url"] = cart_card_url(row["sku"], row.get("url"))
         if sku_key:
             by_sku[sku_key] = row
         rows.append(row)
@@ -787,8 +792,11 @@ def _plan(body: dict, shared: dict | None = None) -> dict:
         for sku in [str(x).strip() for x in (body.get("drop") or [])[:DROP_LIMIT] if str(x).strip()]:
             sp = repo.store_product_by_sku(st.id, sku) if st else None
             item = {"sku": sku, "name": (sp or {}).get("raw_name") or ""}
-            if sp and sp.get("url"):
-                item["url"] = sp["url"]
+            url = (sp or {}).get("url")
+            if store == "dixy":
+                url = cart_card_url(sku, url)
+            if url:
+                item["url"] = url
             res["drop"].append(item)
     if not _report_basket_current(body) or not _report_order_current(body):
         raise ValueError("Корзина изменилась. Обновите данные и повторите.")
@@ -1965,6 +1973,11 @@ def _progress(body: dict) -> dict:
         "now": _text(body.get("now"), 160), "state": _text(body.get("state"), 10),
         "note": _text(body.get("note"), 400),
     }
+    confirmed = body.get("confirmed_before_pause")
+    if isinstance(confirmed, list) and fields["state"] in ("login", "address", "failed"):
+        fields["confirmed_before_pause"] = [
+            name for name in confirmed[:cartrun.LIST_LIMIT] if isinstance(name, str)
+        ]
     if "basket_stamp" in body:
         fields["basket_stamp"] = _text(body.get("basket_stamp"), 40)
     if "order_run" in body:

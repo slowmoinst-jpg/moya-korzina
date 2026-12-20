@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { ReceiptBottomSheet } from '../components/BasketSheets';
+import { deliveryLabel, productLineName } from './unifiedBasket';
 import type { StoreCartQuote, StoreConnection, Variant } from '../../src/types';
 import type { WorkspaceSnapshot } from '../types';
 import { minimumsAfterEdit, connected, confirmedCart, currentLink, orderLines, shoppingLine, storeKey, storeLink, transferWarnings } from './checkout';
@@ -108,14 +109,39 @@ test('checkout distinguishes loose weight, known packs and phone quantity limits
   assert.match(transferWarnings(part(sharedSku), pair as WorkspaceSnapshot['prices'], true)[0], /до 30 штук/);
 });
 
-test('в раскрытом расчёте итог к оплате совпадает с суммой товаров до копейки', () => {
+test('вес и объём не отрываются от единицы измерения в названии', () => {
+  assert.equal(productLineName('Рис 900 г'), 'Рис 900\u00a0г');
+  assert.equal(productLineName('Молоко 1,5 л, 2 шт.'), 'Молоко 1,5\u00a0л, 2\u00a0шт.');
+  assert.equal(productLineName('Сыр 2 года, 150г'), 'Сыр 2 года, 150г');
+});
+
+test('нулевой тариф до ответа сети не обещает бесплатную доставку', () => {
+  const estimate = { delivery: 0, deliveryKnown: true, liveVerified: false };
+  assert.equal(deliveryLabel(estimate), 'уточнить');
+  assert.equal(deliveryLabel(estimate, true), 'уточнить');
+  assert.match(deliveryLabel({ ...estimate, delivery: 149 }), /^149\s₽$/);
+  const confirmed = { ...estimate, liveVerified: true };
+  assert.match(deliveryLabel(confirmed), /^0\s₽$/);
+  assert.equal(deliveryLabel({ ...confirmed, deliveryKnown: false }), 'в итоге сети');
+  assert.equal(deliveryLabel({ ...confirmed, deliveryKnown: false }, true), 'в итоге');
+});
+
+test('расчёт и подтверждённая сумма различаются по подписи и сохраняют копейки', () => {
   const variant = { title: 'Магнит', total: 118.50, stores: [{
     store_code: 'magnit', store_name: 'Магнит', subtotal: 118.50, lines: [],
   }] } as unknown as Variant;
-  const content = renderToStaticMarkup(React.createElement(ReceiptBottomSheet, {
+  const receipt = () => renderToStaticMarkup(React.createElement(ReceiptBottomSheet, {
     open: true, variant, when: 'сейчас', address: null, hasAnyBonuses: false,
     applyBonuses: false, onClose: () => {},
   }));
-  assert.match(content, /ub-rc-total[^]*К оплате[^]*118,50/);
-  assert.doesNotMatch(content, /119/);
+  const estimate = receipt();
+  assert.match(estimate, /ub-rc-total[^]*Предварительно[^]*118,50/);
+  assert.match(estimate, /Уточните в магазине/);
+  assert.doesNotMatch(estimate, /119|К оплате|Бесплатно/);
+  variant.stores[0].network_total = 118.50;
+  variant.stores[0].live_verified = true;
+  const confirmed = receipt();
+  assert.match(confirmed, /Итог из корзины магазина/);
+  assert.match(confirmed, /ub-rc-total[^]*К оплате[^]*118,50/);
+  assert.doesNotMatch(confirmed, /119|Предварительно|Уточните в магазине/);
 });

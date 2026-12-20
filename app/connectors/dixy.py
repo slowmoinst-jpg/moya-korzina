@@ -70,6 +70,7 @@ import logging
 import re
 from datetime import datetime
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 from app import config, homeexit, pricelist
 from app.connectors.base import (
@@ -196,8 +197,41 @@ def is_product_url(url: str | None, sku: str) -> bool:
 
 
 def is_bare_url(url: str | None, sku: str) -> bool:
-    """/product/<артикул>/ — так адрес собирает поисковый движок каталога, а сайт отвечает 404."""
+    """/product/<артикул>/ — такой прежний адрес каталога отвечает 404."""
     return bool(url) and bool(re.search(rf"/product/{re.escape(str(sku))}/?$", url, re.I))
+
+
+def is_cart_card_url(url: str | None, sku: str) -> bool:
+    """Адрес конкретной карточки Дикси с тем же артикулом, что в наряде."""
+    if not url or not sku:
+        return False
+    try:
+        parsed = urlsplit(str(url))
+        if (parsed.scheme.lower() != "https" or parsed.hostname != "dixy.ru"
+                or parsed.username is not None or parsed.password is not None
+                or parsed.port not in (None, 443)):
+            return False
+    except ValueError:
+        return False
+    # Старые сохранённые адреса каталога сеть тоже использовала для карточек.
+    # Самодельный /product/<sku> сюда не входит: он отвечает 404.
+    path = unquote(parsed.path)
+    if "\\" in path or any(part in (".", "..") for part in path.split("/")):
+        return False
+    match = re.fullmatch(r"/product/[^/?#]+-([0-9a-z]{6,})/?", path, re.I)
+    if not match:
+        match = re.fullmatch(r"/catalog/(?:[^/?#]+/)+([0-9]{6,})/?", path, re.I)
+    return bool(match and match.group(1).upper() == str(sku).strip().upper())
+
+
+def cart_card_url(sku: str, saved: str | None) -> str:
+    """Сначала адрес сопоставления, затем адрес того же артикула из общего каталога."""
+    if is_cart_card_url(saved, sku):
+        return str(saved)
+    from app.catalog import store as catalog
+
+    known = catalog.product_url("dixy", str(sku).strip().upper())
+    return str(known) if is_cart_card_url(known, sku) else ""
 
 
 # Столько ждать после главной: скрипты Qrator ставят куки, витрина дорисовывается.
