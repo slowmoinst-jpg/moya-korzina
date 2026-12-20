@@ -75,6 +75,21 @@ var KZ_CARTAPI = (function () {
     return { set: set, kept: kept, drops: drops };
   }
 
+  // An external reduction could have removed our items first. An increase is
+  // always the buyer's until this run confirms an addition of its own.
+  function ownAt(input, live) {
+    live = live || {};
+    if (!input._cartBefore) input._cartBefore = Object.assign({}, live);
+    var mine = input.mine || {}, seen = input.seen || {}, result = {};
+    Object.keys(mine).forEach(function (sku) {
+      var previous = Number(seen[sku]);
+      if (!Object.prototype.hasOwnProperty.call(seen, sku) || !Number.isFinite(previous) || previous < 0) return;
+      var now = Math.max(0, Number(live[sku]) || 0);
+      result[sku] = Math.min(now, Math.max(0, (Number(mine[sku]) || 0) - Math.max(0, previous - now)));
+    });
+    return result;
+  }
+
   /** Ожидание паузы между запросами в миллисекундах. */
   function waitMs(ms) {
     return new Promise(function (resolve) {
@@ -417,6 +432,7 @@ var KZ_CARTAPI = (function () {
    * @returns {Promise<Object>}
    */
   async function run(input) {
+    delete input._cartBefore;
     var tStart = Date.now();
     var chain = input && input.chain;
     var pauseMs = Math.max(300, parseInt(input.pause_ms, 10) || 1000);
@@ -435,7 +451,7 @@ var KZ_CARTAPI = (function () {
       return out;
     }
 
-    var runners = { perekrestok: runPerekrestok, pyaterochka: runPyaterochka, dixy: runDixy, magnit: runMagnit, metro: runMetro, samokat: runSamokat, vprok: runVprok };
+    var runners = { perekrestok: runPerekrestok, pyaterochka: runPyaterochka, dixy: runDixy, magnit: runMagnit, metro: runMetro, samokat: runSamokat };
     if (!Object.prototype.hasOwnProperty.call(runners, chain)) {
       return makeFail('chain', 0, 'неизвестная сеть ' + chain);
     }
@@ -483,6 +499,7 @@ var KZ_CARTAPI = (function () {
     // пока метка свежа, — сеть, которая не пускает, лишними запросами не дёргаем.
     if (input.peek && !res.ok) w.__kzPeekFailAt = Date.now();
     res.requests = stats.requests;
+    if (input._cartBefore) res.before = input._cartBefore;
     res.paced_ms = Math.round(stats.paced);
     return res;
   }
@@ -551,7 +568,7 @@ var KZ_CARTAPI = (function () {
       }
     }
 
-    var plan = ops(lastCart, opsLines, input.mine, input.want, input.drop);
+    var plan = ops(lastCart, opsLines, ownAt(input, lastCart), input.want, input.drop);
 
     // Kept позиции
     for (var ki = 0; ki < plan.kept.length; ki++) {
@@ -740,7 +757,7 @@ var KZ_CARTAPI = (function () {
   // Приложение обновляет эту память раз в 40 с, пока человек на экране корзины (peek в MainActivity).
   var PYAT_CART = 'kz.5ka.cart';
   var PYAT_CART_MS = 60 * 1000;
-  // Адрес корзины сети дальше этого от адреса человека в приложении — другое место (как у Самоката).
+  // Адрес корзины сети дальше этого от адреса человека в приложении — другое место.
   var PYAT_NEAR_M = 5000;
 
   function pyatPoint(a) {
@@ -1259,7 +1276,7 @@ var KZ_CARTAPI = (function () {
       }
     }
 
-    var plan = ops(lastCart, opsLines, input.mine, input.want, input.drop);
+    var plan = ops(lastCart, opsLines, ownAt(input, lastCart), input.want, input.drop);
     // Свериться с сетью можно только по ответу записи: писать нечего — читаем, как раньше. Одни давние отказы
     // пишем по памяти без чтения: их новый 400 («Нельзя добавить товар») память не опровергает, а чтение перед ним —
     // секунда-две правки (эмулятор, 15.11.2026: тронутый батон, которого Пятёрочка не берёт, — 6,3 и 7,2 с вместо
@@ -1421,7 +1438,7 @@ var KZ_CARTAPI = (function () {
     if (memo && !fresh && !hot && !same) return reread();
     if (memo && fresh) {
       // По памяти позиция «лежит», а в ответе записи её нет или её меньше: читаем и докладываем.
-      var miss = ops(lastCart, opsLines, input.mine, input.want, false).set;
+      var miss = ops(lastCart, opsLines, ownAt(input, lastCart), input.want, false).set;
       for (var mi = 0; mi < miss.length; mi++) {
         if (!linesRes[miss[mi].sku]) return reread();
       }
@@ -1699,7 +1716,7 @@ var KZ_CARTAPI = (function () {
       } catch (e) {}
     }
 
-    var plan = ops(lastCart, opsLines, input.mine, input.want, input.drop);
+    var plan = ops(lastCart, opsLines, ownAt(input, lastCart), input.want, input.drop);
     // По памяти писать нечего — и сверить её не с чем: читаем, как раньше.
     if (memo && !plan.set.length && !plan.drops.length) return reread();
     // Что эта сборка сама пробовала положить или снять: отказ сети по такой позиции — не расхождение с памятью.
@@ -1934,10 +1951,32 @@ var KZ_CARTAPI = (function () {
       // Шли по памяти. Чтение после записи не вышло — итог неизвестен; вышло, а по нему осталась работа,
       // за которую эта сборка не бралась, — память разошлась с сетью. В обоих случаях заново, с чтением.
       if (!seen) return reread();
-      var left = ops(lastCart, opsLines, input.mine, input.want, input.drop);
+      var left = ops(lastCart, opsLines, ownAt(input, lastCart), input.want, input.drop);
       var rest = left.set.concat(left.drops);
       for (var li = 0; li < rest.length; li++) {
         if (!tried[rest[li].sku]) return reread();
+      }
+    }
+    // Успех update/remove означает только приём запроса. Для отчёта нужна сама
+    // корзина после записи, иначе нельзя ни обещать сборку, ни повторять add.
+    if (!seen && (plan.set.length || plan.drops.length)) {
+      try { delete localStorage[DIXY_CART]; } catch (e) { }
+      return makeFail('verify', finRes.status, 'Дикси не подтвердил состав корзины. Проверьте её в магазине.', lastCart);
+    }
+    for (var drop of plan.drops) {
+      if ((lastCart[drop.sku] || 0) !== drop.to) {
+        try { delete localStorage[DIXY_CART]; } catch (e) { }
+        return makeFail('verify', finRes.status, 'Дикси не подтвердил изменение количества. Проверьте корзину в магазине.', lastCart);
+      }
+    }
+    for (var wantedLine of opsLines) {
+      var result = linesRes[wantedLine.sku];
+      if (!result || !result.ok) continue;
+      result.q = lastCart[wantedLine.sku] || 0;
+      var expected = Number(wantedLine.target == null ? 1 : wantedLine.target);
+      if (result.q !== expected) {
+        result.ok = false;
+        result.why = 'В корзине ' + result.q + ' шт., нужно ' + expected;
       }
     }
     if (seen) {
@@ -2135,7 +2174,7 @@ var KZ_CARTAPI = (function () {
       if (!/^\d+$/.test(s) || parsed.frac[s]) linesRes[s] = { retry: true };
       else opsLines.push(linesIn[i]);
     }
-    var plan = ops(lastCart, opsLines, input.mine, input.want, input.drop);
+    var plan = ops(lastCart, opsLines, ownAt(input, lastCart), input.want, input.drop);
     for (var ki = 0; ki < plan.kept.length; ki++) {
       var kSku = plan.kept[ki];
       linesRes[kSku] = { ok: true, how: 'kept', put: 0, q: lastCart[kSku] || 0, price: 0, gone: false, retry: false, why: '', calls: [] };
@@ -2375,7 +2414,7 @@ var KZ_CARTAPI = (function () {
       if (!/^\d+$/.test(s) || parsed.frac[s]) linesRes[s] = { retry: true };
       else opsLines.push(linesIn[i]);
     }
-    var plan = ops(lastCart, opsLines, input.mine, input.want, input.drop);
+    var plan = ops(lastCart, opsLines, ownAt(input, lastCart), input.want, input.drop);
     for (var ki = 0; ki < plan.kept.length; ki++) {
       var kSku = plan.kept[ki];
       linesRes[kSku] = { ok: !gone[kSku], how: 'kept', put: 0, q: lastCart[kSku] || 0, price: prices[kSku] || 0, gone: !!gone[kSku], retry: false,
@@ -2513,8 +2552,8 @@ var KZ_CARTAPI = (function () {
   var SAMOKAT_SHOWCASE = 'kz.samokat.showcase';
   var SAMOKAT_SHOWCASE_MS = 3600 * 1000;
   var SAMOKAT_SESSION_MS = 5 * 60 * 1000;
-  // Адрес профиля дальше этого от адреса человека в приложении — уже другое место (как у магазинов Магнита).
-  var SAMOKAT_NEAR_M = 5000;
+  // Допускаем погрешность координат дома. Адрес из соседнего района нельзя выбирать автоматически.
+  var SAMOKAT_NEAR_M = 200;
 
   /** Адрес, который человек выбрал в Самокате: кука SELECTED_ADDRESS_KEY — JSON сайта с lat и lon. */
   function samokatAddress() {
@@ -2714,7 +2753,7 @@ var KZ_CARTAPI = (function () {
     var parsed = samokatParse(cRes.json);
     var before = samokatLive(parsed);
     var live = before;
-    var plan = ops(live, linesIn, input.mine, input.want, input.drop);
+    var plan = ops(live, linesIn, ownAt(input, live), input.want, input.drop);
     var firstPlan = plan;
 
     var uuids = w.__kzSamokatSlugs = w.__kzSamokatSlugs || {};
@@ -2808,7 +2847,7 @@ var KZ_CARTAPI = (function () {
       if (cRes.status !== 200 || !cRes.json || !cRes.json.cart) return wall(cRes, 'корзина не читается', live);
       parsed = samokatParse(cRes.json);
       live = samokatLive(parsed);
-      plan = ops(live, linesIn, input.mine, input.want, input.drop);
+      plan = ops(live, linesIn, ownAt(input, live), input.want, input.drop);
       before = live;        // что человек успел положить сам, нам не засчитывается
       firstPlan = plan;
     }
@@ -2848,158 +2887,9 @@ var KZ_CARTAPI = (function () {
     return { ok: true, ms: Date.now() - tStart, lines: linesRes, cart: live, dropped: dropped, total: parsed.total, meta: parsed.meta || {}, tpl: false };
   }
 
-  // --- Впрок (vprok.ru), 1.62. Протокол снят в окне приложения на эмуляторе 16.11.2026.
-  // Чтение: GET /web/api/v1/checkout/dropDownV2 (positions[]: count, price — за штуку, isNotAvailable, isFractional,
-  // product.id; у пустой корзины positions нет). Запись: PUT /web/api/v1/checkout/positionV2 с телом
-  // {items: [{productId, count, isPackage: false}], lastMileTypeId}: count — число целиком, 0 убирает, позиции идут
-  // пачкой; ответ — вся корзина (items[]: productId, count, price, isInStock, isFractional). Заголовки как у сайта:
-  // X-XSRF-TOKEN из куки XSRF-TOKEN (живёт около 18 минут), x-api-context-*; доставка — кука deliveryTypeId.
-  // 429 со страницей «Слишком много запросов из вашей сети» сайт отвечает на запись с неизвестным ему артикулом
-  // (замер 16.11.2026: две такие записи — 429, а чтение и допустимые записи сразу после них — 200, по четыре записи
-  // за восемь секунд идут без отказов). На чтении 429 — стена защиты: адаптер отдаёт её приложению (stage wall).
-  // Итог корзины с доставкой в ответах не лежит: total не отдаём (сервер возьмёт цены позиций).
-  var VPROK_READ = '/web/api/v1/checkout/dropDownV2';
-  var VPROK_WRITE = '/web/api/v1/checkout/positionV2';
-  var VPROK_CART_MS = 60 * 1000;
-
-  /** Корзина Впрока из ответа чтения или записи: {cart, frac, prices, gone}. Не корзина (страница защиты) — null. */
-  function vprokParse(json) {
-    if (!json || typeof json !== 'object' || typeof json.totalRub !== 'number') return null;
-    var rows = Array.isArray(json.positions) ? json.positions : (Array.isArray(json.items) ? json.items : []);
-    var cart = {};
-    var frac = {};
-    var prices = {};
-    var gone = {};
-    for (var i = 0; i < rows.length; i++) {
-      var p = rows[i];
-      if (!p) continue;
-      var id = p.productId != null ? p.productId : (p.product && p.product.id);
-      if (id == null) continue;
-      var sku = String(id);
-      var q = parseFloat(p.count) || 0;
-      if (p.isFractional === true || q !== Math.round(q)) frac[sku] = true;
-      cart[sku] = (cart[sku] || 0) + (q > 0 ? Math.max(1, Math.round(q)) : 0);
-      if (typeof p.price === 'number' && p.price > 0) prices[sku] = p.price;
-      if (p.isNotAvailable === true || p.isInStock === false) gone[sku] = true;
-    }
-    var out = { cart: cart, frac: frac, prices: prices, gone: gone };
-    if (json.options && typeof json.options.minSum === 'number' && json.options.minSum > 0) {
-      out.meta = { min_order: json.options.minSum };
-    }
-    return out;
-  }
-
-  async function runVprok(input, linesIn, pauseMs, burst, tStart, makeFail) {
-    var w = typeof window !== 'undefined' ? window : {};
-    var delivery = parseInt(getCookie('deliveryTypeId'), 10) || 8;
-    function headers(hasBody) {
-      var h = {
-        'Accept': 'application/json, text/plain, */*',
-        'x-api-context-bff-request': 'true',
-        'x-api-context-delivery-type-id': String(delivery),
-        'x-api-context-is-cart': 'false'
-      };
-      var xsrf = getCookie('XSRF-TOKEN');
-      if (xsrf) {
-        try { h['X-XSRF-TOKEN'] = decodeURIComponent(xsrf); } catch (e) {}
-      }
-      if (hasBody) h['Content-Type'] = 'application/json';
-      return h;
-    }
-    function failOf(res, what, cart) {
-      if (!res.status) return makeFail('net', 0, 'Впрок: обрыв сети', cart);
-      if (res.status === 429) return makeFail('wall', 429, 'Впрок: защита сети просит подождать (429)', cart);
-      if (res.status === 401 || res.status === 403) return makeFail('auth', res.status, 'Впрок: нет входа на сайте сети (' + res.status + ')', cart);
-      return makeFail(what, res.status, 'Впрок: ' + (res.status === 200 ? 'ответ не корзина'
-        : res.json ? errText(res) : 'сеть ответила ' + res.status), cart);
-    }
-
-    // Правка по касанию не читает корзину, которую мы видели меньше минуты назад и не раньше since: ответ записи —
-    // вся корзина, по нему память и обновляется (как у Дикси и Пятёрочки). Память берём и стираем: оборванная
-    // сборка её не оставит.
-    var memo = w.__kzVprokCart;
-    w.__kzVprokCart = null;
-    var cur = null;
-    if (input.touch && memo && memo.parsed && memo.at >= (input.since || 0) && Math.abs(Date.now() - memo.at) < VPROK_CART_MS) {
-      cur = memo.parsed;
-    }
-    if (!cur) {
-      await pace(pauseMs, burst);
-      var readRes = await httpReq('GET', VPROK_READ, headers(false));
-      cur = readRes.status === 200 ? vprokParse(readRes.json) : null;
-      if (!cur) return failOf(readRes, 'read');
-    }
-
-    var linesRes = {};
-    var opsLines = [];
-    for (var i = 0; i < linesIn.length; i++) {
-      var s = String(linesIn[i].sku || '');
-      // Не артикул или товар на вес — числом упаковок его не поставить: касания.
-      if (!/^\d+$/.test(s) || cur.frac[s]) linesRes[s] = { retry: true };
-      else opsLines.push(linesIn[i]);
-    }
-    var plan = ops(cur.cart, opsLines, input.mine, input.want, input.drop);
-    for (var ki = 0; ki < plan.kept.length; ki++) {
-      var kSku = plan.kept[ki];
-      linesRes[kSku] = { ok: !cur.gone[kSku], how: 'kept', put: 0, q: cur.cart[kSku] || 0, price: cur.prices[kSku] || 0, gone: !!cur.gone[kSku],
-                         retry: false, why: cur.gone[kSku] ? 'нет в наличии у сети' : '', calls: [] };
-    }
-
-    // Позиции и своё лишнее (до нуля тоже) — одним запросом: сайт так и пишет, число ставится.
-    var inSet = {};
-    for (var si = 0; si < plan.set.length; si++) inSet[plan.set[si].sku] = true;
-    var drops = plan.drops.filter(function (d) { return !inSet[d.sku] && !(cur.frac[d.sku] && d.to > 0); });
-    var writeOps = plan.set.concat(drops);
-    var calls = [];
-    var refused = {};
-    // Сайт отвечает 429 на запись, в которой есть товар, которого он не знает, и не пишет в ней ничего (замер
-    // 16.11.2026; допустимые записи шли по четыре за восемь секунд без отказов — к частоте это не относится).
-    // Такую запись пишем по одной позиции: негодная не мешает остальным и получает свой отказ.
-    async function write(opList) {
-      await pace(pauseMs, burst);
-      var res = await httpReq('PUT', VPROK_WRITE, headers(true), JSON.stringify({
-        items: opList.map(function (op) { return { productId: Number(op.sku), count: op.to, isPackage: false }; }),
-        lastMileTypeId: delivery
-      }));
-      calls.push(formatCall('PUT', VPROK_WRITE, res));
-      var next = res.status === 200 ? vprokParse(res.json) : null;
-      if (next) {
-        cur = next;
-        return null;
-      }
-      if (res.status !== 429) return failOf(res, 'write', cur.cart);
-      if (opList.length === 1) {
-        refused[opList[0].sku] = 'Впрок не принял товар (429)';
-        return null;
-      }
-      for (var wi = 0; wi < opList.length; wi++) {
-        var bad = await write([opList[wi]]);
-        if (bad) return bad;
-      }
-      return null;
-    }
-    var writeFail = writeOps.length ? await write(writeOps) : null;
-    if (writeFail) return writeFail;
-    for (var oi = 0; oi < plan.set.length; oi++) {
-      var op = plan.set[oi];
-      var q = cur.cart[op.sku] || 0;
-      var landed = q >= op.to && !cur.gone[op.sku] && !refused[op.sku];
-      linesRes[op.sku] = {
-        ok: landed, how: 'request', put: Math.max(0, q - op.from), q: q, price: cur.prices[op.sku] || 0, gone: !!cur.gone[op.sku], retry: false,
-        why: landed ? '' : (refused[op.sku] || (cur.gone[op.sku] ? 'нет в наличии у сети' : q > op.from ? 'сеть положила ' + q + ' из ' + op.to : 'сеть не положила')),
-        calls: calls
-      };
-    }
-    var dropped = 0;
-    for (var dj = 0; dj < drops.length; dj++) {
-      dropped += Math.max(0, drops[dj].from - Math.max(drops[dj].to, cur.cart[drops[dj].sku] || 0));
-    }
-    w.__kzVprokCart = { at: Date.now(), parsed: cur };
-    return { ok: true, ms: Date.now() - tStart, lines: linesRes, cart: cur.cart, dropped: dropped, total: null, meta: cur.meta || {}, tpl: false };
-  }
-
   return {
     ops: ops,
+    ownAt: ownAt,
     run: run,
     pyatLocalPlace: pyatLocalPlace,
     parse: {
@@ -3009,8 +2899,7 @@ var KZ_CARTAPI = (function () {
       magnit: magnitParse,
       magnitPreview: magnitPreview,
       metro: metroParse,
-      samokat: samokatParse,
-      vprok: vprokParse
+      samokat: samokatParse
     }
   };
 })();

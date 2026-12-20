@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from app import cartrun, db, freshness, location
 from app.catalog import store
 from app.catalog.model import placeholder_sku
+from app.web.search_price import search_price
 
 
 def _words(text: str) -> str:
@@ -29,7 +30,8 @@ def _observations(codes, cutoff, sku=None):
                 continue
             rows = catalog.execute(
                 "SELECT cp.chain, cp.sku, cp.name AS raw_name, cp.photo_digest AS image, i.name, i.id AS mid,"
-                " i.brand, i.weight_g, i.unit, i.category, o.price, o.in_stock, o.seen_at AS fetched_at"
+                " i.brand, i.weight_g, i.unit, i.category, cp.unit AS shop_unit, cp.weight_g AS shop_weight_g,"
+                " o.price, NULL AS price_per_kg, o.in_stock, o.seen_at AS fetched_at"
                 " FROM chain_prices o JOIN chain_products cp ON cp.chain=o.chain AND cp.sku=o.sku"
                 " JOIN catalog_items i ON i.id=cp.item_id"
                 " WHERE o.chain=? AND o.point=? AND cp.active=1 AND o.seen_at>=?"
@@ -38,7 +40,8 @@ def _observations(codes, cutoff, sku=None):
     # Снимок точки приоритетнее общего (point_key IS NULL), как в freshness.price_for и _bulk_latest_prices.
     rows = db.query(
         "SELECT s.code AS chain, sp.sku, sp.raw_name, p.name, p.id AS pid, p.master_id AS mid,"
-        " p.brand, p.weight_g, p.unit, p.category, v.price, v.in_stock, v.fetched_at, v.source"
+        " p.brand, p.weight_g, p.unit, p.category, sp.unit AS shop_unit, sp.weight_g AS shop_weight_g,"
+        " v.price, v.price_per_kg, v.in_stock, v.fetched_at, v.source"
         " FROM store_prices v JOIN store_products sp ON sp.id=v.store_product_id"
         " JOIN stores s ON s.id=sp.store_id JOIN product_mapping m ON m.store_product_id=sp.id"
         " JOIN products p ON p.id=m.product_id"
@@ -67,7 +70,8 @@ def _observations(codes, cutoff, sku=None):
         s_marks = ",".join("?" for _ in stale_codes)
         stale_rows = db.query(
             "SELECT s.code AS chain, sp.sku, sp.raw_name, p.name, p.id AS pid, p.master_id AS mid,"
-            " p.brand, p.weight_g, p.unit, p.category, v.price, v.in_stock, v.fetched_at, v.source"
+            " p.brand, p.weight_g, p.unit, p.category, sp.unit AS shop_unit, sp.weight_g AS shop_weight_g,"
+            " v.price, v.price_per_kg, v.in_stock, v.fetched_at, v.source"
             " FROM store_prices v JOIN store_products sp ON sp.id=v.store_product_id"
             " JOIN stores s ON s.id=sp.store_id JOIN product_mapping m ON m.store_product_id=sp.id"
             " JOIN products p ON p.id=m.product_id"
@@ -181,7 +185,12 @@ def search(query, codes, unit, exclude, bought_ids, bought_masters, *, sku=None,
         is_stale = bool(r.get("stale"))
         if observed_stores is not None and not is_stale:
             observed_stores.add(code)
-        if not r["in_stock"] or not r["price"] or r["price"] <= 0 or placeholder_sku(r["sku"], code):
+        raw_unit = str(r.get("shop_unit") or "").strip().lower()
+        shop_unit = ("kg" if raw_unit in ("kg", "кг") else "pcs") if raw_unit else None
+        snap = dict(price=r["price"], price_per_kg=r.get("price_per_kg"),
+                    unit=shop_unit, weight_g=r.get("shop_weight_g"))
+        amount = search_price(snap)
+        if not r["in_stock"] or amount is None or placeholder_sku(r["sku"], code):
             continue
         mid = r["mid"]
         if mid in aliases:
@@ -203,14 +212,15 @@ def search(query, codes, unit, exclude, bought_ids, bought_masters, *, sku=None,
         if not row["product"]["photo"] and r.get("image"):
             row["product"]["photo"] = r["image"]
         offers = row["prices"]
-        if code not in offers or r["price"] < offers[code]["price"]:
+        if code not in offers or amount < search_price(offers[code]):
             offers[code] = dict(store_code=code, sku=r["sku"], raw_name=r["raw_name"], price=r["price"],
-                                unit=product_unit, weight_g=r["weight_g"], price_per_kg=None,
+                                unit=shop_unit, weight_g=r.get("shop_weight_g"),
+                                price_per_kg=r.get("price_per_kg"),
                                 in_stock=True, fetched_at=r["fetched_at"], source="live")
 
     def _sort_key(row):
         prod = row["product"]
-        min_price = min(p["price"] for p in row["prices"].values())
+        min_price = min(search_price(p) for p in row["prices"].values())
         cand_brand = _norm_brand(prod.get("brand"))
         cat_key = target_cat or (prod.get("category") or "").casefold().replace("ё", "е").strip()
         if prod["previouslyBought"]:
@@ -267,10 +277,10 @@ def materialize(row, code):
                      " VALUES(?,?,1,'master',?,CURRENT_TIMESTAMP) ON CONFLICT(product_id,store_product_id) DO UPDATE SET confirmed=1",
                      (pid, spid, offer["raw_name"]))
         if not conn.execute("SELECT 1 FROM store_prices WHERE store_product_id=? AND fetched_at=?"
-                            " AND price=? AND in_stock=1 AND (point_key IS ? OR source='cart')",
-                            (spid, offer["fetched_at"], offer["price"], point)).fetchone():
-            conn.execute("INSERT INTO store_prices(store_product_id,price,in_stock,fetched_at,source,point_key)"
-                         " VALUES(?,?,1,?,'live',?)", (spid, offer["price"], offer["fetched_at"], point))
+                            " AND price=? AND price_per_kg IS ? AND in_stock=1 AND (point_key IS ? OR source='cart')",
+                            (spid, offer["fetched_at"], offer["price"], offer["price_per_kg"], point)).fetchone():
+            conn.execute("INSERT INTO store_prices(store_product_id,price,price_per_kg,in_stock,fetched_at,source,point_key)"
+                         " VALUES(?,?,?,1,?,'live',?)", (spid, offer["price"], offer["price_per_kg"], offer["fetched_at"], point))
         conn.commit()
     product["id"] = pid
     return True

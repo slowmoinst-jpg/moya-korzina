@@ -7,7 +7,8 @@ import {
   wholeText,
 } from '../../src/shared/format';
 import { purchasedProducts } from '../../src/shared/searchRank';
-import type { Variant } from '../../src/types';
+import { searchPrice } from '../../src/shared/searchPrice';
+import type { StoreProductPrice, Variant } from '../../src/types';
 import { usablePrice, type BasketItemView } from '../engine';
 import type {
   HabitItem,
@@ -15,6 +16,7 @@ import type {
   WorkspaceSnapshot,
 } from '../types';
 import { pluralGoods } from '../utils/unifiedBasket';
+import { linePrice } from '../utils/linePrice';
 import { Icon, MoneyExact, MoneyWhole, ProductPic } from './Icons';
 import { SearchPic } from './SearchPic';
 
@@ -98,10 +100,10 @@ export const SearchOverlaySheet: React.FC<SearchOverlaySheetProps> = ({
       : connectedStoreCodes.length > 0
         ? connectedStoreCodes
         : null;
-    const matchAllowed = (prices: Record<string, { in_stock: boolean; price: number }>) =>
+    const matchAllowed = (prices: Record<string, StoreProductPrice>) =>
       allowedCodes
-        ? allowedCodes.some((code) => Boolean(prices[code]?.in_stock && prices[code].price > 0))
-        : Object.values(prices).some((p) => p.in_stock && p.price > 0);
+        ? allowedCodes.some((code) => Boolean(prices[code]?.in_stock && searchPrice(prices[code])))
+        : Object.values(prices).some((p) => p.in_stock && searchPrice(p));
 
     // First include habits not yet in basket
     for (const h of habits) {
@@ -115,7 +117,7 @@ export const SearchOverlaySheet: React.FC<SearchOverlaySheetProps> = ({
         product: prod,
         prices,
         chainsCount: Object.values(prices).filter(
-          (p) => p.in_stock && p.price > 0 && (!allowedCodes || allowedCodes.includes(p.store_code))
+          (p) => p.in_stock && searchPrice(p) && (!allowedCodes || allowedCodes.includes(p.store_code))
         ).length,
         small: h.why,
       });
@@ -133,7 +135,7 @@ export const SearchOverlaySheet: React.FC<SearchOverlaySheetProps> = ({
           product: prod,
           prices,
           chainsCount: Object.values(prices).filter(
-            (p) => p.in_stock && p.price > 0 && (!allowedCodes || allowedCodes.includes(p.store_code))
+            (p) => p.in_stock && searchPrice(p) && (!allowedCodes || allowedCodes.includes(p.store_code))
           ).length,
           small: prod.weight_g ? `${Math.round(prod.weight_g)} г` : prod.unit === 'kg' ? 'на вес' : 'шт',
         });
@@ -241,16 +243,18 @@ export const SearchOverlaySheet: React.FC<SearchOverlaySheetProps> = ({
                   .filter(
                     (p) =>
                       p.in_stock && usablePrice(ws, p) &&
-                      p.price > 0 &&
+                      searchPrice(p) &&
                       (!replacing || scopeStoreCodes.includes(p.store_code))
                   )
-                  .sort((a, b) => a.price - b.price);
+                  .sort((a, b) => (linePrice(res.product, 1, a, a.store_code)?.value ?? searchPrice(a)!.value) -
+                    (linePrice(res.product, 1, b, b.store_code)?.value ?? searchPrice(b)!.value));
                 const preferredStoreOffer =
                   !replacing && targetStoreCode && res.prices[targetStoreCode]?.in_stock &&
-                    usablePrice(ws, res.prices[targetStoreCode]) && res.prices[targetStoreCode].price > 0
+                    usablePrice(ws, res.prices[targetStoreCode]) && searchPrice(res.prices[targetStoreCode])
                     ? res.prices[targetStoreCode]
                     : undefined;
                 const bestOffer = preferredStoreOffer || offers[0];
+                const bestPrice = searchPrice(bestOffer);
                 const trustTag =
                   res.trustLabel ||
                   (res.product.previouslyBought || boughtIds.has(res.product.id)
@@ -266,13 +270,14 @@ export const SearchOverlaySheet: React.FC<SearchOverlaySheetProps> = ({
                         {res.product.title || res.product.name}
                       </div>
                       <div className="ub-search-res-sub">
-                        {bestOffer && (
+                        {bestPrice && (
                           <span className="ub-row-price num">
                             {!replacing && !preferredStoreOffer && offers.length > 1 ? 'от ' : ''}
-                            <MoneyWhole value={bestOffer.price} />
+                            <MoneyWhole value={bestPrice.value} />{bestPrice.perKg ? ' /кг' :
+                              res.product.unit === 'kg' && bestOffer?.weight_g ? ` /уп. ${num(bestOffer.weight_g)} г` : ''}
                           </span>
                         )}
-                        {!bestOffer && <span className="ub-price-unknown">Нет цены</span>}
+                        {!bestPrice && <span className="ub-price-unknown">Нет цены</span>}
                         {trustTag && !!res.product.weight_g && <span>{num(res.product.weight_g)} г</span>}
                         {trustTag && <span className="ub-trust-tag">{trustTag}</span>}
                         {!trustTag && res.small && <span>{res.small}</span>}
@@ -337,11 +342,13 @@ export const SearchOverlaySheet: React.FC<SearchOverlaySheetProps> = ({
                   </div>
                   {quickSuggestions.map((res) => {
                     const offer =
-                      (targetStoreCode && res.prices[targetStoreCode]?.in_stock
+                      (targetStoreCode && res.prices[targetStoreCode]?.in_stock && searchPrice(res.prices[targetStoreCode])
                         ? res.prices[targetStoreCode]
                         : Object.values(res.prices)
-                            .filter((p) => p.in_stock && p.price > 0)
-                            .sort((a, b) => a.price - b.price)[0]) || null;
+                            .filter((p) => p.in_stock && searchPrice(p))
+                            .sort((a, b) => (linePrice(res.product, 1, a, a.store_code)?.value ?? searchPrice(a)!.value) -
+                              (linePrice(res.product, 1, b, b.store_code)?.value ?? searchPrice(b)!.value))[0]) || null;
+                    const shownPrice = searchPrice(offer);
                     return (
                       <button
                         key={res.product.id}
@@ -363,9 +370,10 @@ export const SearchOverlaySheet: React.FC<SearchOverlaySheetProps> = ({
                             {res.product.title || res.product.name}
                           </div>
                           <div className="ub-search-res-sub">
-                            {offer && (
+                            {shownPrice && (
                               <span className="ub-row-price num">
-                                <MoneyWhole value={offer.price} />
+                                <MoneyWhole value={shownPrice.value} />{shownPrice.perKg ? ' /кг' :
+                                  res.product.unit === 'kg' && offer?.weight_g ? ` /уп. ${num(offer.weight_g)} г` : ''}
                               </span>
                             )}
                             {res.small && <span>{res.small}</span>}
@@ -539,7 +547,7 @@ export const ReceiptBottomSheet: React.FC<ReceiptBottomSheetProps> = ({
           <div className="ub-rc-total">
             <span>{totalCashback > 0 ? 'С учётом кэшбэка' : 'К оплате'}</span>
             <span className="num">
-              <MoneyWhole value={variant.total} big />
+              <MoneyExact value={variant.total} />
             </span>
           </div>
         </div>

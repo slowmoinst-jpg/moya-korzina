@@ -40,7 +40,7 @@ import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 
-from app import api, config, pricewatch
+from app import api, chains as chain_rules, config, pricewatch
 from app.catalog import refresh, store
 from app import places
 from app.catalog.crawlers import make
@@ -195,7 +195,7 @@ def chain_budget_min() -> float | None:
 def chains() -> list[str]:
     configured = config.get("catalog.chains")
     if isinstance(configured, list) and configured:
-        return [str(c) for c in configured]
+        return [str(c) for c in configured if chain_rules.is_active(str(c))]
     # METRO и Перекрёсток добавлены 19.09.2026, Fix Price — 20.09.2026. METRO —
     # полноценный источник: цена по точке, остаток числом и штрихкоды одним ответом.
     # Fix Price отдаёт цены и наличие, но только нашему браузеру. Перекрёсток —
@@ -203,10 +203,10 @@ def chains() -> list[str]:
     # он затем, чтобы опознавать строки его чеков.
     #
     # Порядок значим: обход последовательный и обрывается выкладкой, поэтому сети с
-    # ценами идут первыми. Проверено 20.09.2026 — vprok и monetka стояли в хвосте и
-    # не собрались ни разу.
-    return ["magnit", "metro", "fixprice", "vkusvill", "lenta", "dixy",
-            "perekrestok", "vprok", "monetka", "pyaterochka", "samokat"]
+    # ценами идут первыми.
+    defaults = ["magnit", "metro", "fixprice", "vkusvill", "lenta", "dixy",
+                "perekrestok", "monetka", "pyaterochka", "samokat"]
+    return [code for code in defaults if chain_rules.is_active(code)]
 
 
 def lanes() -> int:
@@ -276,6 +276,8 @@ def _prepare(code: str) -> tuple[str, object] | None:
     поехали бы цены чужого города. Подготовка (импорты, адреса, сборщик) — короткая и
     делается до старта полос; в потоках остаётся только сам обход, где импортов нет.
     """
+    if not chain_rules.is_active(code):
+        return None
     spots = places.points(code)
     if code in places.BY_POINT and not spots:
         log.info("%s: точек по адресам рабочих мест нет — иду по запасной из config", code)

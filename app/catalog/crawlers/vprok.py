@@ -63,6 +63,10 @@ class VprokCrawler(Crawler):
         self.cap = int(config.get("catalog.vprok.max_products") or 0)
 
     def crawl(self, progress: Progress | None = None) -> Iterator[ChainProduct]:
+        from app import chains
+
+        if not chains.is_active(self.code):
+            return
         say = progress or (lambda msg: None)
         say("карта сайта: беру только части с товарами")
         seen: set[str] = set()

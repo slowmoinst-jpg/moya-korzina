@@ -260,6 +260,7 @@ def build_index(conn: sqlite3.Connection) -> Index:
         dict(r)
         for r in conn.execute(
             "SELECT * FROM chain_products WHERE chain IN ('pyaterochka', 'perekrestok')"
+            + store.active_chain_sql("chain")
         ).fetchall()
     ]
     rows_by = {(r["chain"], str(r["sku"])): r for r in raw_rows}
@@ -280,7 +281,9 @@ def build_index(conn: sqlite3.Connection) -> Index:
     word_freq = collections.Counter(w for r in rows for w in r.words)
     brand_vocab = set()
     for (b,) in conn.execute(
-        "SELECT DISTINCT brand FROM catalog_items WHERE brand IS NOT NULL AND brand != ''"
+        "SELECT DISTINCT i.brand FROM catalog_items i WHERE i.brand IS NOT NULL AND i.brand != ''"
+        " AND EXISTS (SELECT 1 FROM chain_products p WHERE p.item_id=i.id AND p.active=1"
+        + store.active_chain_sql("p.chain") + ")"
     ):
         for w in M.fold_words(re.findall(r"[a-zа-яё0-9]+", re.sub(r"['’`]", "", b.lower()))):
             w = J(w)
@@ -512,7 +515,10 @@ def _brand_items(conn: sqlite3.Connection, brands: set[str]) -> dict[str, list[i
     for b in brands:
         heads[b[:3]].append(b)
     out: dict[str, list[int]] = collections.defaultdict(list)
-    for item_id, fnorm in conn.execute("SELECT id, fnorm FROM catalog_items WHERE fnorm IS NOT NULL"):
+    for item_id, fnorm in conn.execute(
+            "SELECT i.id, i.fnorm FROM catalog_items i WHERE i.fnorm IS NOT NULL"
+            " AND EXISTS (SELECT 1 FROM chain_products p WHERE p.item_id=i.id AND p.active=1"
+            + store.active_chain_sql("p.chain") + ")"):
         for w in {J(w) for w in fnorm.split()}:
             for b in heads.get(w[:3], ()):
                 if brand_eq(b, w) or _near(b, w):
@@ -565,7 +571,10 @@ def fill_chains(products: list[Product], vocab: set[str], conn: sqlite3.Connecti
     не трогаются. Своя прежняя связь снимается, когда её строка ушла с витрины или перестала
     сходиться: мёртвый артикул в наряд не идёт.
     """
-    shops = {s.code: s for s in repo.list_stores() if s.code not in X5}
+    from app import chains
+
+    shops = {s.code: s for s in repo.list_stores()
+             if s.code not in X5 and chains.is_active(s.code)}
     out: dict = {"chains": collections.Counter(), "picks": [], "gone": 0}
     evs = {p.id: _evidence(p, vocab) for p in products}
     brands = set().union(*(pbrand for _, pbrand, _ in evs.values())) if evs else set()

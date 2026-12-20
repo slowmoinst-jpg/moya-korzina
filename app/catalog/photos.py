@@ -225,6 +225,10 @@ def _running_crawls() -> set[str]:
 
 
 def _batch(chain, limit=20, *, cdn_only: bool = False):
+    from app import chains
+
+    if not chains.is_active(chain):
+        return 300
     extra = " AND COALESCE(image,'')!=''" if cdn_only else ""
     try:
         with store.connect() as db:
@@ -264,9 +268,10 @@ def _batch(chain, limit=20, *, cdn_only: bool = False):
 
 
 def _serve():
+    from app import chains as chain_rules
     from app.catalog.worker import one_crawler
 
-    chains = deque(HOSTS)
+    chains = deque(chain for chain in HOSTS if chain_rules.is_active(chain))
     resume = {}
     directory().mkdir(parents=True, exist_ok=True)
     with ThreadPoolExecutor(max_workers=3, thread_name_prefix="catalog-photo") as pool:

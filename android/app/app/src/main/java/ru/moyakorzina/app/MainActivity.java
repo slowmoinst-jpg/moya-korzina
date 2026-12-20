@@ -70,6 +70,7 @@ import java.util.Set;
 import java.util.TimeZone;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.regex.Matcher;
@@ -270,6 +271,7 @@ public class MainActivity extends Activity {
         // человек не мог. Домен именно fix-price.com (как у сборщика, замер 20.10.2026),
         // адрес товара — /catalog/<раздел>/p-<артикул>-<название>.
         {"FixPrice",    "fixprice",    "https://fix-price.com/", "fix-price.com"},
+        // Keep this position: old runs and the following chain use these indices.
         {"Vprok",       "vprok",       "https://www.vprok.ru/",  "vprok.ru"},
         {"Монетка",     "monetka",     "https://monetka.ru/",    "monetka.ru"},
     };
@@ -368,6 +370,8 @@ public class MainActivity extends Activity {
 
     static final String SERVER = BuildConfig.KORZINA_SERVER.replaceAll("/+$", "");
     private static volatile String apiBearerToken = "";
+    private static final Object AUTH_LOCK = new Object();
+    private static final AtomicLong PROFILE_EPOCH = new AtomicLong();
     private final ApkUpdater apkUpdater = new ApkUpdater(this);
 
     /**
@@ -840,13 +844,16 @@ public class MainActivity extends Activity {
      * имён из p.names.
      *
      * И ВИДНО ЛИ ПОЗИЦИЮ В КОРЗИНЕ ВООБЩЕ (seen): не меньше 70 % слов её имени есть
-     * в тексте страницы. У Дикси 18.10.2026 Алёнка дала ✓, а в корзине её не было.
+     * в тексте страницы. Если у нескольких позиций совпадают почти все слова, нужно
+     * полное имя с весом и жирностью. Иначе одна строка подтверждает два разных товара.
+     * У Дикси 18.10.2026 Алёнка дала ✓, а в корзине её не было.
      * Имя из латиницы («shokolad alenka molochnyy 75g» — так наряд назвал находку
      * поиском сети) сверяется с текстом страницы, переложенным в латиницу.
      */
     private static final String CART_GONE_JS =
         "(function(p){try{var g=new RegExp(p.gone,'i');"
-      + "function norm(s){return String(s||'').toLowerCase().replace(/ё/g,'е').replace(/[^a-zа-я0-9%]+/g,' ').trim();}"
+      + "function norm(s){return String(s||'').toLowerCase().replace(/ё/g,'е').replace(/[^a-zа-я0-9%]+/g,' ').trim()"
+      + " .replace(/(\\d) (%|г|кг|мл|л|g|kg|ml|l)(?= |$)/g,'$1$2');}"
       + "var TR={'а':'a','б':'b','в':'v','г':'g','д':'d','е':'e','ж':'zh','з':'z','и':'i','й':'y','к':'k','л':'l',"
       + " 'м':'m','н':'n','о':'o','п':'p','р':'r','с':'s','т':'t','у':'u','ф':'f','х':'kh','ц':'ts','ч':'ch','ш':'sh',"
       + " 'щ':'shch','ъ':'','ы':'y','ь':'','э':'e','ю':'yu','я':'ya'};"
@@ -863,12 +870,28 @@ public class MainActivity extends Activity {
       + "  var hits=[];names.forEach(function(n,k){if(exact(x,k))hits.push(k);});"
       + "  if(hits.length===1){if(out.indexOf(hits[0])<0)out.push(hits[0]);break;}"
       + "  if(hits.length>1||(x.length>=30&&item(el)))break;}}"
-      + "var page=norm(document.body.innerText),pageLat=lat(page),seen=[];"
-      + "names.forEach(function(n,k){var hay=latin[k]?pageLat:page;"
-      + " var ws=n.split(' ').filter(function(x){return x.length>=3&&!/^\\d+$/.test(x);});"
-      + " if(!ws.length){if(n.length>=4&&hay.indexOf(n)>=0)seen.push(k);return;}"
+      + "var body=document.body.innerText,page=norm(body),pageLat=lat(page),seen=[];"
+      + "var words=names.map(function(n){return n.split(' ').filter(function(x){return x.length>=3&&!/^\\d+(?:%|г|кг|мл|л|g|kg|ml|l)?$/.test(x);});});"
+      + "function includes(hay,n){return (' '+hay+' ').indexOf(' '+n+' ')>=0;}"
+      + "names.forEach(function(n,k){var hay=latin[k]?pageLat:page,ws=words[k];"
+      + " var similar=words.some(function(other,j){if(j===k)return false;"
+      + "  if(names[j]===n)return true;if(!ws.length||!other.length)return false;"
+      + "  var common=ws.filter(function(x){return other.indexOf(x)>=0;}).length;"
+      + "  return common>=0.7*Math.max(ws.length,other.length);});"
+      + " if(similar){if(!n||names.indexOf(n)!==names.lastIndexOf(n))return;"
+      + "  names.forEach(function(other,j){if(j!==k&&includes(other,n))hay=hay.split(other).join(' ');});"
+      + "  if(includes(hay,n))seen.push(k);return;}"
+      + " if(!ws.length){if(n.length>=4&&includes(hay,n))seen.push(k);return;}"
       + " if(ws.filter(function(x){return hay.indexOf(x)>=0;}).length/ws.length>=0.7)seen.push(k);});"
-      + "return JSON.stringify({gone:out,seen:seen});}catch(e){return JSON.stringify({gone:[],seen:null,error:String(e).slice(0,80)});}})(%s)";
+      // Число упаковок читаем только после отдельной строки с полным названием.
+      // «Яйца 10 шт.» в самом названии и «10 шт. в упаковке» количеством заказа не являются.
+      + "var pieces={},rows=body.split(/\\n+/),duplicate={};"
+      + "for(var i=1;i<rows.length;i++){var qty=rows[i].trim().match(/^(\\d{1,4})\\s*шт\\.?\\s*(?:$|[·×xх]\\s*\\d[\\d\\s.,]*\\s*(?:₽|руб))/i);"
+      + " if(!qty)continue;var n=norm(rows[i-1]),k=names.indexOf(n);"
+      + " if(!n||k<0||names.lastIndexOf(n)!==k)continue;"
+      + " if(pieces[k]!==undefined)duplicate[k]=true;pieces[k]=Number(qty[1]);}"
+      + "Object.keys(duplicate).forEach(function(k){delete pieces[k];});"
+      + "return JSON.stringify({gone:out,seen:seen,pieces:pieces});}catch(e){return JSON.stringify({gone:[],seen:null,error:String(e).slice(0,80)});}})(%s)";
 
     /**
      * Итог корзины сети со страницы: строки «Итого», «Товары», «Скидка», «Доставка»,
@@ -882,8 +905,10 @@ public class MainActivity extends Activity {
      */
     private static final String READ_JS =
         "(function(){try{"
-      + "var KIND=[['total',/^(итого|итог|к оплате|всего|сумма заказа|общая сумма|стоимость заказа|сумма|к оформлению|перейти к оформлению|оформить заказ|оформить)(\\s|:|$)/i],"
-      + " ['goods',/^(товары|стоимость товаров|сумма товаров|товаров на сумму|\\d+\\s+товар)/i],"
+      // «Сумма сборки» и «Всего товаров» не означают «К оплате». После полной
+      // подписи итога допустимы только разделитель, сама цена или конец подписи.
+      + "var KIND=[['total',/^(итого(?: к оплате)?|итог|к оплате|всего(?: к оплате)?|сумма (?:заказа|к оплате)|итоговая сумма|общая сумма|стоимость заказа|сумма|к оформлению|перейти к оформлению|оформить заказ|оформить)(?=\\s*[:·–—-]?\\s*(?:\\d|$))/i],"
+      + " ['goods',/^(товары|стоимость товаров|сумма товаров|всего товаров|товаров на сумму|\\d+\\s+товар)/i],"
       + " ['discount',/(скидк|выгод|экономи|промокод|любимый продукт|разнообразное|абонемент)/i],['delivery',/доставк/i],"
       + " ['service',/(сервисн|сбор заказа|сборк|упаковк)/i],['points',/(бонус|балл|апельсинк|спасибо)/i],"
       + " ['min',/(минимальн|до бесплатн)/i]];"
@@ -896,6 +921,7 @@ public class MainActivity extends Activity {
       + "var MONEY=/(\\d{1,3}(?:[\\s\\u00a0\\u202f]\\d{3})+(?:[.,]\\d{1,2})?|\\d+(?:[.,]\\d{1,2})?)\\s?(?:₽|руб)/gi;"
       + "function kind(t){for(var i=0;i<KIND.length;i++)if(KIND[i][1].test(t))return KIND[i][0];return null;}"
       + "function amount(s){return parseFloat(s.replace(/[\\s\\u00a0\\u202f]/g,'').replace(',','.'));}"
+      + "function generic(t){return /^(сумма|всего)(?=\\s*[:·–—-]?\\s*(?:\\d|$))/i.test(t);}"
       + "var out=[],seen={},goods=null,els=document.querySelectorAll('body *');"
       + "for(var i=0;i<els.length&&out.length<20;i++){var e=els[i];if(e.children.length>3)continue;"
       + " var own=(e.innerText||'').replace(/\\s+/g,' ').trim();if(!own||own.length>40)continue;"
@@ -904,11 +930,16 @@ public class MainActivity extends Activity {
       + " var row=e,val=null,base=null,text='';"
       + " for(var up=0;up<4&&row;up++){text=(row.innerText||'').replace(/\\s+/g,' ').trim();if(text.length>60||many(text))break;"
       + "  var m=[],x;MONEY.lastIndex=0;while((x=MONEY.exec(text))!==null)m.push(x[1]);"
+      // Отдельный span «Сумма» может быть лишь первым словом подписи «Сумма сборки».
+      + "  if(k==='total'&&/^(сумма|всего|общая сумма|итого?)/i.test(text)&&kind(text)!=='total')break;"
       + "  if(m.length){val=amount(m[m.length-1]);if(m.length>1)base=amount(m[0]);break;}"
       + "  if(k==='delivery'&&/бесплатн/i.test(text)){val=0;break;}"
       + "  row=row.parentElement;}"
-      + " if(val===null||!isFinite(val))continue;var key=k+'|'+val;if(seen[key])continue;seen[key]=1;"
+      + " if(val===null||!isFinite(val))continue;var key=k+'|'+val+(k==='total'&&generic(own)?'g':'');if(seen[key])continue;seen[key]=1;"
       + " out.push({kind:k,label:own,amount:val,base:(base!==null&&isFinite(base))?base:null,row:text.slice(0,120)});}"
+      // «Сумма 900 ₽» над доставкой бывает промежуточной. Явное «К оплате» важнее.
+      + "if(out.some(function(t){return t.kind==='total'&&!generic(t.label);}))"
+      + " out=out.filter(function(t){return t.kind!=='total'||!generic(t.label);});"
       + "var count=null;[].slice.call(document.querySelectorAll('a,button,[role=button]')).forEach(function(e){"
       + " if(e.querySelectorAll('*').length-e.querySelectorAll('svg, svg *').length>8)return;"
       + " var t=((e.getAttribute('aria-label')||'')+' '+(e.innerText||'')).replace(/\\s+/g,' ').trim();"
@@ -1129,7 +1160,6 @@ public class MainActivity extends Activity {
         if ("magnit".equals(chain)) return "https://magnit.ru";
         if ("metro".equals(chain)) return "https://online.metro-cc.ru";
         if ("samokat".equals(chain)) return "https://samokat.ru";
-        if ("vprok".equals(chain)) return "https://www.vprok.ru";
         return null;
     }
 
@@ -1358,7 +1388,9 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public boolean openStore(String code, String linesJson) {
             if (!bridgeAllowed()) return false;
+            final long epoch = PROFILE_EPOCH.get();
             if (currentChain >= 0) return false;
+            if (chainIndex(code) < 0) return false;
             for (int i = 0; i < CHAINS.length; i++) {
                 if (CHAINS[i][1].equals(code)) {
                     final int idx = i;
@@ -1390,7 +1422,7 @@ public class MainActivity extends Activity {
                     final int selectedBasket = basket;
                     final boolean selectedMenu = useMenu;
                     handler.post(() -> {
-                        if (currentChain < 0 && bridgeAllowed()) {
+                        if (epoch == PROFILE_EPOCH.get() && currentChain < 0 && bridgeAllowed()) {
                             openChain(idx, selectedLines, startUrl);
                             checkoutMenuPending = selectedMenu;
                             chainBasketOverride = selectedBasket;
@@ -1420,10 +1452,14 @@ public class MainActivity extends Activity {
 
         private boolean startLogin(String code, boolean fromBasket) {
             if (currentChain >= 0) return false;
+            if (chainIndex(code) < 0) return false;
+            final long epoch = PROFILE_EPOCH.get();
             for (int i = 0; i < CHAINS.length; i++) {
                 if (CHAINS[i][1].equals(code)) {
                     final int idx = i;
-                    handler.post(() -> openLogin(idx, fromBasket));
+                    handler.post(() -> {
+                        if (epoch == PROFILE_EPOCH.get() && currentChain < 0 && bridgeAllowed()) openLogin(idx, fromBasket);
+                    });
                     return true;
                 }
             }
@@ -1474,10 +1510,17 @@ public class MainActivity extends Activity {
             if (!bridgeAllowed()) return;
             if (currentChain >= 0) return;
             final String clean = token == null ? "" : token.trim();
-            apiBearerToken = clean;
+            final long epoch;
+            synchronized (AUTH_LOCK) {
+                epoch = PROFILE_EPOCH.get();
+                apiBearerToken = clean;
+            }
             handler.post(() -> {
-                if (clean.isEmpty()) memory().edit().remove("auth.bearer").apply();
-                else memory().edit().putString("auth.bearer", clean).apply();
+                synchronized (AUTH_LOCK) {
+                    if (epoch != PROFILE_EPOCH.get() || !clean.equals(apiBearerToken)) return;
+                    if (clean.isEmpty()) memory().edit().remove("auth.bearer").apply();
+                    else memory().edit().putString("auth.bearer", clean).apply();
+                }
                 CookieManager.getInstance().flush();
             });
         }
@@ -1485,19 +1528,12 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void leaveReceiptProfile() {
             if (!bridgeAllowed()) return;
-            apiBearerToken = "";
-            handler.post(() -> {
-                // A new profile must not resume a pending cart from the last one.
-                lastCollect = null;
-                for (Slot s : slots.values()) {
-                    if (s.soon != null) handler.removeCallbacks(s.soon);
-                    s.soon = null;
-                    s.pending = "";
-                    stopBackground(s, true);
-                }
-                touchBusy();
-                memory().edit().remove("auth.bearer").remove("order.current").apply();
-            });
+            final long epoch;
+            synchronized (AUTH_LOCK) {
+                epoch = PROFILE_EPOCH.incrementAndGet();
+                apiBearerToken = "";
+            }
+            handler.post(() -> resetProfile(epoch));
             ReceiptSync.logout(MainActivity.this);
         }
 
@@ -1514,6 +1550,7 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public String collect(String json) {
             if (!bridgeAllowed()) return "{}";
+            final long epoch = PROFILE_EPOCH.get();
             final JSONObject payload;
             try {
                 payload = new JSONObject(json == null ? "{}" : json);
@@ -1525,7 +1562,7 @@ public class MainActivity extends Activity {
             Log.i(TAG, "сборка: страница прислала корзину");
             handler.post(() -> {
                 try {
-                    if (pageOurs) answer.set(decide(payload).toString());
+                    if (epoch == PROFILE_EPOCH.get() && pageOurs) answer.set(decide(payload).toString());
                 } catch (Exception e) {
                     Log.w(TAG, "сборка в фоне не решилась", e);
                 } finally {
@@ -1546,6 +1583,7 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void change(String json) {
             if (!bridgeAllowed()) return;
+            final long epoch = PROFILE_EPOCH.get();
             final JSONObject c;
             try {
                 c = new JSONObject(json == null ? "{}" : json);
@@ -1555,7 +1593,7 @@ public class MainActivity extends Activity {
             Log.i(TAG, "сборка: правка по касанию");
             handler.post(() -> {
                 try {
-                    if (pageOurs) fastChange(c);
+                    if (epoch == PROFILE_EPOCH.get() && pageOurs) fastChange(c);
                 } catch (Exception e) {
                     Log.w(TAG, "правка по касанию не легла в сборку", e);
                 }
@@ -1570,10 +1608,45 @@ public class MainActivity extends Activity {
             return busyNow;
         }
 
+        /** Только завершённые доли этого выбора. Сохранение выбора само по себе ничего не кладёт. */
+        @JavascriptInterface
+        public String orderResults(String json) {
+            if (!bridgeAllowed()) return "[]";
+            if (currentChain >= 0 || json == null) return "[]";
+            final long epoch = PROFILE_EPOCH.get();
+            try {
+                JSONObject expected = new JSONObject(json);
+                JSONObject order = getOrderCurrent();
+                int basket = expected.optInt("basket", -1);
+                String stamp = expected.optString("stamp", "");
+                if (!matchesOrder(order, basket, stamp)) return "[]";
+                JSONObject selected = order.getJSONObject("stores");
+                JSONObject requested = expected.getJSONObject("stores");
+                if (selected.length() != requested.length()) return "[]";
+                long sequence = order.optLong("selection_seq", 0);
+                if (sequence <= 0 || sequence != order.optLong("at", -1)) return "[]";
+                JSONArray ready = new JSONArray();
+                Iterator<String> codes = requested.keys();
+                while (codes.hasNext()) {
+                    String code = codes.next();
+                    JSONArray lines = requested.optJSONArray(code);
+                    if (chainIndex(code) < 0 || !sameOrderLines(lines, selected.optJSONArray(code))) return "[]";
+                    JSONObject result = doneOf(code);
+                    long latest = memory().getLong("checkout.latest." + code, 0);
+                    if (verifiedOrderDone(result, basket, stamp, sequence, latest, lines.length(),
+                            System.currentTimeMillis())) ready.put(code);
+                }
+                return epoch == PROFILE_EPOCH.get() ? ready.toString() : "[]";
+            } catch (Exception invalid) {
+                return "[]";
+            }
+        }
+
         /** Заказ выбран: запомнить в order.current, доля в выбранных, уборка в остальных (1.19). */
         @JavascriptInterface
         public boolean ordered(String json) {
             if (!bridgeAllowed()) return false;
+            final long epoch = PROFILE_EPOCH.get();
             if (json == null || json.trim().isEmpty()) return false;
             try {
                 final JSONObject payload = new JSONObject(json);
@@ -1603,7 +1676,7 @@ public class MainActivity extends Activity {
                 final long until = SystemClock.uptimeMillis() + 1400;
                 handler.post(() -> {
                     try {
-                        if (lastCollect != collected || currentChain >= 0 || !bridgeAllowed()
+                        if (epoch != PROFILE_EPOCH.get() || lastCollect != collected || currentChain >= 0 || !bridgeAllowed()
                                 || SystemClock.uptimeMillis() > until) return;
                         memory().edit().putString("order.current", payload.toString()).apply();
                         decide(collected);
@@ -2220,10 +2293,12 @@ public class MainActivity extends Activity {
     }
 
     private void openChain(int idx, String linesJson) {
+        if (idx < 0 || idx >= CHAINS.length || !isChainActive(CHAINS[idx][1])) return;
         openChain(idx, linesJson, CHAINS[idx][2]);
     }
 
     private void openChain(int idx, String linesJson, String startUrl) {
+        if (idx < 0 || idx >= CHAINS.length || !isChainActive(CHAINS[idx][1])) return;
         currentChain = idx;
         chainLinesOverride = linesJson;
         chainBasketOverride = -1;
@@ -2241,6 +2316,7 @@ public class MainActivity extends Activity {
 
     /** Окно сети ради входа: открываем сразу страницу входа/телефона, вход подтверждаем автоматически. */
     private void openLogin(int idx, boolean fromBasket) {
+        if (idx < 0 || idx >= CHAINS.length || !isChainActive(CHAINS[idx][1])) return;
         String startUrl = CHAINS[idx][2];
         for (String[] p : LOGIN_PAGES) {
             if (p[0].equals(CHAINS[idx][1])) {
@@ -2438,6 +2514,11 @@ public class MainActivity extends Activity {
      * берёт окно у своей сборки (view), а не у экрана.
      */
     private static final class CartRun {
+        final long profileEpoch = PROFILE_EPOCH.get();
+        int completedOrderLines = 0;
+        boolean retiredProfileWrite = false;
+        boolean retiredWriteTimedOut = false;
+        boolean retiredWriteWarned = false;
         final int chain;
         final String code;
         final String name;
@@ -2470,6 +2551,8 @@ public class MainActivity extends Activity {
         // Что лежит в корзине сети: артикул → упаковок. Начинается с памяти телефона (что
         // он сам клал сюда прежде) и поправляется ответами сети с корзиной целиком.
         JSONObject cart = new JSONObject();
+        // Last confirmed total in the shop, separate from the quantity we added.
+        JSONObject seen = new JSONObject();
         // Артикул → цена за упаковку, как её назвал ответ сети с корзиной. Цель требует
         // получать цены корзиной в фоне: у Перекрёстка, Vprok и Монетки обход отдаёт
         // только названия, и живая корзина — единственное место, где цена видна.
@@ -2591,8 +2674,107 @@ public class MainActivity extends Activity {
     }
 
     private boolean alive(CartRun r) {
-        if (r == null || r.stopped) return false;
+        if (r == null || r.stopped || r.profileEpoch != PROFILE_EPOCH.get()) return false;
         return r.slot == null ? r == cartRun : r.slot.run == r;
+    }
+
+    private static int ownedAt(int owned, int lastSeen, int live) {
+        if (lastSeen < 0) return 0;
+        return Math.min(Math.max(0, live), Math.max(0, owned - Math.max(0, lastSeen - live)));
+    }
+
+    private static int ownedAfter(int owned, int lastSeen, int before, int after, int target, int put) {
+        int kept = Math.max(0, ownedAt(owned, lastSeen, before) - Math.max(0, before - after));
+        int added = Math.min(Math.max(0, put), Math.min(Math.max(0, after - before), Math.max(0, target - before)));
+        return Math.min(Math.max(0, after), kept + added);
+    }
+
+    /** Invalidate account-specific plans without touching shop sessions or shop carts. */
+    private void resetProfile(long epoch) {
+        if (epoch != PROFILE_EPOCH.get()) return;
+        lastCollect = null;
+        collectDeadline = 0;
+        handler.removeCallbacks(peekLoop);
+        prefetchedPlans.clear();
+        prefetchedPlanAt.clear();
+        prefetchInFlight.clear();
+        prefetchWaiters.clear();
+        for (Slot s : slots.values()) {
+            if (s.soon != null) handler.removeCallbacks(s.soon);
+            if (s.keepAlive != null) handler.removeCallbacks(s.keepAlive);
+            if (s.sleep != null) handler.removeCallbacks(s.sleep);
+            s.soon = s.keepAlive = s.sleep = null;
+            s.pending = "";
+            s.planAsked = 0;
+            s.changedAt = 0;
+            s.changedPid = 0;
+            CartRun r = s.run;
+            if (r != null && writing(r)) {
+                // A request already sent to a shop may still complete. Do not start
+                // another writer in this shop until its result has returned.
+                r.retiredProfileWrite = true;
+                r.stopped = true;
+                if (nativeEngine != null && !r.apiKey.isEmpty()) nativeEngine.markSuperseded(r.apiKey);
+                if (!NativeCartEngine.supports(r.code)) pollRetiredProfileWrite(r);
+                handler.postDelayed(() -> {
+                    if (!r.retiredProfileWrite || r.slot.run != r) return;
+                    r.retiredWriteTimedOut = true;
+                    warnRetiredWrite(r);
+                }, CARTAPI_WAIT_MS);
+            } else {
+                stopBackground(s, true);
+            }
+        }
+        SharedPreferences prefs = memory();
+        SharedPreferences.Editor edit = prefs.edit().remove("order.current");
+        for (String key : prefs.getAll().keySet()) {
+            if (key.startsWith("done.") || key.startsWith("checkout.latest.")
+                    || key.startsWith("plan.") || key.startsWith("planAt.")
+                    || key.startsWith("failed.") || key.startsWith("apifail.")) edit.remove(key);
+            else if (key.startsWith("ledger.")) {
+                try {
+                    JSONObject ledger = new JSONObject(prefs.getString(key, "{}"));
+                    Iterator<String> skus = ledger.keys();
+                    while (skus.hasNext()) {
+                        JSONObject item = ledger.optJSONObject(skus.next());
+                        if (item != null) item.remove("p"); // product ids belong to the old profile
+                    }
+                    edit.putString(key, ledger.toString());
+                } catch (Exception ignored) { }
+            }
+        }
+        synchronized (AUTH_LOCK) {
+            if (epoch != PROFILE_EPOCH.get()) return;
+            if (apiBearerToken.isEmpty()) edit.remove("auth.bearer");
+            edit.apply();
+        }
+        touchBusy();
+    }
+
+    private void warnRetiredWrite(CartRun r) {
+        if (!r.retiredProfileWrite || !r.retiredWriteTimedOut || r.retiredWriteWarned
+                || r.slot == null || r.slot.run != r || lastCollect == null) return;
+        r.retiredWriteWarned = true;
+        Toast.makeText(this, r.name + " не отвечает. Перезапустите приложение и проверьте корзину магазина.",
+                Toast.LENGTH_LONG).show();
+    }
+
+    private void pollRetiredProfileWrite(final CartRun r) {
+        if (!r.retiredProfileWrite || r.slot == null || r.slot.run != r || r.view == null) return;
+        r.view.evaluateJavascript(CARTAPI_POLL.replace("%s", JSONObject.quote(r.apiKey)), value -> {
+            if (!r.retiredProfileWrite || r.slot.run != r) return;
+            if (asObject(value).length() > 0) finishRetiredProfileWrite(r);
+            else handler.postDelayed(() -> pollRetiredProfileWrite(r), r.retiredWriteTimedOut ? 5000 : 500);
+        });
+    }
+
+    private void finishRetiredProfileWrite(CartRun r) {
+        if (!r.retiredProfileWrite || r.slot == null || r.slot.run != r) return;
+        r.retiredProfileWrite = false;
+        r.apiOver = true;
+        r.slot.run = null;
+        if (r.slot.view != null) r.slot.view.loadUrl("about:blank");
+        rest(r.slot);
     }
 
     /**
@@ -2615,7 +2797,7 @@ public class MainActivity extends Activity {
     private void supersede(CartRun r) {
         Slot s = r.slot;
         r.stopped = true;
-        if (nativeEngine != null && !r.apiKey.isEmpty()) nativeEngine.markSuperseded(r.apiKey);
+        if (nativeEngine != null && writing(r) && !r.apiKey.isEmpty()) nativeEngine.markSuperseded(r.apiKey);
         if (s.run == r) s.run = null;
         Log.i(TAG, r.name + ": корзина поменялась — собираю заново");
         // Окно сети с запросами — сразу на robots.txt (1.36): страницу поиска, брошенную хвостом, новая
@@ -2865,7 +3047,7 @@ public class MainActivity extends Activity {
     }
 
     private void toggleCart() {
-        if (currentChain < 0) return;
+        if (currentChain < 0 || !isChainActive(CHAINS[currentChain][1])) return;
         if (cartRun != null) {
             if (writing(cartRun)) {
                 say(Sign.ACT, "", "Запись в магазин ещё идёт. Дождитесь её окончания.");
@@ -2877,7 +3059,10 @@ public class MainActivity extends Activity {
         // «Собрать» человека главнее фоновой: в эту сеть сейчас кладёт только он.
         Slot busy = slots.get(CHAINS[currentChain][1]);
         if (busy != null && busy.run != null && writing(busy.run)) {
-            say(Sign.ACT, "", "Запись в магазин ещё идёт. Дождитесь её окончания и повторите.");
+            if (busy.run.retiredProfileWrite && busy.run.retiredWriteTimedOut)
+                say(Sign.FAIL, "", "Магазин не ответил. Перезапустите приложение и проверьте корзину магазина.");
+            else
+                say(Sign.ACT, "", "Запись в магазин ещё идёт. Дождитесь её окончания и повторите.");
             return;
         }
         final CartRun r = new CartRun(currentChain, web, null);
@@ -3323,7 +3508,9 @@ public class MainActivity extends Activity {
         r.target = Math.max(1, line == null ? 1 : line.optInt("clicks", 1));
         // Фоновая сборка кладёт поверх лежащего только недостающее: иначе каждая правка
         // корзины удваивала бы корзину сети. «Собрать» человека кладёт всё, как раньше.
-        r.have = r.slot != null && !sku.isEmpty() ? Math.max(0, r.cart.optInt(sku, 0)) : 0;
+        // A saved count can have changed on another device. Read the card before
+        // deciding whether anything is missing.
+        r.have = 0;
         r.put = 0;
         r.tries = 0;
         r.cardAgain = false;
@@ -3351,10 +3538,8 @@ public class MainActivity extends Activity {
         r.clicks = r.target - r.have;
         // Прибавка к уже лежащему — запросом, только если сеть им СТАВИТ количество
         // (qty_sets): иначе повтор прибавил бы целое число упаковок ещё раз.
-        if (r.learned && !sku.isEmpty() && (r.have == 0 || r.rules.optBoolean("qty_sets"))) {
-            replayLine(r, line);
-            return;
-        }
+        // Replaying a saved absolute quantity before reading the card can replace
+        // items the buyer just added in another session.
         cardLine(r, line);
     }
 
@@ -4703,11 +4888,19 @@ public class MainActivity extends Activity {
                         r.have = n;
                         r.knownPacks = true;
                     } else {
-                        r.have = Math.max(Math.max(1, r.have), packs(got.optDouble("count", 1)));
+                        int n = got.optInt("pcs", 0);
+                        if (n <= 0 || !sameCard(line, got.optString("title", ""))) {
+                            lineDone(r, false, "товар уже в корзине, проверьте количество в магазине", new JSONArray(), false);
+                            return;
+                        }
+                        r.have = n;
+                        r.knownPacks = true;
                     }
                     if (!checkout && !sku.isEmpty()) {
                         try {
-                            r.cart.put(sku, r.have);
+                            int previous = r.seen.optInt(sku, -1);
+                            r.cart.put(sku, ownedAt(r.cart.optInt(sku, 0), previous, r.have));
+                            r.seen.put(sku, r.have);
                             ownLine(r, line, sku);
                         } catch (Exception ignored) { }
                         saveLedger(r);
@@ -5154,9 +5347,9 @@ public class MainActivity extends Activity {
             // Память телефона: сколько этой позиции теперь лежит в корзине сети. По ней
             // следующая сборка положит только недостающее. Касание прибавляет упаковку;
             // запрос сети, которая ставит количество (qty_sets), ставит итоговое число.
-            boolean sets = "request".equals(how) && r.rules.optBoolean("qty_sets");
             try {
-                r.cart.put(own, sets ? r.target : r.cart.optInt(own, 0) + r.put);
+                r.cart.put(own, r.cart.optInt(own, 0) + r.put);
+                r.seen.put(own, Math.max(r.have, 0) + r.put);
                 ownLine(r, line, own);
             } catch (Exception ignored) { }
             saveLedger(r);
@@ -5337,12 +5530,14 @@ public class MainActivity extends Activity {
                     Iterator<String> mine = r.cart.keys();
                     while (mine.hasNext()) {
                         String sku = mine.next();
-                        next.put(sku, packs(found.optDouble(sku, 0)));
+                        int now = packs(found.optDouble(sku, 0));
+                        next.put(sku, ownedAt(r.cart.optInt(sku, 0), r.seen.optInt(sku, -1), now));
+                        r.seen.put(sku, now);
                     }
                     Iterator<String> wanted = r.want.keys();
                     while (wanted.hasNext()) {
                         String sku = wanted.next();
-                        if (found.has(sku)) next.put(sku, packs(found.optDouble(sku, 0)));
+                        if (found.has(sku) && !r.seen.has(sku)) r.seen.put(sku, packs(found.optDouble(sku, 0)));
                     }
                     r.cart = next;
                     // Цены из того же ответа: отчёт понесёт их на сервер, а тот положит в
@@ -5642,6 +5837,19 @@ public class MainActivity extends Activity {
         return false;
     }
 
+    // К моменту окончания сборки магазин мог изменить и ранее подтверждённую строку.
+    // Товары, которые добавил покупатель, не снимаем. Лишнее количество показываем в отчёте.
+    private static String apiQuantityNote(int target, int actual) {
+        if (actual == target && target > 0) return "";
+        if (actual < 0) return "магазин не подтвердил количество, проверьте корзину";
+        if (actual > target) return "в корзине уже " + actual + " шт., нужно " + target;
+        return "в корзине " + actual + " шт., нужно " + target;
+    }
+
+    private static boolean shouldRememberSuccess(int items, boolean failed, boolean excess) {
+        return !excess && (items == 0 || !failed);
+    }
+
     /**
      * Положенное, которое корзина сети показывает «нет в наличии», — не «легло»
      * (CART_GONE_JS). На странице корзины (onCart: итог прочитан) — и то, чего в ней
@@ -5680,6 +5888,9 @@ public class MainActivity extends Activity {
                 } catch (Exception ignored) { }
             }
             JSONArray seen = got.optJSONArray("seen");
+            JSONObject pieces = got.optJSONObject("pieces");
+            boolean checkout = r.slot == null && r.linesOverride != null && r.basket > 0;
+            if (seen == null && checkout) seen = new JSONArray();
             if (onCart && seen != null) {
                 for (int k = 0; k < at.length(); k++) {
                     boolean visible = false;
@@ -5692,6 +5903,19 @@ public class MainActivity extends Activity {
                             // Имя этой позиции сеть пишет на странице корзины так же, как наряд:
                             // в следующий раз её пропажа со страницы — правда, а не разнобой имён.
                             if (!sku.isEmpty()) r.shown.put(sku, true);
+                            if (checkout && !sku.isEmpty() && pieces != null) {
+                                int target = wantOf(r, sku);
+                                int actual = pieces.optInt(String.valueOf(k), -1);
+                                if (actual >= 0 && target > 0 && actual != target) {
+                                    // Магазин мог убрать только что добавленное при пересчёте.
+                                    // В следующей сборке не снимем вместо него товар покупателя.
+                                    int owned = ownedAt(r.cart.optInt(sku, 0), r.seen.optInt(sku, -1), actual);
+                                    if (owned > 0) r.cart.put(sku, owned);
+                                    else r.cart.remove(sku);
+                                    r.seen.put(sku, actual);
+                                    it.put("ok", false).put("why", apiQuantityNote(target, actual));
+                                }
+                            }
                             continue;
                         }
                         // Не видно: верим, если видно хоть одну нашу позицию (имена сеть пишет
@@ -5699,7 +5923,12 @@ public class MainActivity extends Activity {
                         // все «уже лежавшие» сошли бы за легшие, когда человек оформил заказ, а в
                         // корзине сети остались только чужие товары.
                         boolean before = !sku.isEmpty() && r.shown.optBoolean(sku, false);
-                        if (seen.length() == 0 && !before) continue;
+                        if (seen.length() == 0 && !before) {
+                            // Нельзя подтвердить по одному лишь итогу чужой корзины.
+                            // Состав неизвестен, поэтому не стираем учёт добавленных нами товаров.
+                            if (checkout) it.put("ok", false).put("why", "сверьте название и количество в магазине");
+                            continue;
+                        }
                         it.put("ok", false).put("why", "в корзине сети его не видно");
                         if ("kept".equals(it.optString("how")) && !sku.isEmpty()) {
                             r.cart.remove(sku);
@@ -5709,7 +5938,17 @@ public class MainActivity extends Activity {
                 }
                 saveLedger(r);
             }
-            if (!onCart) unseen(r);
+            if (!onCart) {
+                unseen(r);
+                // Страница входа или отказ магазина не подтверждают даже то, что
+                // раньше было на карточке. Повторно добавлять такие товары нельзя.
+                if (checkout) for (int i = 0; i < r.items.length(); i++) {
+                    JSONObject it = r.items.optJSONObject(i);
+                    if (it != null && it.optBoolean("ok")) try {
+                        it.put("ok", false).put("why", "не удалось сверить корзину магазина");
+                    } catch (Exception ignored) { }
+                }
+            }
             then.run();
         });
     }
@@ -5804,53 +6043,43 @@ public class MainActivity extends Activity {
             boolean ok = it.optBoolean("ok");
             if (ok) landed++;
             msg.append(ok ? "✓ " : "✗ ").append(it.optString("name", ""));
-            if (ok && "request".equals(it.optString("how"))) msg.append(" · запросом сети");
-            if (ok && "kept".equals(it.optString("how"))) msg.append(" · уже лежала");
-            if (!ok) msg.append(" — ").append(it.optString("why", ""));
+            if (ok && "kept".equals(it.optString("how"))) msg.append(" · уже в корзине");
+            if (!ok) {
+                // Подробная причина остаётся в отчёте для сервера.
+                String why = it.optString("why", "");
+                if (why.isEmpty() || why.startsWith("не видно, что легло") || why.startsWith("сеть отказала на запрос"))
+                    why = "магазин не подтвердил добавление. Проверьте товар перед повтором";
+                else if (why.equals("в корзине сети его не видно")) why = "товар не найден в корзине магазина";
+                else if (why.equals("корзина сети показывает: нет в наличии")) why = "нет в наличии";
+                msg.append(" — ").append(why);
+            }
             msg.append('\n');
         }
 
+        final JSONArray extraItems = extraOf(r);
+        for (int i = 0; i < extraItems.length(); i++) {
+            JSONObject item = extraItems.optJSONObject(i);
+            if (item != null) msg.append("• Сверх списка · ").append(item.optString("name"))
+                    .append(" · ").append(item.optInt("more")).append(" шт.\n");
+        }
         JSONArray totals = cart.optJSONArray("totals");
         JSONObject api = cart.optJSONObject("api");
         if (stoppedWhy.isEmpty()) {
-            msg.append("\nКорзина сети:\n");
-            if (totals == null || totals.length() == 0) {
-                msg.append("строк итога на странице не нашлось\n");
-                if (!r.cartHint.isEmpty()) {
-                    msg.append("дорогу к корзине не нашёл, похожее на странице: ").append(r.cartHint).append('\n');
-                }
-            } else {
+            // Доставка или сборка сами по себе не подтверждают полную сумму заказа.
+            if (!hasTotal(cart)) {
+                msg.append(r.cartHint.isEmpty()
+                    ? "\nМагазин не показал итог. Проверьте сумму в корзине.\n"
+                    : "\nОткройте корзину на сайте магазина и проверьте сумму.\n");
+            }
+            if (totals != null && totals.length() > 0) {
+                msg.append("\nВ магазине\n");
                 for (int i = 0; i < totals.length(); i++) {
                     JSONObject t = totals.optJSONObject(i);
                     if (t != null) msg.append("• ").append(t.optString("row", "")).append('\n');
                 }
             }
-            if (cart.has("count") && !cart.isNull("count")) {
-                msg.append("Счётчик корзины: ").append(cart.optInt("count")).append('\n');
-            }
-            if (api != null && api.length() > 0) {
-                msg.append("\nИз ответов сайта:\n");
-                Iterator<String> paths = api.keys();
-                int shownPaths = 0;
-                while (paths.hasNext() && shownPaths < 3) {
-                    String path = paths.next();
-                    JSONObject fields = api.optJSONObject(path);
-                    if (fields == null) continue;
-                    msg.append(path).append(": ");
-                    Iterator<String> keys = fields.keys();
-                    int shown = 0;
-                    while (keys.hasNext() && shown < 8) {
-                        String k = keys.next();
-                        msg.append(shown > 0 ? ", " : "").append(k).append('=').append(fields.opt(k));
-                        shown++;
-                    }
-                    msg.append('\n');
-                    shownPaths++;
-                }
-            }
-            if (cart.has("error")) msg.append("Чтение корзины: ").append(cart.optString("error")).append('\n');
         }
-        msg.append("\nНаш расчёт по корзине: ").append(money(r.ourTotal));
+        if (r.ourTotal > 0) msg.append("\nПо нашему расчёту ").append(money(r.ourTotal));
 
         final long seconds = Math.round((SystemClock.uptimeMillis() - r.startedAt) / 1000.0);
         // От касания до отчёта: по этому числу сервер видит, уложилась ли правка в 5 с (1.29).
@@ -5864,21 +6093,23 @@ public class MainActivity extends Activity {
         final int planned = r.items.length();
         final boolean stopped = !stoppedWhy.isEmpty();
         final int outOf = stopped ? r.lines.length() : planned;
-        final boolean extra = extraOf(r).length() > 0;
+        final boolean extra = extraItems.length() > 0;
         final Sign verdict = outOf == 0 ? Sign.NONE
             : !stopped && landed == outOf && !extra ? Sign.DONE : Sign.PART;
         final double netTotal = totalOf(cart);
         final String share = outOf == 0 ? "" : landed + "/" + outOf;
         final String sum = outOf == 0 ? r.name : verdict == Sign.DONE && netTotal > 0 ? rub(netTotal) : "";
-        final String said = r.name + ": легло " + landed + " из " + outOf
-            + (stopped ? ", остановлено" : extra ? ", в корзине сети лишнее" : "");
+        final String said = r.name + " · подтверждено " + landed + " из " + outOf
+            + (stopped ? ", сборка остановлена" : extra ? ", есть товары сверх списка" : "");
         if (!background) {
+            String title = stopped ? "Сборка остановлена" : verdict == Sign.DONE ? "Корзина собрана" : "Проверьте корзину";
+            if (outOf > 0) msg.insert(0, "Подтверждено " + landed + " из " + outOf + "\n\n");
             new AlertDialog.Builder(this)
-                .setTitle(r.name + ": легло " + landed + " из " + r.items.length() + " за " + seconds + " с")
+                .setTitle(r.name + " · " + title)
                 .setMessage(msg.toString())
-                .setPositiveButton("Готово", null)
+                .setPositiveButton(verdict == Sign.DONE ? "Готово" : "Закрыть", null)
                 .show();
-            say(verdict, share, sum, said + ", отправляю отчёт");
+            say(verdict, share, sum, said);
         } else {
             r.now = early
                 ? "легло " + landed + " из " + (r.items.length() + r.later.length()) + " за " + seconds + " с, ищу в сети ещё " + r.later.length()
@@ -5903,7 +6134,11 @@ public class MainActivity extends Activity {
         // с каждой страницей — телефон владельца, 13.11.2026: Лента 7 раз и Пятёрочка 4 раза за минуту.
         // Своё не снялось — «не вышло»: повтор не раньше RETRY_MS или после правки корзины.
         // shortcut: то, что снять нельзя вовсе, пробуем каждые RETRY_MS, пока корзина пуста; счётчик попыток — если увидим в журнале.
-        if (!early && stoppedWhy.isEmpty()) remember(r, r.items.length() > 0 || !hasExcess(r), false);
+        if (!early && stoppedWhy.isEmpty()) {
+            if (verdict == Sign.DONE && r.linesOverride != null && landed == r.linesOverride.length())
+                r.completedOrderLines = landed;
+            remember(r, shouldRememberSuccess(r.items.length(), someFailed(r), hasExcess(r)), false);
+        }
         try {
             JSONArray reportItems = r.items;
             if (early) {
@@ -5938,7 +6173,7 @@ public class MainActivity extends Activity {
                 .put("api_totals", api == null ? new JSONObject() : api)
                 .put("background", background)
                 .put("seconds", seconds)
-                .put("extra", extraOf(r));
+                .put("extra", extraItems);
             if (lag >= 0 && lag < 120000) body.put("lag_ms", lag);
             // Сколько сборка ждала наряд (1.44): в журнале правок видно, сервер это или дорога к нему.
             long planMs = r.planAt - r.startedAt;
@@ -6144,9 +6379,10 @@ public class MainActivity extends Activity {
                     continue;
                 }
                 if (s.run != null) {
+                    warnRetiredWrite(s.run);
                     // A selected split can arrive while the full basket is still
                     // being written. The stamp is identical, the line set is not.
-                    if (!stamp.equals(s.run.stamp) || basket != s.run.basket ||
+                    if (s.run.retiredProfileWrite || !stamp.equals(s.run.stamp) || basket != s.run.basket ||
                             (order != null ? order.optLong("at", -1) != s.run.orderAt
                                            : s.run.orderAt > 0)) {
                         s.pending = stamp;   // доберём после этой сборки
@@ -6855,6 +7091,7 @@ public class MainActivity extends Activity {
 
     /** Запустить сборку в сети через DEBOUNCE_MS (или BURST_DEBOUNCE_MS при серии быстрых правок). */
     private void soon(final Slot s) {
+        if (!isChainActive(s.code)) return;
         long now = SystemClock.uptimeMillis();
         boolean burst = s.soon != null || (s.lastSoonAt > 0 && now - s.lastSoonAt < BURST_WINDOW_MS);
         s.lastSoonAt = now;
@@ -6871,6 +7108,10 @@ public class MainActivity extends Activity {
     private void startBackground(final Slot s) {
         s.soon = null;
         touchBusy();
+        if (!isChainActive(s.code)) {
+            s.pending = "";
+            return;
+        }
         if (s.run != null || away || lastCollect == null || s.pending.isEmpty()) return;
         if (cartRun != null && cartRun.chain == s.chain) return;     // человек собирает сам
         // Окна делят один процесс страниц: витрина или проверка Qrator в окне с касаниями
@@ -6976,7 +7217,8 @@ public class MainActivity extends Activity {
                 }
                 SharedPreferences prefs = memory();
                 long run = prefs.getLong("checkout.run_seq", 0) + 1;
-                if (run <= 0 || !prefs.edit().putLong("checkout.run_seq", run).commit()) {
+                if (run <= 0 || !prefs.edit().putLong("checkout.run_seq", run)
+                        .putLong("checkout.latest." + r.code, run).commit()) {
                     failRun(r, "Не удалось подготовить сборку корзины.");
                     return;
                 }
@@ -7100,6 +7342,7 @@ public class MainActivity extends Activity {
 
     /** Наряд сети из памяти телефона, если он про эту корзину и не старше PLAN_MS; иначе null. */
     private JSONObject keptPlan(String code, String stamp, int basket) {
+        if (!isChainActive(code)) return null;
         try {
             SharedPreferences m = memory();
             if (System.currentTimeMillis() - m.getLong("planAt." + code, 0) > PLAN_MS) return null;
@@ -7117,6 +7360,7 @@ public class MainActivity extends Activity {
      * не штучный (упаковок не столько, сколько штук), слит с дублем по артикулу или его нет в наряде.
      */
     private JSONObject changedPlan(String code, JSONObject c) {
+        if (!isChainActive(code)) return null;
         try {
             SharedPreferences m = memory();
             if (System.currentTimeMillis() - m.getLong("planAt." + code, 0) > PLAN_MS) {
@@ -7357,7 +7601,7 @@ public class MainActivity extends Activity {
             return;
         }
 
-        // Нативный HTTP-движок (Магнит, METRO, Перекрёсток, Самокат, Впрок): идём напрямую без WebView/robots.txt.
+        // Магнит, METRO, Перекрёсток и Самокат работают через нативный HTTP-движок без WebView.
         if (NativeCartEngine.supports(r.code)) {
             runCartApiPayload(r, origin, rest, skippedLines, skippedReasons, linesInput, inputLinesBySku);
             return;
@@ -7482,11 +7726,14 @@ public class MainActivity extends Activity {
                 if (!searchedAgain(r, s)) mine.put(s, r.cart.optInt(s, 0));
             }
             input.put("mine", mine);
+            input.put("seen", new JSONObject(r.seen.toString()));
             input.put("want", new JSONObject(r.want.toString()));
             input.put("drop", shouldDrop(r));
             // Правка от касания (1.41): адаптеры Пятёрочки и Дикси не перечитывают корзину, которую видели
             // меньше минуты назад и не раньше, чем человек вернулся в приложение или из окна сети.
-            input.put("touch", r.changedAt > 0);
+            // A second device can change the shop cart at any time. A cached
+            // cart cannot establish which items were already the buyer's.
+            input.put("touch", false);
             input.put("since", Math.max(homeSince, r.slot != null ? r.slot.movedAt : 0));
             // Точка человека из наряда (1.39): адрес для Самоката, магазин и доставка для Магнита.
             input.put("place", r.rules.optJSONObject("place"));
@@ -7504,6 +7751,9 @@ public class MainActivity extends Activity {
             r.apiAt = SystemClock.uptimeMillis();
             r.apiOver = false;
             nativeCartEngine().execute(input, nativeUserAgent(), res -> {
+                if (r.retiredProfileWrite) { finishRetiredProfileWrite(r); return; }
+                // The completion can be queued just before resetProfile runs.
+                if (r.profileEpoch != PROFILE_EPOCH.get()) { r.apiOver = true; return; }
                 if (!alive(r)) return;
                 handleCartApiResult(r, origin, res, rest, skippedLines, skippedReasons, linesInput, inputLinesBySku);
             });
@@ -7573,20 +7823,34 @@ public class MainActivity extends Activity {
         final boolean reckoned = res.optBoolean("stale", false);
 
         JSONObject resCart = res.optJSONObject("cart");
-        if (resCart != null) {
+        JSONObject beforeCart = res.optJSONObject("before");
+        // Если корзину только рассчитали, остаётся последняя проверенная пара
+        // «наше количество, всего». Следующая сборка сверит её с ответом сети.
+        if (resCart != null && !reckoned) {
             Set<String> skus = new HashSet<>();
             Iterator<String> cartKeys = r.cart.keys();
             while (cartKeys.hasNext()) skus.add(cartKeys.next());
             Iterator<String> wantKeys = r.want.keys();
             while (wantKeys.hasNext()) skus.add(wantKeys.next());
             for (String s : skus) {
-                int q = resCart.optInt(s, 0);
-                // Расчёту своё убавлять не даём: запись, которую сеть приняла и не выполнила, осталась бы в
-                // её корзине чужой. Убавит чтение сети, которым кончается серия правок.
-                // shortcut: приложение закрыли посреди серии — своё завышено до следующей сборки с чтением.
-                if (reckoned) q = Math.max(q, r.cart.optInt(s, 0));
                 try {
-                    r.cart.put(s, q);
+                    int after = Math.max(0, resCart.optInt(s, 0));
+                    if (beforeCart == null || !res.optBoolean("ok", false)) {
+                        // The shop may have applied an unconfirmed write. Never
+                        // treat the unknown remainder as ours on the next run.
+                        r.cart.remove(s);
+                        r.seen.remove(s);
+                        continue;
+                    }
+                    int before = Math.max(0, beforeCart.optInt(s, 0));
+                    JSONObject resultLine = res.optJSONObject("lines") == null ? null : res.optJSONObject("lines").optJSONObject(s);
+                    JSONObject requested = inputLinesBySku.get(s);
+                    int target = requested == null ? 0 : Math.max(1, requested.optInt("clicks", 1));
+                    int put = resultLine != null && resultLine.optBoolean("ok", false)
+                            && "request".equals(resultLine.optString("how")) ? Math.max(0, resultLine.optInt("put", 0)) : 0;
+                    int owned = ownedAfter(r.cart.optInt(s, 0), r.seen.optInt(s, -1), before, after, target, put);
+                    if (owned > 0) r.cart.put(s, owned); else r.cart.remove(s);
+                    r.seen.put(s, after);
                 } catch (Exception ignored) { }
             }
             JSONObject resLines = res.optJSONObject("lines");
@@ -7608,12 +7872,35 @@ public class MainActivity extends Activity {
             saveLedger(r);
         }
 
+        if (r.slot != null && res.optBoolean("superseded", false)) {
+            if (r.slot.pending.isEmpty()) r.slot.pending = r.stamp;
+            supersede(r);
+            return;
+        }
+
         boolean ok = res.optBoolean("ok", false);
         // Запрос прошёл — куки защиты сети живы: подогрев окна (warm) отсчитывается отсюда.
         if (ok) memory().edit().putLong("warm." + r.code, System.currentTimeMillis()).apply();
         if (!ok) {
             String stage = res.optString("stage", "");
             String why = res.optString("why", "");
+
+            // Не повторяем запрос касаниями при спорном результате, конфликте версий
+            // или потере входа после чтения. Так товар не попадёт в корзину дважды.
+            if ("verify".equals(stage) || (beforeCart != null && "auth".equals(stage))) {
+                String note = why.isEmpty() ? "Проверьте корзину в магазине." : fitWhy(why);
+                if (r.slot == null) failRun(r, note); else endBackground(r, "failed", note);
+                return;
+            }
+            if ("js".equals(stage) || (beforeCart != null && ("net".equals(stage)
+                    || ("write".equals(stage) && res.optInt("status") >= 500)))) {
+                r.cart = new JSONObject();
+                r.seen = new JSONObject();
+                saveLedger(r);
+                String note = "Магазин не подтвердил запись. Проверьте корзину перед повтором.";
+                if (r.slot == null) failRun(r, note); else endBackground(r, "failed", note);
+                return;
+            }
 
             // Статус 0 не подтверждает ни отсутствие товара, ни истечение сессии.
             boolean pyatNet = "pyaterochka".equals(r.code) && "net".equals(stage);
@@ -7754,7 +8041,7 @@ public class MainActivity extends Activity {
                             + " (запросов " + res.optInt("requests", 0) + ", сборка " + res.optLong("ms", 0) + " мс)";
                 }
             }
-            // Защита сети просит подождать (429 на чтении, Впрок): адрес закрыт на ASK_WAIT_MS — до её конца ни запросов,
+            // Защита сети просит подождать (429 на чтении): адрес закрыт на ASK_WAIT_MS — до её конца ни запросов,
             // ни касаний (те же страницы шли бы на него же). endBlocked закончит фоновую сборку, сборка человека идёт касаниями.
             if ("wall".equals(stage)) {
                 memory().edit().putLong("apiblock." + r.code, System.currentTimeMillis() + ASK_WAIT_MS).apply();
@@ -7814,6 +8101,13 @@ public class MainActivity extends Activity {
             double price = lRes.optDouble("price", 0);
             boolean gone = lRes.optBoolean("gone", false);
 
+            if (lOk) {
+                String note = apiQuantityNote(target, resCart == null ? -1 : resCart.optInt(s, 0));
+                if (!note.isEmpty()) {
+                    lOk = false;
+                    lWhy = note;
+                }
+            }
             if (lOk) okCount++;
 
             try {
@@ -8409,13 +8703,20 @@ public class MainActivity extends Activity {
     /** Что телефон клал в корзину этой сети раньше: артикул → упаковок, с названиями. */
     private void loadLedger(CartRun r) {
         try {
-            JSONObject all = new JSONObject(memory().getString("ledger." + r.code, "{}"));
+            String raw = memory().getString("ledger." + r.code, "{}");
+            JSONObject all = new JSONObject(raw);
             Iterator<String> keys = all.keys();
             while (keys.hasNext()) {
                 String sku = keys.next();
                 JSONObject it = all.optJSONObject(sku);
                 if (it == null) continue;
+                if (!it.has("b")) {
+                    if (!memory().contains("legacyLedger." + r.code))
+                        memory().edit().putString("legacyLedger." + r.code, raw).apply();
+                    continue;
+                }
                 if (it.optInt("q", 0) > 0) r.cart.put(sku, it.optInt("q", 0));
+                r.seen.put(sku, it.optInt("b", 0));
                 if (!it.optString("n", "").isEmpty() && !r.names.has(sku)) r.names.put(sku, it.optString("n", ""));
                 if (it.optInt("v", 0) == 1) r.shown.put(sku, true);
                 if (!it.optString("u", "").isEmpty() && !r.urls.has(sku)) r.urls.put(sku, it.optString("u", ""));
@@ -8433,7 +8734,8 @@ public class MainActivity extends Activity {
                 String sku = keys.next();
                 int q = r.cart.optInt(sku, 0);
                 if (q <= 0) continue;
-                JSONObject it = new JSONObject().put("q", q).put("n", r.names.optString(sku, ""));
+                if (!r.seen.has(sku)) continue;
+                JSONObject it = new JSONObject().put("q", q).put("b", r.seen.optInt(sku, 0)).put("n", r.names.optString(sku, ""));
                 if (r.shown.optBoolean(sku, false)) it.put("v", 1);
                 String u = r.urls.optString(sku, "");
                 if (!u.isEmpty()) it.put("u", u);
@@ -8616,7 +8918,8 @@ public class MainActivity extends Activity {
         final Runnable nextItem = () -> processDropQueue(r, queue, idx + 1, then);
 
         // Сеть с rules.qty_sets и выученным запросом — повтор запроса с количеством want
-        if (r.rules.optBoolean("qty_sets") && r.learned) {
+        if (r.rules.optBoolean("qty_sets") && r.learned
+                && r.seen.optInt(item.sku, 0) <= r.cart.optInt(item.sku, 0)) {
             replayDrop(r, item, ok -> {
                 if (ok) {
                     own(r, item.sku, item.want);
@@ -8767,6 +9070,11 @@ public class MainActivity extends Activity {
 
     /** Своего этого артикула в корзине сети теперь n (0 — забыть совсем); память — в ledger. */
     private void own(CartRun r, String sku, int n) {
+        int previous = r.cart.optInt(sku, 0);
+        if (r.seen.has(sku)) {
+            try { r.seen.put(sku, Math.max(0, r.seen.optInt(sku, 0) - Math.max(0, previous - n))); }
+            catch (Exception ignored) { }
+        }
         if (n <= 0) {
             r.cart.remove(sku);
             r.urls.remove(sku);
@@ -8784,11 +9092,29 @@ public class MainActivity extends Activity {
             JSONObject done = new JSONObject()
                 .put("stamp", r.orderAt > 0 ? r.orderStamp : r.stamp).put("basket", r.basket).put("ok", ok)
                 .put("at", System.currentTimeMillis());
-            if (r.orderAt > 0) done.put("order", r.orderAt);
+            if (r.orderAt > 0) {
+                done.put("order", r.orderAt);
+                JSONObject attempt = r.rules.optJSONObject("_order_run");
+                if (ok && attempt != null && attempt.optLong("selection", 0) == r.orderAt
+                        && r.completedOrderLines > 0) {
+                    done.put("completed", r.completedOrderLines).put("run", attempt.optLong("run", 0));
+                }
+            }
             if (r.wall) done.put("wall", true);
             if (needsAddress) done.put("needsAddress", true);
             memory().edit().putString("done." + r.code, done.toString()).apply();
         } catch (Exception ignored) { }
+    }
+
+    private static boolean verifiedOrderDone(JSONObject done, int basket, String stamp, long selection,
+                                             long latest, int count, long now) {
+        if (done == null || !done.optBoolean("ok") || done.optBoolean("wall")
+                || done.optBoolean("needsAddress") || count <= 0 || latest <= 0 || selection <= 0) return false;
+        long at = done.optLong("at", 0);
+        return at > 0 && at <= now && now - at < FRESH_MS
+                && basket == done.optInt("basket", -1) && stamp.equals(done.optString("stamp", ""))
+                && selection == done.optLong("order", 0) && latest == done.optLong("run", 0)
+                && count == done.optInt("completed", 0);
     }
 
     private JSONObject doneOf(String code) {
@@ -8800,7 +9126,12 @@ public class MainActivity extends Activity {
         }
     }
 
+    private static boolean isChainActive(String code) {
+        return code != null && !"vprok".equals(code);
+    }
+
     private static int chainIndex(String code) {
+        if (!isChainActive(code)) return -1;
         for (int i = 0; i < CHAINS.length; i++) {
             if (CHAINS[i][1].equals(code)) return i;
         }
@@ -8822,13 +9153,14 @@ public class MainActivity extends Activity {
         final float y = (float) (at.optDouble("y") * k);
         if (x < 0 || y < 0 || x > view.getWidth() || y > view.getHeight()) return false;
         final long down = SystemClock.uptimeMillis();
+        final long touchEpoch = PROFILE_EPOCH.get();
         MotionEvent press = MotionEvent.obtain(down, down, MotionEvent.ACTION_DOWN, x, y, 0);
         press.setSource(InputDevice.SOURCE_TOUCHSCREEN);
         view.dispatchTouchEvent(press);
         press.recycle();
         handler.postDelayed(() -> {
-            MotionEvent release = MotionEvent.obtain(down, SystemClock.uptimeMillis(),
-                                                     MotionEvent.ACTION_UP, x, y, 0);
+            int action = touchEpoch == PROFILE_EPOCH.get() ? MotionEvent.ACTION_UP : MotionEvent.ACTION_CANCEL;
+            MotionEvent release = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, x, y, 0);
             release.setSource(InputDevice.SOURCE_TOUCHSCREEN);
             view.dispatchTouchEvent(release);
             release.recycle();
@@ -8891,12 +9223,27 @@ public class MainActivity extends Activity {
      * /static/fns-grab.js), которую сервер отдаёт только на GET.
      */
     private void call(String path, JSONObject body, Reply reply) {
-        requestApp(CookieManager.getInstance().getCookie(SERVER), path, body, reply);
+        final long epoch;
+        final String bearer;
+        synchronized (AUTH_LOCK) {
+            epoch = PROFILE_EPOCH.get();
+            bearer = apiBearerToken;
+        }
+        // The server prefers cookies over bearer. Use one identity per request.
+        final String session = bearer.isEmpty() ? CookieManager.getInstance().getCookie(SERVER) : null;
+        requestAppWithAuth(session, bearer, path, body, (status, text) -> {
+            if (epoch == PROFILE_EPOCH.get()) reply.got(status, text);
+        });
     }
 
     static void requestApp(String session, String path, JSONObject body, Reply reply) {
+        // ReceiptJob captured this cookie together with its owner. A later
+        // profile's global bearer must never redirect that job to another user.
+        requestAppWithAuth(session, "", path, body, reply);
+    }
+
+    private static void requestAppWithAuth(String session, String bearer, String path, JSONObject body, Reply reply) {
         final boolean post = body != null;
-        final String bearer = apiBearerToken;
         android.os.Handler handler = new android.os.Handler(android.os.Looper.getMainLooper());
         new Thread(() -> {
             int code = 0;
@@ -9002,7 +9349,7 @@ public class MainActivity extends Activity {
      * Проверка реального статуса входа для конкретной сети:
      * in — подтверждённый вход, out — гость, form — открыта форма ввода телефона/кода,
      * vpn/check — блокировка или проверка браузера, '' — страница ещё грузится.
-     * Для Самоката, Магнита, Пятёрочки, Перекрёстка и Впрок проверяются реальные токены/сессия,
+     * Для Самоката, Магнита, Пятёрочки и Перекрёстка проверяются реальные токены/сессия,
      * чтобы гостевые куки или текст меню никогда не принимались за вход.
      */
     private static String loginStateJs(String chain) {
@@ -9057,12 +9404,6 @@ public class MainActivity extends Activity {
             "if(mc){var sj=JSON.parse(decodeURIComponent(mc[1]));var tk=sj&&sj.accessToken;" +
             "if(tk&&tk.indexOf('.')>0){var pp=JSON.parse(atob(tk.split('.')[1].replace(/-/g,'+').replace(/_/g,'/')));" +
             "if(pp&&(pp.isAnonymous===false||pp.phone||pp.phoneNumber)) return 'in';}}}catch(e){}}" +
-            "if(chain==='vprok'){" +
-            "if(window.__kzAuth&&window.__kzAuth.c==='vprok'&&Date.now()-window.__kzAuth.at<4000){" +
-            "if(window.__kzAuth.ok&&!guest&&!hasForm) return 'in';}else if(!window.__kzAuthBusy&&!guest&&!hasForm){" +
-            "window.__kzAuthBusy=1;fetch('/web/api/v1/checkout/dropDownV2',{credentials:'include'})" +
-            ".then(function(r){window.__kzAuth={c:'vprok',ok:r.status===200,at:Date.now()};window.__kzAuthBusy=0;})" +
-            ".catch(function(){window.__kzAuthBusy=0;});}}" +
             "if(inside&&!guest&&!hasForm) return 'in';" +
             "if(hasForm) return 'form';" +
             "return guest?'out':'';})(" + JSONObject.quote(chain) + ")";
@@ -9461,8 +9802,10 @@ public class MainActivity extends Activity {
      */
     private void post(String path, JSONObject body, String number, String what, String words) {
         setChainButtons(false);
-        final String session = CookieManager.getInstance().getCookie(SERVER);
-        final String bearer = apiBearerToken;
+        final long epoch;
+        final String bearer;
+        synchronized (AUTH_LOCK) { epoch = PROFILE_EPOCH.get(); bearer = apiBearerToken; }
+        final String session = bearer.isEmpty() ? CookieManager.getInstance().getCookie(SERVER) : null;
         new Thread(() -> {
             int code;
             String text = "";
@@ -9485,12 +9828,15 @@ public class MainActivity extends Activity {
                 conn.disconnect();
             } catch (Exception e) {
                 final String why = e.getMessage();
-                handler.post(() -> done(Sign.FAIL, "", "сервер недоступен: " + why, "Сервер недоступен: " + why));
+                handler.post(() -> {
+                    if (epoch == PROFILE_EPOCH.get()) done(Sign.FAIL, "", "сервер недоступен: " + why, "Сервер недоступен: " + why);
+                });
                 return;
             }
             final int status = code;
             final String answer = text;
             handler.post(() -> {
+                if (epoch != PROFILE_EPOCH.get()) return;
                 if (status == 200) {
                     done(Sign.DONE, number, what, words);
                 } else if (status == 401 || status == 302 || status == 303) {

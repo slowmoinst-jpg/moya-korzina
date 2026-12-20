@@ -739,16 +739,24 @@ def _pairs(choices: list[dict]) -> list[tuple[str, str]]:
     return [(m["store_code"], str(m["sku"])) for m in choices if m["trusted"] and m["row"]]
 
 
-def _own_items(product, conn) -> set[int]:
+def _own_items(product, conn, *, active_only: bool = False) -> set[int]:
     """Единые товары с собственным доверенным штрихкодом товара — он главнее моста."""
     code = _trusted(product.barcode)
-    return {int(r["item_id"]) for r in store.rows_by_gtin({code}, conn)} if code else set()
+    from app import chains
+
+    return {int(r["item_id"]) for r in store.rows_by_gtin({code}, conn)
+            if not active_only or chains.is_active(r["chain"])} if code else set()
 
 
 def _rows_of_item(item_id: int, conn, cache: dict | None = None) -> list[dict]:
     if cache is not None and item_id in cache:
         return cache[item_id]
-    rows = store.item_rows(item_id, conn)[:ROWS_LIMIT]
+    # Сначала действующие строки. Архив помогает сохранить прежнюю привязку только
+    # когда у номера больше нет действующих строк и сравнить пока не с чем.
+    rows = store.item_rows(item_id, conn)
+    if not rows:
+        rows = store.item_rows(item_id, conn, include_disabled=True)
+    rows = rows[:ROWS_LIMIT]
     if cache is not None:
         cache[item_id] = rows
     return rows
@@ -758,7 +766,8 @@ def _exists(item_id: int, conn) -> bool:
     return conn.execute("SELECT 1 FROM catalog_items WHERE id=?", (int(item_id),)).fetchone() is not None
 
 
-def _retired_items(person: list[matching.Row], conn, pairs=(), codes=()) -> set[int]:
+def _retired_items(person: list[matching.Row], conn, pairs=(), codes=(), *,
+                   active_only: bool = False) -> set[int]:
     """Единые товары, на которые указывают якоря, на ночь выпавшие из обхода.
 
     Якорь (артикул человека, штрихкод) снят с витрины — это не повод рвать связь
@@ -766,8 +775,12 @@ def _retired_items(person: list[matching.Row], conn, pairs=(), codes=()) -> set[
     жив и хоть одна живая строка товара сильно сходится со снятой: пока строка спала,
     её номер мог уйти к другому товару.
     """
+    from app import chains
+
     out: set[int] = set()
     for row in store.retired_rows(pairs, codes, conn):
+        if active_only and not chains.is_active(row["chain"]):
+            continue
         alive = store.resolve_alias(row["number"], conn)
         if alive is None or alive in out or not _exists(alive, conn):
             continue
@@ -775,29 +788,33 @@ def _retired_items(person: list[matching.Row], conn, pairs=(), codes=()) -> set[
         # Снимка названия у снятой строки нет — значит, строгий суд (находка №14).
         if person and _disputed(person, before, strict=True):
             continue
-        rows = [_prep(r) for r in _rows_of_item(alive, conn)]
+        rows = [_prep(r) for r in _rows_of_item(alive, conn)
+                if not active_only or chains.is_active(r["chain"])]
         vocab = matching.brand_vocabulary(rows + [before])
         if any(_strong(_judge(before, r, vocab)) for r in rows):
             out.add(alive)
     return out
 
 
-def _anchored(product, mappings: list[dict], choices: list[dict], person, conn
+def _anchored(product, mappings: list[dict], choices: list[dict], person, conn, *, active_only: bool = False
               ) -> tuple[set[int], set[int]]:
     """Единые товары, на которые указывают штрихкоды и мост товара человека."""
+    from app import chains
+
     codes = _codes(product, mappings, choices)
-    by_code = {int(r["item_id"]) for r in store.rows_by_gtin(codes, conn)} if codes else set()
+    by_code = {int(r["item_id"]) for r in store.rows_by_gtin(codes, conn)
+               if not active_only or chains.is_active(r["chain"])} if codes else set()
     by_sku = {int(m["row"]["item_id"]) for m in choices if m["trusted"] and m["row"]}
     if codes and not by_code:
-        by_code = _retired_items(person, conn, codes=codes)
+        by_code = _retired_items(person, conn, codes=codes, active_only=active_only)
     if not by_sku:
         dormant = [(m["store_code"], str(m["sku"])) for m in choices if m["trusted"] and not m["row"]]
         if dormant:
-            by_sku = _retired_items(person, conn, pairs=dormant)
+            by_sku = _retired_items(person, conn, pairs=dormant, active_only=active_only)
     return by_code, by_sku
 
 
-def _weaken_on_codes(found: Found, codes: set[str], conn) -> Found:
+def _weaken_on_codes(found: Found, codes: set[str], conn, *, active_only: bool = False) -> Found:
     """Спор настоящих штрихкодов делает связь по словам слабой (ревью 18.10.2026).
 
     У товара человека свой настоящий код, у строк единого товара — свои, и ни один
@@ -807,7 +824,10 @@ def _weaken_on_codes(found: Found, codes: set[str], conn) -> Found:
     """
     if not found.strong or not codes:
         return found
-    theirs = {c for c in (_trusted(r.get("barcode")) for r in _rows_of_item(found.item_id, conn)) if c}
+    from app import chains
+
+    theirs = {c for c in (_trusted(r.get("barcode")) for r in _rows_of_item(found.item_id, conn)
+                           if not active_only or chains.is_active(r["chain"])) if c}
     if theirs and not (theirs & codes):
         return replace(found, strong=False)
     return found
@@ -816,16 +836,19 @@ def _weaken_on_codes(found: Found, codes: set[str], conn) -> Found:
 def find_master(product, raw_names: list[str], mappings: list[dict], conn,
                 person: list[matching.Row] | None = None) -> Found | str | None:
     """Единый товар для товара человека. DOUBTFUL — есть, но не однозначно; None — нет."""
+    from app import chains
+
     person = _rows_of_person(product, raw_names) if person is None else person
+    mappings = [m for m in mappings if chains.is_active(m["store_code"])]
     # Противоположные разновидности в строках чека сводят товар в один: собственный
     # штрихкод его не решает — код помнит только первая загруженная строка (находка №3).
-    own = set() if _variants_conflict(product) else _own_items(product, conn)
+    own = set() if _variants_conflict(product) else _own_items(product, conn, active_only=True)
     if len(own) == 1:
         return Found(next(iter(own)), "barcode", 1.0, True)
     if len(own) > 1:
         return DOUBTFUL
     choices = _choices(product, mappings, person, conn)
-    by_code, by_sku = _anchored(product, mappings, choices, person, conn)
+    by_code, by_sku = _anchored(product, mappings, choices, person, conn, active_only=True)
     if len(by_code) > 1 or len(by_sku) > 1 or (by_code and by_sku and by_code != by_sku):
         return DOUBTFUL
     if by_code:
@@ -834,7 +857,7 @@ def find_master(product, raw_names: list[str], mappings: list[dict], conn,
         return Found(next(iter(by_sku)), "bridge", 0.95, True)
     found = _by_words(product, raw_names, conn, person)
     if isinstance(found, Found):
-        found = _weaken_on_codes(found, _codes(product, mappings, choices), conn)
+        found = _weaken_on_codes(found, _codes(product, mappings, choices), conn, active_only=True)
     return found
 
 
@@ -924,7 +947,9 @@ def _by_words(product, raw_names: list[str], conn,
             if not matching.compatible(_fit(mine, cand), cand):
                 continue
             if cid not in prepared:
-                prepared[cid] = [_prep(r) for r in _rows_of_item(cid, conn, cache)]
+                from app import chains
+                prepared[cid] = [_prep(r) for r in _rows_of_item(cid, conn, cache)
+                                 if chains.is_active(r["chain"])]
             verdict = _item_verdict(mine, cand, prepared[cid], vocab)
             source = variants.get(cid)
             if source is not None and not _conflict(mine, prepared[cid]):
@@ -1267,7 +1292,7 @@ def _wake(product, alive: int, method: str, weak: bool, raw_names: list[str],
     since = store.asleep_since(alive, conn)
     stale = bool(since) and since < _days_ago(SLEEP_DAYS)
     choices = _choices(product, mappings, person, conn)
-    by_code, by_sku = _anchored(product, mappings, choices, person, conn)
+    by_code, by_sku = _anchored(product, mappings, choices, person, conn, active_only=True)
     targets = by_code | by_sku
     if targets:
         if len(targets) == 1 and _anchor_agrees(person, next(iter(targets)), conn):
@@ -1295,17 +1320,34 @@ def _recheck(product, current: dict, raw_names: list[str], mappings: list[dict],
     товаром). Слабая связь ищется заново (search): база растёт, и точная строка могла
     появиться.
     """
+    from app import chains
+
     method = (current.get("method") or "").rstrip("?")
     weak = (current.get("method") or "").endswith("?")
     alive = store.resolve_alias(current["master_id"], conn)
-    if alive is not None and alive in _own_items(product, conn):
-        return Found(alive, "barcode", 1.0, True)
+    if alive is not None:
+        active_rows = store.item_rows(alive, conn)
+        if not active_rows:
+            # Товар мог исчезнуть с витрины ещё до отключения сети.
+            old_rows = conn.execute(
+                "SELECT chain FROM chain_products WHERE item_id=? OR (item_id IS NULL AND prev_item_id=?)",
+                (alive, alive))
+            if any(not chains.is_active(r["chain"]) for r in old_rows):
+                # Архивный номер сохраняем, пока ему нет сильной замены в действующем каталоге.
+                fresh = find_master(product, raw_names, mappings, conn, person)
+                if isinstance(fresh, Found) and fresh.strong:
+                    return fresh
+                return Found(alive, method or "words", 1.0, not weak)
+        if alive in _own_items(product, conn, active_only=True):
+            return Found(alive, "barcode", 1.0, True)
+        if not active_rows and alive in _own_items(product, conn):
+            return Found(alive, "barcode", 1.0, True)
     found: Found | None = None
     if alive is not None:
         if not _exists(alive, conn):
             return _wake(product, alive, method, weak, raw_names, mappings, person, conn)
         choices = _choices(product, mappings, person, conn)
-        by_code, by_sku = _anchored(product, mappings, choices, person, conn)
+        by_code, by_sku = _anchored(product, mappings, choices, person, conn, active_only=True)
         if (by_code and alive not in by_code) or (by_sku and alive not in by_sku):
             found = None
         elif by_code:
@@ -1490,7 +1532,7 @@ def link_soon(phone: str | None, sync: bool = False) -> bool:
     привязанных (пачки чеков ФНС приходят каждые несколько секунд, а первый проход идёт
     десятки — ревью 18.10.2026). Возвращает, запущен ли новый поток.
     """
-    from app import config
+    from app import chains, config
 
     if not phone or not config.get("catalog.autolink", True):
         return False
@@ -1509,7 +1551,7 @@ def link_soon(phone: str | None, sync: bool = False) -> bool:
             users.open_workspace(phone)
             while True:
                 link_products(sync=mode)
-                if config.get("catalog.vprok_search", True):
+                if chains.is_active("vprok") and config.get("catalog.vprok_search", True):
                     try:        # артикулы Впрока — поиском его витрины: карта сайта неполна (vprokfind.py)
                         from app.catalog import vprokfind
 

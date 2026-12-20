@@ -380,14 +380,13 @@ def test_worker_defaults():
     # штрихкоды одним ответом, у Перекрёстка — каталог без цен из карты сайта.
     # Fix Price добавлен 20.09.2026: цены и наличие, но только через наш браузер.
     assert set(worker.chains()) == {"magnit", "dixy", "vkusvill", "lenta", "metro",
-                                    "perekrestok", "vprok", "monetka", "fixprice",
+                                    "perekrestok", "monetka", "fixprice",
                                     "pyaterochka", "samokat"}
     # Порядок здесь не косметика. Обход идёт по очереди и обрывается любой выкладкой,
-    # поэтому сети С ЦЕНАМИ обязаны стоять раньше бесценных. Замер 20.09.2026: vprok и
-    # monetka стояли в хвосте и не собрались НИ РАЗУ, в базе у обоих было по нулям.
+    # поэтому сети С ЦЕНАМИ обязаны стоять раньше бесценных.
     order = worker.chains()
     withprices = max(order.index(c) for c in ("magnit", "metro", "fixprice"))
-    nameonly = min(order.index(c) for c in ("perekrestok", "vprok", "monetka"))
+    nameonly = min(order.index(c) for c in ("perekrestok", "monetka"))
     assert withprices < nameonly, "сети с ценами должны обходиться раньше бесценных"
     planned = worker._next_run("03:30")
     assert (planned.hour, planned.minute) == (3, 30)

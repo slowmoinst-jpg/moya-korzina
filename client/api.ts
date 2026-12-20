@@ -1,4 +1,6 @@
 import { searchPhoton } from '../src/shared/addressSearch';
+import { isAvailableStore } from '../src/shared/storeAvailability';
+import { availableSearchResult, availableWorkspace } from './utils/availableStores';
 import { KorzinaBridge } from './device';
 import { loadCachedAuth, loadSessionToken, saveSessionToken, signedOutLocally } from './storage';
 import type {
@@ -233,6 +235,7 @@ export async function fetchSyncSnapshot(): Promise<WorkspaceSnapshot> {
 }
 
 export function snapshotSyncBody(snapshot: WorkspaceSnapshot): string {
+  snapshot = availableWorkspace(snapshot);
   return JSON.stringify({
       workspacePhone: snapshot.phone,
       products: snapshot.products,
@@ -259,6 +262,7 @@ export async function pushSyncSnapshot(snapshot: WorkspaceSnapshot, body = snaps
 }
 
 export async function requestCartLink(store: string, basket: number, stamp: string, productIds: number[]) {
+  if (!isAvailableStore(store)) throw new Error('Выберите другой магазин');
   return requestJson<{ url: string; stamp: string }>('/api/cart-link', {
     method: 'POST', body: JSON.stringify({ store, basket, stamp, productIds }),
   });
@@ -285,10 +289,11 @@ export async function fetchLiveRuns(opts?: {
 }
 
 export async function searchServerCatalog(q: string, store?: string): Promise<SearchResultItem[]> {
+  if (store && !isAvailableStore(store)) return [];
   const data = await requestJson<{ ok: boolean; results: SearchResultItem[] }>(
     `/api/search?q=${encodeURIComponent(q)}${store ? `&store=${encodeURIComponent(store)}` : ''}`
   );
-  return data.results || [];
+  return (data.results || []).map(availableSearchResult);
 }
 
 function replacementParams(stores: string[], unit: string, exclude: number) {
@@ -320,16 +325,20 @@ export async function repeatOtherReceipt(key: string) {
 }
 
 export async function searchReplacements(q: string, stores: string[], unit: string, exclude: number) {
+  if (stores.some((store) => !isAvailableStore(store))) return { results: [], observedStores: [] };
   const params = replacementParams(stores, unit, exclude);
   params.set('q', q);
-  return requestJson<{ results: SearchResultItem[]; observedStores?: string[] }>('/api/replacements?' + params);
+  const result = await requestJson<{ results: SearchResultItem[]; observedStores?: string[] }>('/api/replacements?' + params);
+  return { ...result, results: result.results.map(availableSearchResult),
+    observedStores: result.observedStores?.filter(isAvailableStore) };
 }
 
 export async function confirmReplacement(row: SearchResultItem, store: string, exclude: number) {
+  if (!isAvailableStore(store)) throw new Error('Выберите другой магазин');
   const params = replacementParams([store], row.product.unit, exclude);
   params.set('sku', row.prices[store].sku);
   params.set('product', String(row.product.id));
-  return (await requestJson<{ item: SearchResultItem }>('/api/replacements?' + params, { method: 'POST' })).item;
+  return availableSearchResult((await requestJson<{ item: SearchResultItem }>('/api/replacements?' + params, { method: 'POST' })).item);
 }
 
 export const getFnsStatus = () => requestJson<{

@@ -40,11 +40,9 @@ def _workplace(body: dict) -> str:
     if body.get("workplace") and body.get("secret"):
         return api._unlock(body)
 
-    phone = auth.current_phone()
-    if not phone:
-        from app.web import spa_api
+    from app.web import spa_api
 
-        phone = spa_api.phone_from_bearer()
+    phone = spa_api.current_spa_phone(restore_session=False)
     if phone:
         users.activate(phone)
         return phone

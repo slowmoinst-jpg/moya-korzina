@@ -1,5 +1,7 @@
 import { connected as connectedStore, storeKey } from './utils/checkout';
 import { linePrice } from './utils/linePrice';
+import { isAvailableStore } from '../src/shared/storeAvailability';
+import { searchPrice } from '../src/shared/searchPrice';
 import { purchasedProducts, rankProducts } from '../src/shared/searchRank';
 import {
   chooseBestVariant,
@@ -81,7 +83,7 @@ export function getActiveBasketItems(ws: WorkspaceSnapshot, basketId: number | n
     return {
       product_id: it.product_id,
       name: prod?.title || prod?.name || 'Товар',
-      preferredStore: it.preferred_store,
+      preferredStore: isAvailableStore(it.preferred_store) ? it.preferred_store : null,
       unit: prod?.unit || 'pcs',
       weight_g: prod?.weight_g ?? null,
       qty: it.qty,
@@ -148,6 +150,7 @@ export function buildBoardClient(
     const adjust: Record<string, number> = {};
 
     for (const [code, snap] of Object.entries(storePrices)) {
+      if (!isAvailableStore(code)) continue;
       if (item.preferredStore && item.preferredStore !== code) continue;
       if (!usablePrice(ws, snap)) continue;
       const found = linePrice(item, item.qty, snap, code);
@@ -444,7 +447,7 @@ export function buildOrdersClient(ws: WorkspaceSnapshot): OrderEntry[] {
   const map = new Map<string, OrderEntry>();
 
   for (const row of ws.history) {
-    if (!ORDERABLE_STORES.has(row.store_code)) continue;
+    if (!ORDERABLE_STORES.has(row.store_code) && row.store_code !== 'vprok') continue;
     const key = row.receipt_key || `${row.date}|${row.store_code}`;
     let order = map.get(key);
     if (!order) {
@@ -496,17 +499,18 @@ export function localSearchProducts(ws: WorkspaceSnapshot, query: string, limit 
   if (q.length < 2) return [];
   const tokens = q.split(/\s+/).filter(Boolean);
   const connected = Object.entries(ws.connections || {})
-    .filter(([, conn]) => connectedStore(conn))
+    .filter(([code, conn]) => isAvailableStore(code) && connectedStore(conn))
     .map(([code]) => code);
   const out: SearchResultItem[] = [];
   for (const p of ws.products) {
     if (!p.active) continue;
     const hay = normalize(`${p.title || ''} ${p.name} ${p.brand || ''}`);
     if (!tokens.every((t) => hay.includes(t)) && normalize(p.category || '') !== q) continue;
-    const rawPrices = ws.prices[String(p.id)] || {};
+    const rawPrices = Object.fromEntries(Object.entries(ws.prices[String(p.id)] || {})
+      .filter(([code]) => isAvailableStore(code)));
     const prices = Object.fromEntries(Object.entries(rawPrices).filter(([code, price]) =>
-      (!connected.length || connected.includes(code)) && usablePrice(ws, price)));
-    const chainsCount = Object.values(prices).filter(p => p.in_stock && p.price > 0).length;
+      isAvailableStore(code) && (!connected.length || connected.includes(code)) && usablePrice(ws, price)));
+    const chainsCount = Object.values(prices).filter(p => p.in_stock && searchPrice(p)).length;
     if (connected.length > 0 && Object.keys(rawPrices).length > 0 && chainsCount === 0) continue;
     const parts: string[] = [];
     if (p.weight_g) parts.push(`${Math.round(p.weight_g)} г`);
@@ -581,6 +585,7 @@ export function computeSingleStoreTotals(
   for (const it of items) {
     const pMap = ws.prices[String(it.product_id)] || {};
     for (const [code, snap] of Object.entries(pMap)) {
+      if (!isAvailableStore(code)) continue;
       if (!snap.in_stock || (it.preferredStore && it.preferredStore !== code)) continue;
       if (!usablePrice(ws, snap)) continue;
       const found = linePrice(it, it.qty, snap, code);

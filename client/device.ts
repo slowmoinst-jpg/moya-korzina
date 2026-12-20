@@ -1,3 +1,5 @@
+import { isAvailableStore } from '../src/shared/storeAvailability';
+
 interface RawKorzinaBridge {
   info?: () => string;
   updateApp?: () => boolean;
@@ -12,6 +14,7 @@ interface RawKorzinaBridge {
   collect?: (json: string) => string;
   busy?: () => string;
   ordered?: (json: string) => boolean;
+  orderResults?: (json: string) => string;
 }
 
 declare global {
@@ -53,6 +56,7 @@ export const KorzinaBridge = {
   },
 
   openStore(code: string): boolean {
+    if (!isAvailableStore(code)) return false;
     const k = rawBridge();
     if (!k || typeof k.openStore !== 'function') return false;
     try {
@@ -63,6 +67,7 @@ export const KorzinaBridge = {
   },
 
   openCart(code: string, lines: unknown[], link: string | null, ready: boolean, basket: number): boolean {
+    if (!isAvailableStore(code)) return false;
     try {
       const bridge = rawBridge();
       if (!bridge?.openStore) return false;
@@ -81,12 +86,14 @@ export const KorzinaBridge = {
   },
 
   loginForCheckout(code: string): boolean {
+    if (!isAvailableStore(code)) return false;
     const k = rawBridge();
     if (!k?.loginForCheckout) return this.login(code);
     try { return k.loginForCheckout(code) === true; } catch { return false; }
   },
 
   login(code: string): boolean {
+    if (!isAvailableStore(code)) return false;
     const k = rawBridge();
     if (k && typeof k.login === 'function') {
       try {
@@ -146,12 +153,23 @@ export const KorzinaBridge = {
     try {
       const parsed = JSON.parse(k.busy()) as { going?: string[]; soon?: string[] };
       return {
-        going: Array.isArray(parsed.going) ? parsed.going : [],
-        soon: Array.isArray(parsed.soon) ? parsed.soon : [],
+        going: Array.isArray(parsed.going) ? parsed.going.filter(isAvailableStore) : [],
+        soon: Array.isArray(parsed.soon) ? parsed.soon.filter(isAvailableStore) : [],
       };
     } catch {
       return { going: [], soon: [] };
     }
+  },
+
+  orderResults(selection: string): string[] {
+    const k = rawBridge();
+    if (typeof k?.orderResults !== 'function') return [];
+    try {
+      const confirmed: unknown = JSON.parse(k.orderResults(selection));
+      return Array.isArray(confirmed) ? confirmed.filter(
+        (code): code is string => typeof code === 'string' && isAvailableStore(code)
+      ) : [];
+    } catch { return []; }
   },
 
   ordered(payload: unknown): boolean {

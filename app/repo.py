@@ -6,8 +6,15 @@ import math
 import sqlite3
 from datetime import datetime
 
+from app import chains
 from app.db import get_conn, init_db  # noqa: F401  (init_db реэкспортируется для UI)
 from app.models import Card, Offer, Product, Store
+
+
+# Активный ассортимент и скидки не включают закрытые сети. История покупок
+# по-прежнему читает все строки stores, в том числе из старых баз.
+_INACTIVE = tuple(chains.INACTIVE)
+_ACTIVE_STORE = "LOWER(TRIM(s.code)) NOT IN (" + ",".join("?" for _ in _INACTIVE) + ")"
 
 
 def NOW() -> str:
@@ -76,14 +83,14 @@ def _store(r) -> Store:
 
 def list_stores() -> list[Store]:
     with get_conn() as c:
-        return [_store(r) for r in c.execute("SELECT * FROM stores ORDER BY id")]
+        return [_store(r) for r in c.execute("SELECT * FROM stores ORDER BY id") if chains.is_active(r["code"])]
 
 
 def get_store(code_or_id: str | int) -> Store | None:
     field = "code" if isinstance(code_or_id, str) else "id"
     with get_conn() as c:
         r = c.execute("SELECT * FROM stores WHERE " + field + " = ?", (code_or_id,)).fetchone()
-    return _store(r) if r else None
+    return _store(r) if r and chains.is_active(r["code"]) else None
 
 
 # ---------- cards & offers ----------
@@ -121,9 +128,10 @@ def _offer(r) -> Offer:
 
 
 def list_offers(store_id: int | None = None) -> list[Offer]:
-    sql = "SELECT * FROM offers" + (" WHERE store_id = ?" if store_id else "") + " ORDER BY percent DESC"
+    sql = (f"SELECT o.* FROM offers o JOIN stores s ON s.id=o.store_id WHERE {_ACTIVE_STORE}"
+           + (" AND o.store_id=?" if store_id else "") + " ORDER BY o.percent DESC")
     with get_conn() as c:
-        return [_offer(r) for r in c.execute(sql, (store_id,) if store_id else ())]
+        return [_offer(r) for r in c.execute(sql, _INACTIVE + ((store_id,) if store_id else ()))]
 
 
 def offers_for_store(store_id: int, day: str | None = None) -> list[Offer]:
@@ -364,12 +372,12 @@ def confirmed_mapping(product_id: int, store_id: int, real_only: bool = False) -
         r = c.execute(
             "SELECT sp.* FROM product_mapping m JOIN store_products sp ON sp.id = m.store_product_id"
             " JOIN stores s ON s.id = sp.store_id"
-            f" WHERE m.product_id=? AND sp.store_id=? AND m.confirmed=1{skip}"
+            f" WHERE m.product_id=? AND sp.store_id=? AND m.confirmed=1{skip} AND {_ACTIVE_STORE}"
             # Подтверждений у товара в одном магазине может быть несколько: прежнее
             # на артикул-заглушку из резервного CSV и новое на настоящий код сети.
             # Без порядка побеждало произвольное — на деле старое, и ссылка на корзину
             # не строилась, потому что сеть своего же товара по заглушке не узнаёт.
-            " ORDER BY m.confirmed_at DESC, sp.id DESC LIMIT 1", (product_id, store_id)).fetchone()
+            " ORDER BY m.confirmed_at DESC, sp.id DESC LIMIT 1", (product_id, store_id, *_INACTIVE)).fetchone()
     return dict(r) if r else None
 
 
@@ -389,8 +397,8 @@ def product_mappings(product_id: int) -> list[dict]:
             " FROM product_mapping m"
             " JOIN store_products sp ON sp.id = m.store_product_id"
             " JOIN stores s ON s.id = sp.store_id"
-            " WHERE m.product_id=? AND m.confirmed=1 ORDER BY m.confirmed_at DESC, sp.id DESC",
-            (product_id,)).fetchall()
+            f" WHERE m.product_id=? AND m.confirmed=1 AND {_ACTIVE_STORE}"
+            " ORDER BY m.confirmed_at DESC, sp.id DESC", (product_id, *_INACTIVE)).fetchall()
     return [dict(r) for r in rows]
 
 
@@ -440,7 +448,9 @@ def drop_base_links(product_id: int) -> None:
         have = {r["name"] for r in c.execute("PRAGMA table_info(product_mapping)")}
         if "method" not in have:
             return
-        c.execute("DELETE FROM product_mapping WHERE product_id=? AND method='master'", (product_id,))
+        c.execute("DELETE FROM product_mapping WHERE product_id=? AND method='master'"
+                  " AND store_product_id IN (SELECT sp.id FROM store_products sp"
+                  f" JOIN stores s ON s.id=sp.store_id WHERE {_ACTIVE_STORE})", (product_id, *_INACTIVE))
         c.commit()
 
 
@@ -493,7 +503,8 @@ def real_pairs(product_ids) -> set[tuple[int, int]]:
             "SELECT DISTINCT m.product_id, sp.store_id FROM product_mapping m"
             " JOIN store_products sp ON sp.id = m.store_product_id"
             " JOIN stores s ON s.id = sp.store_id"
-            f" WHERE m.confirmed=1 AND m.product_id IN ({marks}) AND {real_sku_sql()}", ids)}
+            f" WHERE m.confirmed=1 AND m.product_id IN ({marks}) AND {real_sku_sql()}"
+            f" AND {_ACTIVE_STORE}", (*ids, *_INACTIVE))}
 
 
 def coverage(basket_id: int) -> list[dict]:
@@ -546,7 +557,7 @@ def mapping_matrix(real_only: bool = False) -> dict[tuple[int, int], bool]:
                          " FROM product_mapping m"
                          " JOIN store_products sp ON sp.id = m.store_product_id"
                          " JOIN stores s ON s.id = sp.store_id"
-                         " GROUP BY m.product_id, sp.store_id").fetchall()
+                         f" WHERE {_ACTIVE_STORE} GROUP BY m.product_id, sp.store_id", _INACTIVE).fetchall()
     return {(r["product_id"], r["store_id"]): bool(r["confirmed"]) for r in rows}
 
 

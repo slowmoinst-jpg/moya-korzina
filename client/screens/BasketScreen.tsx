@@ -10,6 +10,7 @@ import {
   wholeText,
 } from '../../src/shared/format';
 import { purchasedProducts, rankProducts } from '../../src/shared/searchRank';
+import { searchPrice } from '../../src/shared/searchPrice';
 import {
   confirmReplacement,
   searchReplacements,
@@ -48,6 +49,7 @@ import {
 import { getUnconfirmedStores, reportTime } from '../utils/unconfirmed';
 import {
   buildVariantOptions,
+  chargedQuantity,
   getStoreThresholdInfo,
   getStoreTopupSuggestions,
   pluralGoods,
@@ -305,14 +307,15 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
     [ws.storePerks, ws.storeQuotes, parts]
   );
 
-  const minPriceInfo = (pid: number): { price: number; storeName: string } | null => {
+  const minPriceInfo = (pid: number): { price: number; storeName: string; perKg: boolean } | null => {
     const pMap = ws.prices[String(pid)];
     if (!pMap) return null;
-    let best: { price: number; storeName: string } | null = null;
+    let best: { price: number; storeName: string; perKg: boolean } | null = null;
     for (const [code, snap] of Object.entries(pMap)) {
-      if (!snap.in_stock) continue;
-      if (!best || snap.price < best.price) {
-        best = { price: snap.price, storeName: storeNameByCode.get(code) || code };
+      const displayed = searchPrice(snap);
+      if (!snap.in_stock || !displayed) continue;
+      if (!best || displayed.value < best.price) {
+        best = { price: displayed.value, perKg: displayed.perKg, storeName: storeNameByCode.get(code) || code };
       }
     }
     return best;
@@ -398,7 +401,7 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
       const matchesTargetStore = (row: SearchResultItem) => {
         if (!searchTargetStore) return true;
         const offer = row.prices[searchTargetStore];
-        return Boolean(offer?.in_stock && offer.price > 0);
+        return Boolean(offer?.in_stock && searchPrice(offer));
       };
       try {
         let rows: SearchResultItem[];
@@ -412,7 +415,7 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
               .map((r) => {
                 const prices = Object.fromEntries(
                   Object.entries(r.prices).filter(
-                    ([code, p]) => stores.includes(code) && p.in_stock && p.price > 0
+                    ([code, p]) => stores.includes(code) && p.in_stock && searchPrice(p)
                   )
                 );
                 return { ...r, prices, available: true };
@@ -442,7 +445,7 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
                 .map((r) => {
                   const prices = Object.fromEntries(
                     Object.entries(r.prices).filter(
-                      ([code, p]) => stores.includes(code) && p.in_stock && p.price > 0
+                      ([code, p]) => stores.includes(code) && p.in_stock && searchPrice(p)
                     )
                   );
                   return { ...r, prices, available: true, small: 'По прошлым ценам' };
@@ -756,12 +759,6 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
       <div className="ub-split-rows">
         {storeItems.map(({ item, linePrice, note }) => {
           const isLastUnit = item.qty <= stepForUnit(item.unit) + 1e-9;
-          const weightText = item.weight_g
-            ? item.weight_g >= 1000
-              ? `${num(item.weight_g / 1000, 1)} кг`
-              : `${Math.round(item.weight_g)} г`
-            : unitLabel(item.unit);
-
           return (
             <div key={item.product_id} className="ub-split-row">
               <div className="ub-split-thumb">
@@ -775,10 +772,10 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
                       <span className="ub-row-price num">
                         <MoneyWhole value={linePrice} />
                       </span>
-                      {!note && <span>·</span>}
+                      {!note && <span>за {chargedQuantity(item)}</span>}
                     </>
                   )}
-                  {!note && <span>{weightText}</span>}
+                  {!note && linePrice === undefined && <span>{qtyLabel(item.qty, item.unit)}</span>}
                 </div>
                 {note && <div className="ub-pack-note">{note}</div>}
               </div>
@@ -823,11 +820,6 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
       </div>
     );
   };
-
-  const savingsVsBaseline =
-    chosen && !missingItems.length && board.baseline > chosen.total + 5
-      ? Math.round(board.baseline - chosen.total)
-      : 0;
 
   const primaryCtaLabel = ws.isDemo ? 'Демо · Войти' :
     parts.length > 1 ? 'К магазинам →' : 'К оформлению →';
@@ -1407,7 +1399,7 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
                       <span className="hc-price">
                         {info ? (
                           <>
-                            от <MoneyWhole value={info.price} />
+                            от <MoneyWhole value={info.price} />{info.perKg ? ' /кг' : ''}
                           </>
                         ) : (
                           unitLabel(h.unit)
@@ -1443,7 +1435,6 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
             </span>
             <span className="ub-total-sub">
               <span>Расчёт</span>
-              {savingsVsBaseline > 0 && <span>· −{wholeText(savingsVsBaseline)}</span>}
               <Icon name="down" className="i ub-i-xs" />
             </span>
           </button>

@@ -72,12 +72,18 @@ def resolve(store_name: str | None, sender: str | None = None) -> str | None:
     return None
 
 
+INACTIVE = frozenset({"vprok"})
+
+
+def is_active(code: str) -> bool:
+    """История закрытой сети остаётся в базе, но новые покупки в неё не отправляем."""
+    return str(code).strip().lower() not in INACTIVE
+
+
 def orderable() -> set[str]:
     """Сети, чеки которых становятся заказами."""
     value = config.get("orders.chains")
-    if not value:
-        return set(DEFAULT_ORDERABLE)
-    return {str(code) for code in value}
+    return {str(code) for code in (value or DEFAULT_ORDERABLE) if is_active(code)}
 
 
 def accepts(store_name: str | None = None, store_code: str | None = None) -> bool:
@@ -157,7 +163,7 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
-__all__ = ["resolve", "shared", "orderable", "accepts", "settle", "SIGNS", "SHARED",
+__all__ = ["resolve", "shared", "INACTIVE", "is_active", "orderable", "accepts", "settle", "SIGNS", "SHARED",
            "DEFAULT_ORDERABLE"]
 
 if __name__ == "__main__":

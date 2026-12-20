@@ -100,6 +100,10 @@ class Shop:
         self.xsrf = ""
 
     def open(self) -> None:
+        from app import chains
+
+        if not chains.is_active(CHAIN):
+            raise CrawlBlocked("сеть отключена")
         r = http_get(HOST + "/", self.pace, timeout=30, accept="text/html,*/*;q=0.8", headers=HEADERS)
         jar = requests.cookies.RequestsCookieJar()
         for hop in (*r.history, r):
@@ -109,6 +113,10 @@ class Shop:
             raise CrawlBlocked(f"{HOST}: главная не дала XSRF-TOKEN")
 
     def search(self, text: str, page: int = 1) -> dict:
+        from app import chains
+
+        if not chains.is_active(CHAIN):
+            raise CrawlBlocked("сеть отключена")
         for again in (True, False):
             if self.jar is None:
                 self.open()
@@ -211,8 +219,13 @@ def _wanted(products: list[Product], shop_id: int, force: bool) -> list[Product]
 def fill(products: list[Product] | None = None, *, write: bool = True, force: bool = False,
          budget_s: float | None = BUDGET_S, limit: int | None = None, shop: Shop | None = None) -> dict:
     """Найти товарам человека артикулы во Впроке поиском витрины. Отчёт: счётчики и picks."""
+    from app import chains
+
     out: dict = {"tried": 0, "found": 0, "ambiguous": 0, "out": 0, "none": 0, "skipped": 0, "picks": [],
                  "blocked": None}
+    if not chains.is_active(CHAIN):
+        out["blocked"] = "сеть отключена"
+        return out
     target = repo.get_store(CHAIN)
     if target is None:
         return out

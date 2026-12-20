@@ -47,6 +47,7 @@ SAFE = {
     "collect": 'return "{}";',
     "change": "return;",
     "busy": 'return "{}";',
+    "orderResults": 'return "[]";',
     "ordered": "return false;",
 }
 

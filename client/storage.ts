@@ -1,4 +1,5 @@
 import { KorzinaBridge } from './device';
+import { availableWorkspace } from './utils/availableStores';
 import type { AuthState, WorkspaceSnapshot } from './types';
 
 const SNAPSHOT_PREFIX = 'korzina.spa.ws.v1.';
@@ -66,7 +67,8 @@ export function loadCachedSnapshot(phone: string): WorkspaceSnapshot | null {
     if (parsed && parsed.phone === phone && Array.isArray(parsed.stores) && Array.isArray(parsed.baskets)) {
       // Links and old network quotes can change while the app is closed.
       // Keep local items and price snapshots until the next live read.
-      return parsed.isDemo ? parsed : { ...parsed, storeQuotes: {}, basketMinimums: {} };
+      const snapshot = availableWorkspace(parsed);
+      return snapshot.isDemo ? snapshot : { ...snapshot, storeQuotes: {}, basketMinimums: {} };
     }
   } catch {
     return null;
@@ -103,6 +105,7 @@ function bindFlushListeners(): void {
 }
 
 export function saveCachedSnapshot(snapshot: WorkspaceSnapshot): void {
+  snapshot = availableWorkspace(snapshot);
   if (pendingSnapshot && pendingSnapshot.phone !== snapshot.phone) flushPendingSnapshot();
   pendingSnapshot = null;
   if (snapshotTimer !== null) {
@@ -118,6 +121,7 @@ export function saveCachedSnapshot(snapshot: WorkspaceSnapshot): void {
 
 export function scheduleSaveCachedSnapshot(snapshot: WorkspaceSnapshot, delayMs = 260): void {
   if (typeof window === 'undefined') return;
+  snapshot = availableWorkspace(snapshot);
   bindFlushListeners();
   if (pendingSnapshot && pendingSnapshot.phone !== snapshot.phone) flushPendingSnapshot();
   pendingSnapshot = snapshot;

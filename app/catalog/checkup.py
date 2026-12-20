@@ -37,6 +37,7 @@ import json
 import sys
 from datetime import datetime, timedelta
 
+from app import chains as chain_rules
 from app.catalog import store
 
 # Снимок прошлой проверки лежит в самой базе: отдельного файла не заводим, чтобы он не
@@ -88,6 +89,7 @@ def snapshot() -> dict:
     store.init()
     conn = store.connect()
     chains: dict[str, dict] = {}
+    live = store.active_chain_sql("chain")
     # Цена без даты (price_seen) считается по дате первого знакомства: у строк,
     # записанных до появления колонки, другой даты нет.
     stale_before = (datetime.now() - timedelta(days=PRICE_STALE_DAYS)).isoformat(
@@ -107,7 +109,7 @@ def snapshot() -> dict:
             # поломкой обхода.
             " SUM(CASE WHEN first_seen >= ? THEN 1 ELSE 0 END) AS new_week,"
             " MAX(first_seen) AS last_new"
-            " FROM chain_products WHERE active=1 GROUP BY chain",
+            " FROM chain_products WHERE active=1" + live + " GROUP BY chain",
             (stale_before, week_before,)):
         chains[row["chain"]] = {"products": int(row["products"]),
                                 "priced": int(row["priced"] or 0),
@@ -121,6 +123,8 @@ def snapshot() -> dict:
     # chains её не покажет, а это и есть самая опасная поломка.
     for row in conn.execute("SELECT chain, status, started_at, finished_at FROM crawl_runs"
                             " ORDER BY id DESC LIMIT 40"):
+        if not chain_rules.is_active(row["chain"]):
+            continue
         chains.setdefault(row["chain"], {"products": 0, "priced": 0, "stocked": 0,
                                          "stale_week": 0, "new_week": 0, "last_new": None})
         info = chains[row["chain"]]
@@ -129,7 +133,7 @@ def snapshot() -> dict:
             info["finished_at"] = row["finished_at"] or row["started_at"]
     comparable = conn.execute(
         "SELECT COUNT(*) FROM (SELECT item_id FROM chain_products WHERE active=1"
-        " AND item_id IS NOT NULL AND price IS NOT NULL"
+        " AND item_id IS NOT NULL AND price IS NOT NULL" + live +
         " GROUP BY item_id HAVING COUNT(DISTINCT chain) >= 2)").fetchone()[0]
     # СРАВНИМЫХ ДВА РАЗНЫХ ЧИСЛА, и второе честнее. `comparable` считает цену в базе,
     # какой бы старой она ни была. Приложение же верит только цене моложе
@@ -141,7 +145,7 @@ def snapshot() -> dict:
     fresh_since = (datetime.now() - timedelta(hours=hours)).isoformat(timespec="microseconds")
     comparable_fresh = conn.execute(
         "SELECT COUNT(*) FROM (SELECT item_id FROM chain_products WHERE active=1"
-        " AND item_id IS NOT NULL AND price IS NOT NULL"
+        " AND item_id IS NOT NULL AND price IS NOT NULL" + live +
         " AND COALESCE(price_seen, first_seen) > ?"
         " GROUP BY item_id HAVING COUNT(DISTINCT chain) >= 2)", (fresh_since,)).fetchone()[0]
     # ЦЕНУ ВИДЕЛИ, А ЦЕНЫ НЕТ. price_seen ставится тогда, когда источник цену назвал;
@@ -153,6 +157,7 @@ def snapshot() -> dict:
                 " (SELECT COUNT(*) FROM chain_products p2 WHERE p2.chain=p.chain AND p2.active=1)"
                 " AS products"
                 " FROM chain_products p WHERE active=1 AND price IS NULL AND price_seen IS NOT NULL"
+                + store.active_chain_sql("p.chain") +
                 " GROUP BY chain")}
     counts = store.item_count()
     # НЕ СОПОСТАВЛЕНО. Строка без единого товара не участвует в сравнении сетей — то есть
@@ -183,17 +188,17 @@ def snapshot() -> dict:
         "comparable": int(comparable or 0),
         "comparable_fresh": int(comparable_fresh or 0),
         "fresh_hours": hours,
-        "misses": store.miss_counts(),
+        "misses": {c: v for c, v in store.miss_counts().items() if chain_rules.is_active(c)},
         "price_gaps": gaps,
         # Что и когда приносил телефон: Пятёрочка и Самокат живут только им, и без этой
         # отметки «а телефон-то ещё работает?» не ответить (store.mark_device).
-        "device": store.device_marks(),
+        "device": {c: v for c, v in store.device_marks().items() if chain_rules.is_active(c)},
         # Сколько НОВЫХ строк принёс телефон за сутки: его вклад в единую базу иначе
         # нигде не виден, а у Пятёрочки и Самоката он единственный (store.phone_new_rows).
-        "phone_new": store.phone_new_rows(),
+        "phone_new": {c: v for c, v in store.phone_new_rows().items() if chain_rules.is_active(c)},
         # Сколько разобрано из перечня сети (store.mark_map): «все товары» — пункт цели,
         # и без этого числа 37 тыс. строк Ленты ничего не говорят о том, половина это или всё.
-        "maps": store.map_marks(),
+        "maps": {c: v for c, v in store.map_marks().items() if chain_rules.is_active(c)},
         # Когда обход сетей закончился: по нему видно, свежие ли ещё цены и уместно ли
         # замечание «обход не записал ни одной действующей цены».
         "sweep_at": store.sweep_at(),
@@ -214,15 +219,18 @@ def _waiting_comparisons(conn) -> dict[str, int]:
     в счёт не идут — иначе число обещало бы больше, чем даст.
 
     Сети без цен: Перекрёсток и Монетка (витрина серверу не отдаёт, дорога — телефон или
-    пройденная проверка) и Vprok (перечень застыл с 2024 года).
+    пройденная проверка).
     """
     out: dict[str, int] = {}
-    for chain in ("perekrestok", "monetka", "vprok"):
+    for chain in ("perekrestok", "monetka"):
+        if not chain_rules.is_active(chain):
+            continue
         try:
             row = conn.execute(
                 "SELECT COUNT(*) FROM ("
                 " SELECT cp.item_id FROM chain_products cp"
                 "  WHERE cp.active=1 AND cp.price IS NOT NULL AND cp.chain <> ?"
+                + store.active_chain_sql("cp.chain") +
                 "   AND cp.item_id IN (SELECT item_id FROM chain_products"
                 "                        WHERE active=1 AND chain=? AND price IS NULL)"
                 "  GROUP BY cp.item_id HAVING COUNT(DISTINCT cp.chain) = 1)", (chain, chain)
@@ -244,14 +252,14 @@ def _night(conn) -> dict:
     на цепочки с разрывом больше NIGHT_GAP_MIN и берём самую длинную.
     """
     row = conn.execute("SELECT MAX(substr(started_at, 1, 10)) AS day FROM crawl_runs"
-                       " WHERE finished_at IS NOT NULL").fetchone()
+                       " WHERE finished_at IS NOT NULL" + store.active_chain_sql("chain")).fetchone()
     day = (row["day"] if row else None) or None
     if not day:
         return {}
     runs = []
     for run in conn.execute(
             "SELECT chain, started_at, finished_at FROM crawl_runs"
-            " WHERE substr(started_at, 1, 10)=? AND finished_at IS NOT NULL"
+            " WHERE substr(started_at, 1, 10)=? AND finished_at IS NOT NULL" + store.active_chain_sql("chain") +
             " ORDER BY started_at", (day,)):
         try:
             began = datetime.fromisoformat(str(run["started_at"]))

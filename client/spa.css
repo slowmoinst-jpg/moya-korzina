@@ -837,6 +837,11 @@ a.cta {
   padding: 10px 0;
 }
 
+/* The field already has a visible focus ring around the icon and the input. */
+.spa-search-input:focus-within input:focus-visible {
+  outline: none;
+}
+
 .spa-search-input input::placeholder {
   color: var(--ink3);
 }
@@ -2807,6 +2812,14 @@ a.cta {
   color: var(--ink2);
 }
 
+@media (max-width: 430px) {
+  .spa-addr-chip { max-width: 36%; min-width: 0; }
+  /* The tabs already show the product counts. Leave room for the title and address. */
+  .top-left .spa-title-sub { display: none; }
+  .spa-pcard-head .nm { overflow-wrap: anywhere; }
+  .spa-pcard-head .qty { flex-shrink: 0; }
+}
+
 .spa-addr-chip span {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -4532,8 +4545,9 @@ a.cta {
 
 .ub-split-row-sub {
   display: flex;
-  align-items: center;
-  gap: 5px;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 5px;
   font-size: 12px;
   font-weight: 600;
   color: var(--ink2);
@@ -5485,6 +5499,8 @@ a.cta {
 }
 
 .ub-rc-total {
+  gap: 6px 12px;
+  flex-wrap: wrap;
   margin-top: 4px;
   padding-top: 10px;
   border-top: 1px solid var(--line2);
@@ -5497,6 +5513,7 @@ a.cta {
 }
 
 .ub-rc-total .num {
+  margin-left: auto;
   font-family: 'Unbounded', sans-serif;
   font-size: 18px;
   font-weight: 700;

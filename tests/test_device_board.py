@@ -49,10 +49,12 @@ def test_device_board_returns_all_chains_state(door):
         assert data["ok"] is True
         assert "board" in data
         assert isinstance(data["board"], list)
-        assert len(data["board"]) >= 11
+        assert len(data["board"]) == 10
 
         codes = {r["code"] for r in data["board"]}
-        for required in ("pyaterochka", "magnit", "dixy", "lenta", "samokat", "vprok", "monetka"):
+        assert "vprok" not in codes
+        for required in ("pyaterochka", "magnit", "dixy", "lenta", "samokat", "monetka",
+                         "metro", "fixprice", "perekrestok", "vkusvill"):
             assert required in codes, f"Сеть {required} должна быть в board"
 
         for row in data["board"]:

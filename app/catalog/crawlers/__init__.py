@@ -359,6 +359,7 @@ def store_product_rows(chain: str) -> Iterator[dict]:
 
 def registry() -> dict[str, type[Crawler]]:
     """Код сети → класс сборщика. Импорт ленивый, чтобы один сломанный модуль не ронял все."""
+    from app import chains
     from app.catalog.crawlers.dixy import DixyCrawler
     from app.catalog.crawlers.fixprice import FixPriceCrawler
     from app.catalog.crawlers.lenta import LentaCrawler
@@ -373,7 +374,8 @@ def registry() -> dict[str, type[Crawler]]:
 
     return {c.code: c for c in (MagnitCrawler, DixyCrawler, VkusvillCrawler, LentaCrawler,
                                 MetroCrawler, PerekrestokCrawler, VprokCrawler, MonetkaCrawler,
-                                FixPriceCrawler, PyaterochkaCrawler, SamokatCrawler)}
+                                FixPriceCrawler, PyaterochkaCrawler, SamokatCrawler)
+            if chains.is_active(c.code)}
 
 
 def make(code: str, points: list | None = None) -> Crawler:

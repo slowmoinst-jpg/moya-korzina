@@ -1,6 +1,6 @@
 import type { WorkspaceSnapshot } from '../types';
 import type { StoreCartQuote, StoreConnection, Variant } from '../../src/types';
-import { qtyLabel, STORE_HOME_URLS } from '../../src/shared/format';
+import { goods, qtyLabel, STORE_HOME_URLS } from '../../src/shared/format';
 
 export function connected(c?: StoreConnection) {
   return !!c?.connected && !c.again && c.mode !== 'manual';
@@ -42,6 +42,37 @@ export function storeLink(code: string, url: string) {
 export function confirmedCart(quote: StoreCartQuote | undefined, stamp: string | null | undefined, count: number) {
   return !!stamp && quote?.stamp === stamp && quote.status === 'ready' && quote.items_confirmed === true && count > 0 &&
     quote.available_count === count && quote.total_count === count && !quote.missing_names.length;
+}
+
+/** The store's step for loose goods is unknown until it returns the filled basket. */
+export function transferWarnings(part: Variant['stores'][number], prices: WorkspaceSnapshot['prices'], mobile: boolean) {
+  const weighed: string[] = [];
+  let capped = false;
+  const counts = new Map<string, number>();
+  for (const line of part.lines) {
+    const snap = prices[String(line.product_id)]?.[part.store_code];
+    const unit = String(snap?.unit || '').toLowerCase();
+    const pack = snap && unit !== 'kg' && unit !== 'кг' ? snap.weight_g : null;
+    const key = snap?.sku ? 'sku:' + snap.sku : 'product:' + line.product_id;
+    if (line.unit === 'kg' && !(pack && pack > 0)) {
+      weighed.push(shoppingLine(line));
+      if (!counts.has(key)) counts.set(key, 0);
+      continue;
+    }
+    const units = line.unit === 'kg' && pack ? line.qty * 1000 / pack : line.qty;
+    const count = (counts.get(key) || 0) + Math.max(1, Math.ceil(units - 1e-9));
+    counts.set(key, count);
+    // Matches purchase.QTY_LIMIT and shopbrowser.cart.LINE_LIMIT in the phone plan.
+    if (count > 30) capped = true;
+  }
+  const warnings: string[] = [];
+  if (weighed.length) {
+    const label = weighed.length === 1 ? weighed[0] : 'На развес · ' + goods(weighed.length);
+    warnings.push(label + '. Проверьте вес в корзине магазина. Шаг взвешивания и итоговая цена могут отличаться.');
+  }
+  if (mobile && capped) warnings.push('Телефон добавляет до 30 штук одного товара. Проверьте количество и добавьте остаток в магазине.');
+  if (mobile && counts.size > 60) warnings.push('За один раз телефон передаёт до 60 позиций. Сверьте список и добавьте остальные товары в магазине.');
+  return warnings;
 }
 
 /** Include both the quantity and the pack size in the review and the copied list. */

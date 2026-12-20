@@ -7,7 +7,8 @@ import {
   unitLabel,
 } from '../../src/shared/format';
 import { ChainMark, Icon, MoneyExact, MoneyWhole, ProductPic } from '../components/Icons';
-import type { BasketItemView } from '../engine';
+import { usablePrice, type BasketItemView } from '../engine';
+import { searchPrice } from '../../src/shared/searchPrice';
 import type { WorkspaceSnapshot } from '../types';
 
 interface PricesScreenProps {
@@ -64,14 +65,27 @@ export const PricesScreen: React.FC<PricesScreenProps> = ({
     return filtered
       .map((p) => {
         const pMap = ws.prices[String(p.id)] || {};
-        const availablePrices = Object.values(pMap)
-          .filter((sp) => sp.in_stock && sp.price > 0)
-          .map((sp) => sp.price);
-        const minPrice = availablePrices.length > 0 ? Math.min(...availablePrices) : null;
-        const maxPrice = availablePrices.length > 0 ? Math.max(...availablePrices) : null;
+        const offers = visibleStores.flatMap((st) => {
+          const snap = pMap[st.code];
+          if (!snap) return [];
+          const price = snap.in_stock && usablePrice(ws, snap) ? searchPrice(snap) : null;
+          const suffix = price?.perKg ? ' /кг'
+            : snap.weight_g && (p.unit === 'kg' || snap.weight_g !== p.weight_g)
+              ? ` /уп. ${num(snap.weight_g)} г` : '';
+          return [{ st, inStock: snap.in_stock, value: price?.value ?? null, suffix }];
+        });
+        // Цена упаковки и цена килограмма не участвуют в одном сравнении.
+        const available = offers.filter((o) => o.value !== null);
+        const units = new Set(available.map((o) => o.suffix));
+        const values = units.size === 1 ? available.map((o) => o.value!) : [];
+        const minPrice = values.length ? Math.min(...values) : null;
+        const maxPrice = values.length ? Math.max(...values) : null;
+        if (units.size <= 1) offers.sort((a, b) => (a.value ?? Infinity) - (b.value ?? Infinity));
         return {
           product: p,
-          pMap,
+          offers,
+          mixedUnits: units.size > 1,
+          suffix: available[0]?.suffix,
           minPrice,
           maxPrice,
           spread: minPrice !== null && maxPrice !== null ? maxPrice - minPrice : 0,
@@ -83,7 +97,7 @@ export const PricesScreen: React.FC<PricesScreenProps> = ({
         if (b.spread !== a.spread) return b.spread - a.spread;
         return a.product.name.localeCompare(b.product.name, 'ru');
       });
-  }, [ws.products, ws.prices, tab, filterText, inBasketMap]);
+  }, [ws, visibleStores, tab, filterText, inBasketMap]);
 
   const stepItem = (productId: number, currentQty: number, unit: 'pcs' | 'kg', delta: number) => {
     const step = stepForUnit(unit);
@@ -235,7 +249,7 @@ export const PricesScreen: React.FC<PricesScreenProps> = ({
                     </tr>
                   </thead>
                   <tbody>
-                    {rows.map(({ product, pMap, minPrice, qty }) => (
+                    {rows.map(({ product, offers, minPrice, qty }) => (
                       <tr key={product.id}>
                         <td className="spa-mx-prod">
                           <div className="spa-mx-pinfo">
@@ -259,7 +273,7 @@ export const PricesScreen: React.FC<PricesScreenProps> = ({
                               >
                                 <Icon name={qty <= stepForUnit(product.unit) ? 'trash' : 'minus'} />
                               </button>
-                              <span className="n">{num(qty)}</span>
+                              <span className="n">{num(qty)}{product.unit === 'kg' ? ' кг' : ''}</span>
                               <button
                                 type="button"
                                 aria-label="Увеличить"
@@ -272,6 +286,7 @@ export const PricesScreen: React.FC<PricesScreenProps> = ({
                             <button
                               type="button"
                               className="bt sm"
+                              aria-label={`Добавить: ${product.name}`}
                               onClick={() => stepItem(product.id, 0, product.unit, 1)}
                             >
                               <Icon name="plus" />
@@ -279,25 +294,25 @@ export const PricesScreen: React.FC<PricesScreenProps> = ({
                           )}
                         </td>
                         {visibleStores.map((st) => {
-                          const snap = pMap[st.code];
-                          if (!snap) {
+                          const offer = offers.find((o) => o.st.code === st.code);
+                          if (!offer || (offer.inStock && offer.value === null)) {
                             return (
                               <td key={st.code} className="spa-mx-cell miss">
                                 —
                               </td>
                             );
                           }
-                          if (!snap.in_stock) {
+                          if (!offer.inStock) {
                             return (
                               <td key={st.code} className="spa-mx-cell out">
                                 нет
                               </td>
                             );
                           }
-                          const isBest = minPrice !== null && Math.abs(snap.price - minPrice) < 0.01;
+                          const isBest = offer.value === minPrice;
                           return (
                             <td key={st.code} className={`spa-mx-cell${isBest ? ' best' : ''}`}>
-                              <MoneyExact value={snap.price} />
+                              <MoneyExact value={offer.value} />{offer.suffix}
                             </td>
                           );
                         })}
@@ -308,14 +323,7 @@ export const PricesScreen: React.FC<PricesScreenProps> = ({
               </div>
             ) : (
               <div className="spa-price-cards">
-                {rows.map(({ product, pMap, minPrice, qty }) => {
-                  const entries = visibleStores
-                    .map((st) => ({ st, snap: pMap[st.code] }))
-                    .filter((e) => Boolean(e.snap))
-                    .sort((a, b) => {
-                      if (a.snap!.in_stock !== b.snap!.in_stock) return a.snap!.in_stock ? -1 : 1;
-                      return a.snap!.price - b.snap!.price;
-                    });
+                {rows.map(({ product, offers, minPrice, qty, suffix, mixedUnits }) => {
                   return (
                     <article key={product.id} className="card spa-pcard">
                       <div className="spa-pcard-head">
@@ -325,10 +333,10 @@ export const PricesScreen: React.FC<PricesScreenProps> = ({
                           <div className="sub">
                             {minPrice !== null ? (
                               <>
-                                от <MoneyWhole value={minPrice} />
+                                от <MoneyWhole value={minPrice} />{suffix}
                               </>
                             ) : (
-                              'Нет свежих цен'
+                              mixedUnits ? 'Разная фасовка' : 'Нет свежих цен'
                             )}
                           </div>
                         </div>
@@ -341,7 +349,7 @@ export const PricesScreen: React.FC<PricesScreenProps> = ({
                             >
                               <Icon name={qty <= stepForUnit(product.unit) ? 'trash' : 'minus'} />
                             </button>
-                            <span className="n">{num(qty)}</span>
+                            <span className="n">{num(qty)}{product.unit === 'kg' ? ' кг' : ''}</span>
                             <button
                               type="button"
                               aria-label="Увеличить"
@@ -354,28 +362,26 @@ export const PricesScreen: React.FC<PricesScreenProps> = ({
                           <button
                             type="button"
                             className="bt sm lime"
+                            aria-label={`Добавить: ${product.name}`}
                             onClick={() => stepItem(product.id, 0, product.unit, 1)}
                           >
                             <Icon name="plus" />
                           </button>
                         )}
                       </div>
-                      {entries.length > 0 && (
+                      {offers.length > 0 && (
                         <div className="spa-pcard-chips">
-                          {entries.map(({ st, snap }) => {
-                            const isBest =
-                              snap!.in_stock &&
-                              minPrice !== null &&
-                              Math.abs(snap!.price - minPrice) < 0.01;
+                          {offers.map(({ st, inStock, value, suffix }) => {
+                            const isBest = value !== null && value === minPrice;
                             return (
                               <span
                                 key={st.code}
-                                className={`spa-pchip${isBest ? ' best' : ''}${!snap!.in_stock ? ' out' : ''}`}
+                                className={`spa-pchip${isBest ? ' best' : ''}${value === null ? ' out' : ''}`}
                               >
                                 <ChainMark code={st.code} name={st.name} />
                                 <span>{st.name}</span>
                                 <strong>
-                                  {snap!.in_stock ? <MoneyWhole value={snap!.price} /> : 'нет'}
+                                  {value !== null ? <><MoneyWhole value={value} />{suffix}</> : inStock ? 'нет цены' : 'нет'}
                                 </strong>
                               </span>
                             );

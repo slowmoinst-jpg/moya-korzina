@@ -32,6 +32,8 @@ import {
 import { reportFromCollection } from './utils/unconfirmed';
 import { addTopupToBasket, type TopupSuggestion } from './utils/unifiedBasket';
 import { computeCollectionBudgetMs } from './utils/collectionBudget';
+import { availableWorkspace } from './utils/availableStores';
+import { isAvailableStore } from '../src/shared/storeAvailability';
 import { BasketScreen } from './screens/BasketScreen';
 import { CheaperScreen } from './screens/CheaperScreen';
 import {
@@ -133,21 +135,22 @@ export const App: React.FC = () => {
   const [expiryTick, setExpiryTick] = useState(0);
   const [ws, nextExpiry] = useMemo(() => {
     if (!rawWorkspace) return [rawWorkspace, Infinity] as const;
+    const activeWorkspace = availableWorkspace(rawWorkspace);
     let earliest = Infinity;
-    const stores = rawWorkspace.basketMinimums ? rawWorkspace.stores.map(store => {
-      const floor = rawWorkspace.basketMinimums?.[store.code];
+    const stores = activeWorkspace.basketMinimums ? activeWorkspace.stores.map(store => {
+      const floor = activeWorkspace.basketMinimums?.[store.code];
       if (!floor || !(floor.until > Date.now())) return store;
       earliest = Math.min(earliest, floor.until);
       return { ...store, min_order: floor.amount };
-    }) : rawWorkspace.stores;
-    const current = stores === rawWorkspace.stores ? rawWorkspace : { ...rawWorkspace, stores };
-    if (rawWorkspace.isDemo) return [current, earliest] as const;
+    }) : activeWorkspace.stores;
+    const current = stores === activeWorkspace.stores ? activeWorkspace : { ...activeWorkspace, stores };
+    if (activeWorkspace.isDemo) return [current, earliest] as const;
     const prices: WorkspaceSnapshot['prices'] = {};
     let filtered = false;
-    for (const [id, offers] of Object.entries(rawWorkspace.prices)) {
+    for (const [id, offers] of Object.entries(activeWorkspace.prices)) {
       let valid = offers;
       for (const [code, offer] of Object.entries(offers)) {
-        if (usablePrice(rawWorkspace, offer)) {
+        if (usablePrice(activeWorkspace, offer)) {
           earliest = Math.min(earliest, offer.expires_at_ms!);
         } else {
           if (valid === offers) valid = { ...offers };
@@ -157,7 +160,7 @@ export const App: React.FC = () => {
       }
       prices[id] = valid;
     }
-    const storeQuotes = { ...rawWorkspace.storeQuotes };
+    const storeQuotes = { ...activeWorkspace.storeQuotes };
     for (const [code, quote] of Object.entries(storeQuotes)) {
       const expires = quote.expires_at_ms;
       if (typeof expires === 'number' && Number.isFinite(expires)) {
@@ -254,7 +257,7 @@ export const App: React.FC = () => {
       }
       if (!basketStamp || !serverStarted?.length) return;
       setServerCarts({ phone: snapshot.phone, basket: saved?.lastBasketId ?? snapshot.lastBasketId,
-        stamp: basketStamp, codes: serverStarted });
+        stamp: basketStamp, codes: serverStarted.filter(isAvailableStore) });
     }).catch((err) => {
       if (syncRef.current !== entry) return;
       syncRef.current = null;
@@ -566,7 +569,8 @@ export const App: React.FC = () => {
     };
   }, [collection, refreshLiveRuns, updateCollection]);
 
-  const returnStore = new URLSearchParams(window.location.search).get('store');
+  const returnStoreParam = new URLSearchParams(window.location.search).get('store');
+  const returnStore = returnStoreParam && isAvailableStore(returnStoreParam) ? returnStoreParam : null;
   const loginVisible = !!(returnStore && connected(ws?.connections[returnStore]));
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -621,7 +625,7 @@ export const App: React.FC = () => {
     return () => { active = false; window.clearTimeout(timer); };
   }, [serverCarts, activeBasketId, ws?.phone, ws?.basketStamp, refreshLiveRuns]);
 
-  // Trigger Android background cart assembly automatically after any basket or address change across all 11 chains
+  // Trigger Android background cart assembly automatically after any basket or address change.
   const triggerBackgroundCollect = useCallback(
     async (force = false) => {
       if (!ws || ws.isDemo || activeBasketId === null || !items.length || !basketStamp) return;
@@ -689,7 +693,7 @@ export const App: React.FC = () => {
           chains,
         }) as { starting?: string[] } | null;
         const busy = KorzinaBridge.busy();
-        checking.starting = result?.starting || [...new Set([...busy.going, ...busy.soon])];
+        checking.starting = (result?.starting || [...new Set([...busy.going, ...busy.soon])]).filter(isAvailableStore);
         checking.pending = checking.starting;
         updateCollection(checking);
         if (checking.pending.length) void refreshLiveRuns();

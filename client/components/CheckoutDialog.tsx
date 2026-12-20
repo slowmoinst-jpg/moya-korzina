@@ -4,7 +4,7 @@ import type { WorkspaceSnapshot } from '../types';
 import { goods, rub, STORE_HOME_URLS } from '../../src/shared/format';
 import { requestCartLink } from '../api';
 import { KorzinaBridge } from '../device';
-import { connected, confirmedCart, currentLink, orderLines, shoppingLine, storeKey, storeLink } from '../utils/checkout';
+import { connected, confirmedCart, currentLink, orderLines, shoppingLine, storeKey, storeLink, transferWarnings } from '../utils/checkout';
 import { getStoreThresholdInfo } from '../utils/unifiedBasket';
 import { ChainMark, Icon } from './Icons';
 
@@ -22,6 +22,7 @@ export function CheckoutDialog({ ws, variant, basket, close, login, refresh, set
   const dialog = useRef<HTMLDialogElement>(null);
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState<string[]>([]);
+  const [completed, setCompleted] = useState<string[]>([]);
   const [refreshing, setRefreshing] = useState(false);
   const [preparing, setPreparing] = useState('');
   const [links, setLinks] = useState<Record<string, { stamp: string; url: string }>>({});
@@ -37,6 +38,7 @@ export function CheckoutDialog({ ws, variant, basket, close, login, refresh, set
   const split = variant.stores.length > 1;
   const stamp = ws.basketStamp;
   const stores = orderLines(variant);
+  const selection = JSON.stringify({ stamp, basket, stores });
   const storeUrl = (s: Variant['stores'][number]) => {
     const saved = links[s.store_code];
     if (saved && saved.stamp === stamp) return saved.url;
@@ -57,11 +59,12 @@ export function CheckoutDialog({ ws, variant, basket, close, login, refresh, set
     function check() {
       const { going, soon } = KorzinaBridge.busy();
       setBusy([...going, ...soon]);
+      if (sent) setCompleted(KorzinaBridge.orderResults(selection));
     }
     check();
     const timer = window.setInterval(check, 800);
     return () => window.clearInterval(timer);
-  }, [android, ws.isDemo]);
+  }, [android, ws.isDemo, sent, selection]);
 
   async function makeLink(code: string) {
     if (!stamp || !basket || ws.isDemo || preparing) return;
@@ -117,7 +120,7 @@ export function CheckoutDialog({ ws, variant, basket, close, login, refresh, set
   }
   function prepare() {
     if (ws.isDemo || !stamp || !basket) return false;
-    if (!KorzinaBridge.ordered({ stamp, basket, stores })) {
+    if (!KorzinaBridge.ordered(selection)) {
       setMessage('Сборка не началась. Обновите данные и попробуйте ещё раз.');
       return false;
     }
@@ -125,7 +128,7 @@ export function CheckoutDialog({ ws, variant, basket, close, login, refresh, set
     setBusy([...going, ...soon]);
     rememberSelection(true);
     setSent(true);
-    setMessage('Проверьте состав и итог в каждом магазине. Оплата и оформление остаются за вами.');
+    setMessage('Выбор сохранён. Перед оплатой сверьте товары и итог в каждом магазине.');
     return true;
   }
   return <dialog className="checkout-dialog spa-modal" ref={dialog} onClose={close} aria-labelledby="checkout-title">
@@ -155,7 +158,8 @@ export function CheckoutDialog({ ws, variant, basket, close, login, refresh, set
         const code = s.store_code;
         const conn = ws.connections[code];
         const quote = ws.storeQuotes?.[code];
-        const ready = !split && !variant.missing_products.length && confirmedCart(quote, stamp, s.lines.length);
+        const fromQuote = !split && !variant.missing_products.length && confirmedCart(quote, stamp, s.lines.length);
+        const ready = fromQuote || (sent && completed.includes(code));
         const link = ready ? null : storeUrl(s);
         const supportsLink = code === 'lenta' || code === 'vkusvill';
         const needsLogin = !link && (!connected(conn) || (quote?.stamp === stamp && quote?.reason === 'login'));
@@ -174,7 +178,9 @@ export function CheckoutDialog({ ws, variant, basket, close, login, refresh, set
               return;
             }
           }
-          if (!basket || !KorzinaBridge.openCart(code, stores[code], link, ready || sent, basket)) {
+          // A saved choice also exists if a shop refused the request or the phone skipped it.
+          const assembled = fromQuote || (sent && KorzinaBridge.orderResults(selection).includes(code));
+          if (!basket || !KorzinaBridge.openCart(code, stores[code], link, assembled, basket)) {
             setMessage('Магазин не открылся. Попробуйте ещё раз или скопируйте список.');
           }
         };
@@ -185,14 +191,16 @@ export function CheckoutDialog({ ws, variant, basket, close, login, refresh, set
             {s.lines.map(l => <p key={l.product_id}>{describe(l)} · {rub(l.price)}</p>)}
           </details>
           {s.lines.filter(l => l.note).map(l => <div className="ub-pack-note" key={l.product_id}>{l.product_name} · {l.note}</div>)}
+          {transferWarnings(s, ws.prices, android && !link).map(text =>
+            <p className="checkout-warning" key={text}>{text}</p>)}
           {threshold?.type === 'min' && <p className="checkout-warning">До минимального заказа не хватает {rub(threshold.shortfall)}</p>}
           <p className="spa-modal-desc">{waiting ? 'Собираем корзину…' :
-            link && code === 'lenta' ? 'В Ленте проверьте магазин и цены. Если увидите список, нажмите «Добавить в корзину».' :
+            link && code === 'lenta' ? 'Если «Лента» покажет список, нажмите «Добавить в корзину». Магазин может выбрать самовывоз. Проверьте способ получения, адрес и цены.' :
             link ? 'Проверьте товары по ссылке, количество и адрес доставки.' :
             distributeFirst ? 'Сначала распределите список между магазинами.' :
             canRequestLink ? 'Можно передать эти товары по ссылке. Адрес и цены проверьте в магазине.' :
             needsLogin && android ? 'Для сборки войдите в магазин на этом телефоне.' :
-            ready ? 'В отчёте есть все позиции. Перед оплатой сверьте количество и цены в магазине.' :
+            ready ? 'В отчёте есть все позиции. Перед оплатой проверьте адрес, способ получения, количество и цены.' :
             android ? 'Состав не подтверждён. Если товаров нет, нажмите «Собрать» в магазине.' :
             'Скопируйте список и добавьте товары на сайте магазина.'}</p>
           {linkError?.store === code && <p className="checkout-warning" role="alert">{linkError.message}</p>}
@@ -204,7 +212,7 @@ export function CheckoutDialog({ ws, variant, basket, close, login, refresh, set
               rememberSelection(sent);
               if (!KorzinaBridge.loginForCheckout(code)) setMessage('Вход не открылся. Попробуйте ещё раз.');
             }}>Войти в магазин</button> :
-            <button className="bt lime" disabled={waiting || distributeFirst || !stamp} onClick={open}>{link || ready || sent ? 'Открыть корзину' : 'Открыть магазин'}</button>
+            <button className="bt lime" disabled={waiting || distributeFirst || !stamp} onClick={open}>{link || ready ? 'Открыть корзину' : 'Открыть магазин'}</button>
           : <a className="bt lime" href={link || STORE_HOME_URLS[code]} target="_blank" rel="noreferrer">{link ? 'Открыть корзину' : 'Открыть сайт'}</a>}
           <button className="bt" onClick={() => void copy(code)}>Скопировать список</button>
         </section>;

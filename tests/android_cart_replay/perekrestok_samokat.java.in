@@ -1,0 +1,286 @@
+    // Synthetic, single-product offline transport. No request leaves the harness.
+    private static final class PerekrestokFixture extends Fixture {
+        private static final String BASE = "/api/customer/1.4.1.0/basket";
+        private static final int QUANTUM = 300;
+        private static final int PRICE = 12500; // kopecks per unit
+        private static final String TOKEN = "fixture-perek-token";
+        private static final String DEVICE = "fixture-perek-device";
+        private boolean unauthDrop;
+        private boolean ignoreDrop;
+
+        @Override
+        void prepare(JSONObject input) throws Exception {
+            unauthDrop = input.optBoolean("_unauthDrop", false);
+            ignoreDrop = input.optBoolean("_ignoreDrop", false);
+            JSONObject session = new JSONObject();
+            session.put("accessToken", TOKEN);
+            session.put("device", new JSONObject().put("uuid", DEVICE));
+            cookies.put("session", URLEncoder.encode(session.toString(), "UTF-8"));
+        }
+
+        private JSONObject basket() throws Exception {
+            JSONArray items = new JSONArray();
+            if (live > 0) {
+                JSONObject master = new JSONObject().put("plu", sku).put("quantum", QUANTUM);
+                JSONObject item = new JSONObject().put("amount", amount(QUANTUM))
+                        .put("cost", live * PRICE).put("state", "ok")
+                        .put("product", new JSONObject().put("masterData", master));
+                items.put(item);
+            }
+            if (twoItems && writes<2) items.put(new JSONObject().put("amount", QUANTUM)
+                .put("product", new JSONObject().put("masterData", new JSONObject().put("plu","900055").put("quantum",QUANTUM))));
+            JSONObject invoice = new JSONObject().put("itemNumber", live)
+                    .put("grossCost", live * PRICE).put("cost", live * PRICE)
+                    .put("discountValue", 0).put("deliveryCost", 0)
+                    .put("paymentAmount", live * PRICE);
+            return new JSONObject().put("content", new JSONObject().put("items", items).put("invoice", invoice));
+        }
+
+        private HttpRes changeTo(int next) throws Exception {
+            if (next == 0 && live > 0 && unauthDrop) {
+                return raw(401, "fixture: unauthorized drop");
+            }
+            if (next < live && ignoreDrop) {
+                writes++;
+                return json(basket());
+            }
+            setLive(next);
+            return json(basket());
+        }
+
+        @Override
+        HttpRes reply(String method, String url, Map<String, String> headers, String body) throws Exception {
+            String path = new URL(url).getPath();
+            if (headers == null || !("Bearer " + TOKEN).equals(headers.get("Authorization"))
+                    || !DEVICE.equals(headers.get("X-Device-Id"))) {
+                return raw(401, "fixture: invalid synthetic session");
+            }
+            if ("GET".equals(method) && BASE.equals(path) && body == null) {
+                return json(basket());
+            }
+            if ("PUT".equals(method) && (BASE + "/plu" + sku + "/plus").equals(path)) {
+                if (body == null || new JSONObject(body).length() != 0) return raw(400, "fixture: invalid plus body");
+                return changeTo(live + 1);
+            }
+            if ("PUT".equals(method) && (BASE + "/plu" + sku + "/amount").equals(path)) {
+                if (body == null) return raw(400, "fixture: missing amount");
+                JSONObject request = new JSONObject(body);
+                Object value = request.opt("amount");
+                if (!(value instanceof Number)) return raw(400, "fixture: nonnumeric amount");
+                double d = ((Number) value).doubleValue();
+                long amount = ((Number) value).longValue();
+                if (d != amount || amount <= 0 || amount % QUANTUM != 0 || amount / QUANTUM > Integer.MAX_VALUE) {
+                    return raw(400, "fixture: invalid amount");
+                }
+                return changeTo((int) (amount / QUANTUM));
+            }
+            if (twoItems && "DELETE".equals(method) && (BASE + "/item/plu900055").equals(path)) {
+                if (cancel) throw new IllegalStateException("wrote an outdated deletion");
+                writes++;
+                live=0;
+                return json(basket());
+            }
+            if ("DELETE".equals(method) && (BASE + "/item/plu" + sku).equals(path) && body == null) {
+                return changeTo(0);
+            }
+            return raw(404, "fixture: unexpected " + method + " " + path);
+        }
+    }
+
+    // Address selection, synthetic session, and full versioned cart replacements.
+    private static final class SamokatFixture extends Fixture {
+        private static final String SHOWCASE = "fixture-showcase";
+        private static final String STALE_SHOWCASE = "fixture-stale-showcase";
+        private static final String CART = "fixture-cart";
+        private static final String PRODUCT = "fixture-product";
+        private static final String OTHER_PRODUCT = "fixture-other-product";
+        private static final String OTHER_SLUG = "fixture-other-slug";
+        private static final int OTHER_QUANTITY = 2;
+        private static final int OTHER_PRICE = 8500;
+        private static final String DEVICE = "fixture-samokat-device";
+        private static final int PRICE = 12000; // kopecks per unit
+        private int version = 5;
+        private boolean first;
+        private boolean fromProfile;
+        private boolean unauthDrop;
+        private boolean ignoreDrop;
+        private boolean forceVersionMismatch, conflictOnce;
+        private int conflicts;
+        private boolean other;
+        private boolean combo;
+        private String token;
+
+        @Override
+        void prepare(JSONObject input) throws Exception {
+            first = input.optBoolean("_first", false);
+            fromProfile = first && input.optBoolean("_profile", false);
+            unauthDrop = input.optBoolean("_unauthDrop", false);
+            ignoreDrop = input.optBoolean("_ignoreDrop", false);
+            forceVersionMismatch = input.optBoolean("_version", false);
+            conflictOnce = input.optBoolean("_laterVersion", false);
+            combo = input.optBoolean("_combo", false);
+            other = combo || input.optBoolean("_other", false);
+            String kind = input.optBoolean("_guest", false) ? "ANONYMOUS" : "SAMOKAT";
+            JSONObject payload = new JSONObject().put("user", new JSONObject().put("userType", kind));
+            String encoded = android.util.Base64.encodeToString(payload.toString().getBytes(StandardCharsets.UTF_8),
+                    android.util.Base64.URL_SAFE | android.util.Base64.NO_WRAP | android.util.Base64.NO_PADDING);
+            token = "fixture-header." + encoded + ".fixture-signature";
+            if (!fromProfile) {
+                cookies.put("SELECTED_ADDRESS_KEY", URLEncoder.encode("{\"lat\":55.5,\"lon\":37.5}", "UTF-8"));
+            } else {
+                cookies.remove("SELECTED_ADDRESS_KEY");
+            }
+            settings.put("samokat_device_id", DEVICE);
+            settings.put("samokat_showcase", input.optBoolean("_stale", false)
+                    ? STALE_SHOWCASE : (first ? "" : SHOWCASE));
+        }
+
+        private JSONObject cart() throws Exception {
+            JSONArray products = new JSONArray();
+            if (live > 0) {
+                JSONObject card = new JSONObject().put("uuid", PRODUCT).put("slug", sku)
+                        .put("name", "fixture product").put("quantity", underfill ? live : 10)
+                        .put("prices", new JSONObject().put("current", PRICE));
+                products.put(new JSONObject().put("productId", PRODUCT).put("quantity", amount(1))
+                        .put("type", "PRODUCT").put("price", PRICE).put("totalPrice", live * PRICE)
+                        .put("totalDiscountAmount", live * PRICE).put("product", card));
+            }
+            if (other) {
+                JSONObject card = new JSONObject().put("uuid", OTHER_PRODUCT).put("slug", OTHER_SLUG)
+                        .put("name", "fixture other product").put("quantity", 10)
+                        .put("prices", new JSONObject().put("current", OTHER_PRICE));
+                products.put(new JSONObject().put("productId", OTHER_PRODUCT).put("quantity", OTHER_QUANTITY)
+                        .put("type", combo ? "COMBO_SET" : "PRODUCT").put("price", OTHER_PRICE)
+                        .put("totalPrice", OTHER_QUANTITY * OTHER_PRICE)
+                        .put("totalDiscountAmount", OTHER_QUANTITY * OTHER_PRICE).put("product", card));
+            }
+            int amount = live * PRICE + (other ? OTHER_QUANTITY * OTHER_PRICE : 0);
+            JSONObject cart = new JSONObject().put("cartId", CART).put("version", version)
+                    .put("totalPrice", amount).put("services", new JSONArray()).put("products", products);
+            return new JSONObject().put("status", "ACTUAL").put("cart", cart);
+        }
+
+        private boolean selectedAddress(URL url) {
+            String query = url.getQuery();
+            if (query == null) return false;
+            String[] parts = query.split("&");
+            if (parts.length != 2) return false;
+            String lat = null, lon = null;
+            try {
+                for (String part : parts) {
+                    String[] kv = part.split("=", 2);
+                    if (kv.length != 2) return false;
+                    String key = URLDecoder.decode(kv[0], "UTF-8");
+                    String value = URLDecoder.decode(kv[1], "UTF-8");
+                    if ("lat".equals(key) && lat == null) lat = value;
+                    else if ("lon".equals(key) && lon == null) lon = value;
+                    else return false;
+                }
+                return lat != null && lon != null
+                        && Double.parseDouble(lat) == 55.5 && Double.parseDouble(lon) == 37.5;
+            } catch (Exception e) {
+                return false;
+            }
+        }
+
+        @Override
+        HttpRes reply(String method, String url, Map<String, String> headers, String body) throws Exception {
+            URL requestUrl = new URL(url);
+            String path = requestUrl.getPath();
+            if (!"/showcases/list".equals(path) && requestUrl.getQuery() != null) {
+                return raw(404, "fixture: unexpected query on " + path);
+            }
+            if ("GET".equals(method) && "/api/auth/session".equals(path) && body == null) {
+                return json(new JSONObject().put("user", new JSONObject()).put("accessToken", token));
+            }
+            String authorization = null, device = null;
+            if (headers != null) {
+                for (Map.Entry<String, String> entry : headers.entrySet()) {
+                    if ("Authorization".equalsIgnoreCase(entry.getKey())) authorization = entry.getValue();
+                    if ("X-Device-Uid".equalsIgnoreCase(entry.getKey())
+                            || "deviceid".equalsIgnoreCase(entry.getKey())) device = entry.getValue();
+                }
+            }
+            if (!("Bearer " + token).equals(authorization) || !DEVICE.equals(device)) {
+                return raw(401, "fixture: invalid synthetic session");
+            }
+            if ("GET".equals(method) && "/users/profile".equals(path) && body == null) {
+                JSONArray addresses = new JSONArray();
+                if (fromProfile || !first) {
+                    addresses.put(new JSONObject().put("id", 7).put("lat", 55.5).put("lon", 37.5));
+                }
+                return json(new JSONObject().put("addresses", addresses));
+            }
+            if ("GET".equals(method) && "/showcases/list".equals(path) && body == null) {
+                if (!selectedAddress(requestUrl)) return raw(400, "fixture: wrong address");
+                return raw(200, "[{\"showcaseId\":\"" + SHOWCASE + "\",\"type\":\"MINIMARKET\"}]");
+            }
+            if ("POST".equals(method) && "/v2/carts/get".equals(path)) {
+                if (body == null || !SHOWCASE.equals(new JSONObject(body).optString("showcaseId", ""))) {
+                    return raw(400, "fixture: invalid cart read");
+                }
+                return json(cart());
+            }
+            if ("GET".equals(method) && ("/v2/showcases/" + SHOWCASE + "/products/" + sku).equals(path)
+                    && body == null) {
+                return json(new JSONObject().put("uuid", PRODUCT).put("slug", sku).put("quantity", 10));
+            }
+            if ("PUT".equals(method) && ("/v2/carts/" + CART).equals(path)) {
+                if (body == null) return raw(400, "fixture: missing cart body");
+                JSONObject request = new JSONObject(body);
+                if (!SHOWCASE.equals(request.optString("showcaseId", ""))) return raw(400, "fixture: wrong showcase");
+                Object versionValue = request.opt("version");
+                if (!(versionValue instanceof Number)) return raw(400, "fixture: missing version");
+                if (forceVersionMismatch || (conflictOnce && conflicts == 0) || ((Number) versionValue).doubleValue() != version) {
+                    conflicts++;
+                    version++;
+                    return json(new JSONObject().put("status", "VERSION_MISMATCH")
+                            .put("cart", new JSONObject().put("cartId", CART).put("version", version)));
+                }
+                JSONArray products = request.optJSONArray("products");
+                if (products == null) return raw(400, "fixture: invalid products");
+                int next = 0;
+                boolean sawOwn = false, sawOther = false;
+                for (int i = 0; i < products.length(); i++) {
+                    JSONObject item = products.optJSONObject(i);
+                    if (item == null) return raw(400, "fixture: invalid product");
+                    String id = item.optString("productId", "");
+                    Object count = item.opt("quantity");
+                    if (other && OTHER_PRODUCT.equals(id)) {
+                        if (sawOther || !(count instanceof Number)
+                                || ((Number) count).doubleValue() != OTHER_QUANTITY
+                                || (item.has("type") && !(combo ? "COMBO_SET" : "PRODUCT").equals(item.optString("type", "")))) {
+                            throw new IllegalStateException("fixture: foreign product changed");
+                        }
+                        sawOther = true;
+                    } else if (PRODUCT.equals(id)) {
+                        if (sawOwn || !(count instanceof Number)) return raw(400, "fixture: invalid quantity");
+                        double d = ((Number) count).doubleValue();
+                        long n = ((Number) count).longValue();
+                        if (d != n || n <= 0 || n > Integer.MAX_VALUE) return raw(400, "fixture: invalid quantity");
+                        if (!"PRODUCT".equals(item.optString("type", ""))) {
+                            return raw(400, "fixture: invalid type");
+                        }
+                        sawOwn = true;
+                        next = (int) n;
+                    } else {
+                        return raw(400, "fixture: unknown product");
+                    }
+                }
+                if (other && !sawOther) throw new IllegalStateException("fixture: foreign product removed");
+                if (combo) throw new IllegalStateException("fixture: attempted rewrite of combo set");
+                if (next == 0 && live > 0 && unauthDrop) {
+                    return raw(401, "fixture: unauthorized drop");
+                }
+                if (next < live && ignoreDrop) {
+                    writes++;
+                    version++;
+                    return json(cart());
+                }
+                setLive(next);
+                version++;
+                return json(cart());
+            }
+            return raw(404, "fixture: unexpected " + method + " " + path);
+        }
+    }

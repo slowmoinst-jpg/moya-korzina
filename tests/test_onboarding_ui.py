@@ -127,7 +127,8 @@ def test_store_bonuses_do_not_create_a_session(browser, spa_server):
         assert dialog.locator("textarea").count() == 0
         dialog.get_by_label("Бонусы сети, ₽").fill("100")
         dialog.get_by_role("button", name="Сохранить", exact=True).click()
-        page.get_by_text("0 из 11", exact=True).first.wait_for()
+        assert page.get_by_text("0 из 10", exact=True).count() == 1
+        assert page.get_by_text("Впрок", exact=True).count() == 0
         page.wait_for_timeout(1800)  # локальное сохранение и отложенная синхронизация
         page.reload(wait_until="domcontentloaded")
         page.get_by_role("button", name="Магнит", exact=False).first.click()
@@ -147,6 +148,8 @@ def test_demo_store_settings_never_open_real_store(browser, spa_server):
             page.get_by_role("button", name=name, exact=False).first.click()
             dialog = page.get_by_role("dialog")
             dialog.get_by_text("В демо вход в магазины недоступен", exact=False).wait_for()
+            assert dialog.get_by_text("Аккаунт подключён").count() == 0
+            assert dialog.get_by_text("Отключить", exact=True).count() == 0
             assert dialog.locator("a").count() == 0
             assert page.evaluate("window.__bridgeCalls") == []
             dialog.get_by_role("button", name="Закрыть").click()
@@ -179,5 +182,35 @@ def test_map_script_failure_can_be_retried(browser, spa_server, failure):
         page.get_by_role("button", name="Повторить", exact=True).click()
         page.get_by_text("Нажмите на дом или перетащите точку", exact=True).wait_for()
         assert len(attempted) == 2
+    finally:
+        context.close()
+
+
+def test_login_failure_allows_retry_and_invalid_discount_cannot_be_saved(browser, spa_server):
+    context, page = page_at(browser, spa_server, bridge=True)
+    try:
+        page.route("**/*", block_external)
+        enter_settings(page, spa_server)
+        page.evaluate("window.Korzina.login=()=>false")
+        page.get_by_role("button", name="Магнит Войти в приложении").click()
+        dialog = page.get_by_role("dialog")
+        dialog.get_by_text("Не удалось открыть вход", exact=False).wait_for()
+        dialog.get_by_role("button", name="Войти в Магнит").click()
+        assert dialog.is_visible()
+        save = dialog.get_by_role("button", name="Сохранить", exact=True)
+        for label, value, warning in [
+            ("Скидка, %", "91", "90 %"),
+            ("Бонусы сети, ₽", "-1", "не ниже нуля"),
+            ("Списание бонусов, %", "105", "100 %"),
+        ]:
+            field = dialog.get_by_label(label, exact=True)
+            field.fill(value)
+            dialog.get_by_text(warning, exact=False).wait_for()
+            assert save.is_disabled()
+            field.fill("0")
+            assert save.is_enabled()
+        page.evaluate("window.Korzina.login=()=>true")
+        dialog.get_by_role("button", name="Войти в Магнит").click()
+        dialog.wait_for(state="hidden")
     finally:
         context.close()

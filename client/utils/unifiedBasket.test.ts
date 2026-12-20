@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildVariantOptions,
+  chargedQuantity,
   addTopupToBasket,
   getStoreThresholdInfo,
   getStoreTopupSuggestions,
@@ -259,4 +260,12 @@ test('добор предлагает действительную цену од
   const added = addTopupToBasket([], 5, pack, 'magnit');
   assert.deepEqual(added, [{basket_id: 5, product_id: 1, qty: 0.4, preferred_store: 'magnit'}]);
   assert.equal(addTopupToBasket(added, 5, pack, 'magnit')[0].qty, 0.8);
+});
+
+
+test('подпись к сумме строки отражает оплачиваемое количество и точную фасовку', () => {
+  assert.equal(chargedQuantity({ unit: 'pcs', qty: 2, weight_g: null }), '2 шт');
+  assert.equal(chargedQuantity({ unit: 'pcs', qty: 1.3, weight_g: 250 }), '2 × 250 г');
+  assert.equal(chargedQuantity({ unit: 'pcs', qty: 1, weight_g: 1250 }), '1,25 кг');
+  assert.equal(chargedQuantity({ unit: 'kg', qty: 0.9, weight_g: 300 }), '0,9 кг');
 });

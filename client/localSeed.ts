@@ -4,6 +4,7 @@ import seedOffersRaw from '../data/seed_offers.csv?raw';
 import seedProductsRaw from '../data/seed_products.csv?raw';
 import seedReceiptRaw from '../data/seed_receipt.csv?raw';
 import { humanDay, PHONE_CHAINS } from '../src/shared/format';
+import { isAvailableStore } from '../src/shared/storeAvailability';
 import type {
   Basket,
   BasketItem,
@@ -30,7 +31,6 @@ export const SEED_STORES: Store[] = [
   { id: 7, code: 'metro', name: 'METRO', delivery_fee: 0, free_delivery_from: 5000, min_order: 1500, connector_type: 'metro' },
   { id: 8, code: 'perekrestok', name: 'Перекрёсток', delivery_fee: 199, free_delivery_from: 3000, min_order: 800, connector_type: 'stub' },
   { id: 9, code: 'fixprice', name: 'FixPrice', delivery_fee: 199, free_delivery_from: 2500, min_order: 500, connector_type: 'stub' },
-  { id: 10, code: 'vprok', name: 'Впрок', delivery_fee: 199, free_delivery_from: 3000, min_order: 800, connector_type: 'stub' },
   { id: 11, code: 'monetka', name: 'Монетка', delivery_fee: 199, free_delivery_from: 2500, min_order: 500, connector_type: 'stub' },
 ];
 
@@ -168,6 +168,7 @@ export function buildLocalWorkspace(phone: string): WorkspaceSnapshot {
   };
 
   for (const r of fallbackPrices) {
+    if (!isAvailableStore(r.store_code)) continue;
     const prod = matchProduct(r.name);
     if (!prod) continue;
     const key = String(prod.id);

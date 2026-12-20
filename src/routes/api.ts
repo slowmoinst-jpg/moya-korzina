@@ -1,4 +1,7 @@
 import { searchPhoton } from '../shared/addressSearch.js';
+import { isAvailableStore } from '../shared/storeAvailability.js';
+import { searchPrice } from '../shared/searchPrice.js';
+import { linePrice } from '../shared/linePrice.js';
 import { matchesProductQuery, purchasedProducts, rankProducts } from '../shared/searchRank.js';
 import { Router, type NextFunction, type Request, type Response } from 'express';
 import {
@@ -76,14 +79,15 @@ export function serializeWorkspace(ws: Workspace): SerializedWorkspace {
   for (const [pid, storeMap] of ws.prices.entries()) {
     const rec: Record<string, StoreProductPrice> = {};
     for (const [code, snap] of storeMap.entries()) {
-      rec[code] = snap;
+      if (isAvailableStore(code)) rec[code] = snap;
     }
     prices[String(pid)] = rec;
   }
 
   const basketItems: Record<string, BasketItem[]> = {};
   for (const [bid, items] of ws.basketItems.entries()) {
-    basketItems[String(bid)] = items.map((it) => ({ ...it }));
+    basketItems[String(bid)] = items.map((it) => isAvailableStore(it.preferred_store)
+      ? { ...it } : { ...it, preferred_store: null });
   }
 
   const connections: Record<string, StoreConnection> = {};
@@ -96,11 +100,13 @@ export function serializeWorkspace(ws: Workspace): SerializedWorkspace {
 
   const storeQuotes: Record<string, StoreCartQuote> = {};
   for (const [code, q] of ws.storeQuotes.entries()) {
+    if (!isAvailableStore(code)) continue;
     storeQuotes[code] = { ...q, missing_names: [...q.missing_names] };
   }
 
   const storePerks: Record<string, StorePerk> = {};
   for (const [code, p] of ws.storePerks.entries()) {
+    if (!isAvailableStore(code)) continue;
     storePerks[code] = { ...p };
   }
 
@@ -291,6 +297,15 @@ apiRouter.use((req, res, next) => {
   next();
 });
 
+apiRouter.use('/device', (req, res, next) => {
+  if ([req.body?.store, req.body?.store_code].some((code) =>
+    typeof code === 'string' && !isAvailableStore(code))) {
+    res.status(410).json({ ok: false, error: 'Выберите другой магазин' });
+    return;
+  }
+  next();
+});
+
 apiRouter.get('/sync', (_req, res) => {
   const auth = res.locals.auth as AuthLocals;
   const ws = auth.workspace!;
@@ -329,16 +344,23 @@ apiRouter.post('/sync', (req, res) => {
     for (const [k, list] of Object.entries(body.basketItems as Record<string, BasketItem[]>)) {
       const bid = Number(k);
       if (!Number.isFinite(bid) || !Array.isArray(list)) continue;
+      const previousItems = ws.basketItems.get(bid) || [];
       nextMap.set(
         bid,
         list
           .filter((it) => Number.isFinite(Number(it.product_id)) && Number(it.qty) > 0)
-          .map((it) => ({
-            basket_id: bid,
-            product_id: Number(it.product_id),
-            qty: Math.round(Number(it.qty) * 1000) / 1000,
-            preferred_store: SEED_STORES.some(s => s.code === it.preferred_store) ? it.preferred_store : null,
-          }))
+          .map((it) => {
+            const previous = previousItems.find((item) => item.product_id === Number(it.product_id));
+            const retiredPreference = previous?.preferred_store && !isAvailableStore(previous.preferred_store)
+              ? previous.preferred_store : null;
+            return {
+              basket_id: bid,
+              product_id: Number(it.product_id),
+              qty: Math.round(Number(it.qty) * 1000) / 1000,
+              preferred_store: SEED_STORES.some(s => s.code === it.preferred_store)
+                ? it.preferred_store : retiredPreference,
+            };
+          })
       );
     }
     ws.basketItems = nextMap;
@@ -370,7 +392,7 @@ apiRouter.post('/sync', (req, res) => {
 
   if (body.connections && typeof body.connections === 'object') {
     for (const [code, val] of Object.entries(body.connections as Record<string, StoreConnection>)) {
-      if (!val || typeof val !== 'object') continue;
+      if (!isAvailableStore(code) || !val || typeof val !== 'object') continue;
       ws.connections.set(code, {
         store_code: code,
         connected: Boolean(val.connected),
@@ -422,7 +444,7 @@ apiRouter.post('/sync', (req, res) => {
 
   if (body.storePerks && typeof body.storePerks === 'object') {
     for (const [code, val] of Object.entries(body.storePerks as Record<string, StorePerk>)) {
-      if (!val || typeof val !== 'object') continue;
+      if (!isAvailableStore(code) || !val || typeof val !== 'object') continue;
       ws.storePerks.set(code, {
         store_code: code,
         promo_label: val.promo_label ? String(val.promo_label).trim() : null,
@@ -447,6 +469,10 @@ apiRouter.get('/search', (req, res) => {
   }
   const tokens = q.split(/\s+/).filter(Boolean);
   const store = String(req.query.store || '');
+  if (store && !isAvailableStore(store)) {
+    res.json({ ok: true, results: [] });
+    return;
+  }
   const results: Array<{
     product: Product;
     prices: Record<string, StoreProductPrice>;
@@ -461,11 +487,11 @@ apiRouter.get('/search', (req, res) => {
     const pricesRec: Record<string, StoreProductPrice> = {};
     if (pMap) {
       for (const [code, snap] of pMap.entries()) {
-        pricesRec[code] = snap;
+        if (isAvailableStore(code)) pricesRec[code] = snap;
       }
     }
-    if (store && !(pricesRec[store]?.in_stock && pricesRec[store].price > 0)) continue;
-    const chainsCount = Object.values(pricesRec).filter(p => p.in_stock && p.price > 0).length;
+    if (store && !(pricesRec[store]?.in_stock && searchPrice(pricesRec[store]))) continue;
+    const chainsCount = Object.values(pricesRec).filter(p => p.in_stock && searchPrice(p)).length;
     const parts: string[] = [];
     if (p.weight_g) parts.push(`${Math.round(p.weight_g)} г`);
     else parts.push(p.unit === 'kg' ? 'на вес' : 'шт');
@@ -501,7 +527,7 @@ apiRouter.route('/replacements').all((req, res) => {
     if (!product.active || product.unit !== unit || product.id === exclude) continue;
     if (!tokens.every(t => normalize(product.name).includes(t))) continue;
     const prices = Object.fromEntries([...(ws.prices.get(product.id) || [])].filter(([code,p]) =>
-      stores.includes(code) && p.source === 'live' && p.in_stock && p.price > 0 &&
+      stores.includes(code) && p.source === 'live' && p.in_stock && searchPrice(p) &&
       Date.parse(p.fetched_at) >= Date.now() - 6 * 3600000));
     if (!Object.keys(prices).length) continue;
     results.push({product:{...product,previouslyBought:bought.has(product.id)},prices,
@@ -632,7 +658,7 @@ apiRouter.get('/runs', (req, res) => {
   });
 });
 
-// Per-chain DOM automation rules for Android WebView cart assembly across all 11 retail networks
+// Per-chain DOM automation rules for Android WebView cart assembly.
 const CHAIN_CART_RULES: Record<
   string,
   { hosts: string[]; add_name: string[]; plus_name: string[]; gone: string[] }
@@ -691,12 +717,6 @@ const CHAIN_CART_RULES: Record<
     plus_name: ['+', 'увеличить'],
     gone: ['нет в наличии', 'недоступен'],
   },
-  vprok: {
-    hosts: ['vprok.ru'],
-    add_name: ['в корзину', 'добавить'],
-    plus_name: ['+', 'увеличить'],
-    gone: ['нет в наличии', 'товар закончился'],
-  },
   monetka: {
     hosts: ['monetka.ru', 'dostavka.monetka.ru'],
     add_name: ['в корзину', 'добавить'],
@@ -733,7 +753,7 @@ function parseFiniteNum(v: unknown): number | null {
   return null;
 }
 
-// Android APK device bridge endpoints (full protocol for MainActivity.java across all 11 chains)
+// Android APK device bridge endpoints (protocol for MainActivity.java).
 apiRouter.post('/device/connected', (req, res) => {
   const auth = res.locals.auth as AuthLocals;
   const ws = auth.workspace!;
@@ -767,7 +787,37 @@ apiRouter.post('/device/cartplan', (req, res) => {
     return;
   }
 
-  const basketItems = ws.basketItems.get(basketId) || [];
+  const allItems = ws.basketItems.get(basketId) || [];
+  const fullStamp = computePlanStamp(basketId, allItems, ws.address);
+  const hasSelection = Object.prototype.hasOwnProperty.call(req.body || {}, 'lines');
+  if ('basket_stamp' in (req.body || {}) &&
+      (basketId !== (ws.lastBasketId ?? ws.baskets[0]?.id) || req.body.basket_stamp !== fullStamp)) {
+    res.status(409).json({ ok: false, error: 'Корзина изменилась. Обновите данные и повторите.' });
+    return;
+  }
+  let basketItems = allItems;
+  if (hasSelection) {
+    if (!Array.isArray(req.body.lines)) {
+      res.status(400).json({ ok: false, error: 'Не удалось прочитать список товаров.' });
+      return;
+    }
+    const available = new Map(allItems.map(item => [item.product_id, item]));
+    const seen = new Set<number>();
+    basketItems = [];
+    for (const raw of req.body.lines) {
+      const id = raw?.product_id;
+      const item = Number.isSafeInteger(id) ? available.get(id) : undefined;
+      const product = item && ws.products.get(item.product_id);
+      if (!item || !product || seen.has(id) || typeof raw.qty !== 'number' ||
+          !Number.isFinite(raw.qty) || raw.qty <= 0 || Math.abs(raw.qty - item.qty) > 1e-9 ||
+          raw.unit !== product.unit) {
+        res.status(409).json({ ok: false, error: 'Состав корзины изменился. Обновите выбор.' });
+        return;
+      }
+      seen.add(id);
+      basketItems.push(item);
+    }
+  }
   const searchTpl = SEARCH_URL_TEMPLATES[store] || 'https://magnit.ru/search?term=';
   const rules = CHAIN_CART_RULES[store] || {
     hosts: [],
@@ -784,9 +834,11 @@ apiRouter.post('/device/cartplan', (req, res) => {
     const prod = ws.products.get(item.product_id);
     if (!prod) continue;
     const snap = ws.prices.get(item.product_id)?.get(store);
-    const clicks = prod.unit === 'kg' ? Math.max(1, Math.round(item.qty * 2)) : Math.max(1, Math.round(item.qty));
+    const pack = snap?.weight_g && snap.weight_g > 0 && snap.unit !== 'kg' ? snap.weight_g : null;
+    const clicks = Math.min(30, Math.max(1, Math.ceil(
+      (prod.unit === 'kg' && pack ? item.qty * 1000 / pack : item.qty) - 1e-9)));
     if (snap) {
-      ourTotal += snap.price * item.qty;
+      ourTotal += linePrice(prod, item.qty, snap, store)?.value ?? 0;
     }
     const q = encodeURIComponent(prod.name);
     const shortQ = encodeURIComponent(prod.name.split(/\s+/).slice(0, 3).join(' '));
@@ -799,12 +851,15 @@ apiRouter.post('/device/cartplan', (req, res) => {
     });
   }
 
-  const stamp = computePlanStamp(basketId, basketItems, ws.address);
+  const stamp = hasSelection ? computePlanStamp(basketId, basketItems, ws.address) : fullStamp;
+  const basketComplete = hasSelection && basketItems.length > 0 && basketItems.length === allItems.length &&
+    req.body.basket_stamp === fullStamp;
+  const responseStamp = basketComplete ? fullStamp : stamp;
   const existing = ws.storeQuotes.get(store);
   ws.storeQuotes.set(store, {
     store_code: store,
     status: 'collecting',
-    stamp,
+    stamp: responseStamp,
     updated_at: nowStamp(),
     address: ws.address,
     available_count: existing?.available_count ?? 0,
@@ -824,7 +879,8 @@ apiRouter.post('/device/cartplan', (req, res) => {
   res.json({
     ok: true,
     basket: basketId,
-    stamp,
+    stamp: responseStamp,
+    ...(basketComplete ? { basket_complete: true } : {}),
     total: Math.round(ourTotal * 100) / 100,
     address: ws.address,
     point: ws.point,
@@ -832,7 +888,10 @@ apiRouter.post('/device/cartplan', (req, res) => {
     rules,
     lines,
     search,
-    drop: [],
+    drop: Array.isArray(req.body?.drop) ? req.body.drop.slice(0, 60).map((sku: unknown) => ({
+      sku: String(sku),
+      name: [...ws.prices.values()].map(prices => prices.get(store)).find(price => price?.sku === String(sku))?.raw_name || '',
+    })) : [],
   });
 });
 

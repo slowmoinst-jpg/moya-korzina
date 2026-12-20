@@ -1,8 +1,18 @@
 import { num, plural, qtyLabel, where } from '../../src/shared/format';
 import type { BasketItem, Store, StoreBreakdown, Variant } from '../../src/types';
 import type { ClientBoard, WorkspaceSnapshot } from '../types';
-import { usablePrice } from '../engine';
+import { usablePrice, type BasketItemView } from '../engine';
 import { linePrice } from './linePrice';
+
+// Сумма строки относится ко всему количеству. Развес в целых упаковках
+// показывается отдельно в примечании расчёта linePrice.
+export function chargedQuantity(item: Pick<BasketItemView, 'unit' | 'qty' | 'weight_g'>): string {
+  if (item.unit === 'kg') return qtyLabel(item.qty, item.unit);
+  const count = Math.max(1, Math.ceil(item.qty - 1e-9));
+  if (!item.weight_g || item.weight_g <= 0) return qtyLabel(count, item.unit);
+  const pack = item.weight_g >= 1000 ? `${num(item.weight_g / 1000)} кг` : `${num(item.weight_g)} г`;
+  return count > 1 ? `${num(count)} × ${pack}` : pack;
+}
 
 export const STORE_COLOR: Record<string, string> = {
   magnit: '#D8452B',

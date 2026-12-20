@@ -176,10 +176,6 @@ ABILITIES: dict[str, Ability] = {
         "витрина отдаётся только окну, исполняющему её скрипты. Что вход добавляет "
         "сверх витрины — цена по карте, купоны, история покупок, — не проверено, "
         "и обещать это мы не будем."),
-    "vprok": Ability(
-        "vprok", (), "https://www.vprok.ru/",
-        "Каталог и товары Vprok читаются с витрины по её адресу. Корзину в этой сети кладёт телефон "
-        "в своём окне под входом владельца."),
     "monetka": Ability(
         "monetka", (), "https://monetka.ru/",
         "Каталог Монетки читается с витрины сети по её адресу. Корзину в этой сети кладёт телефон "
@@ -233,7 +229,7 @@ def _save(data: dict[str, dict]) -> None:
 
 def connection(store_code: str) -> Connection:
     """Состояние подключения сети. Не подключена — тоже ответ, а не пустота."""
-    raw = _load().get(store_code) or {}
+    raw = (_load().get(store_code) or {}) if store_code in ABILITIES else {}
     gives = tuple(str(g) for g in (raw.get("gives") or ()))
     return Connection(
         store_code=store_code,

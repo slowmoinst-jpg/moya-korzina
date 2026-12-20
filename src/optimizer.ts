@@ -9,6 +9,7 @@ import type {
   Variant,
   VariantLine,
 } from './types.js';
+import { isAvailableStore } from './shared/storeAvailability.js';
 
 const MIN_ORDER_FINE = 1e9;
 const BRUTE_FORCE_LIMIT = 20;
@@ -27,7 +28,6 @@ export const KIND_BY_STORE: Record<string, 'link' | 'items' | 'search' | 'list'>
   metro: 'items',
   perekrestok: 'items',
   fixprice: 'items',
-  vprok: 'items',
   monetka: 'items',
 };
 
@@ -744,7 +744,7 @@ export function optimize(params: {
 }): Variant[] {
   const {
     lines,
-    stores,
+    stores: requestedStores,
     offers,
     cards,
     baseline,
@@ -758,6 +758,7 @@ export function optimize(params: {
     storePerks = null,
     applyBonuses = true,
   } = params;
+  const stores = requestedStores.filter((store) => isAvailableStore(store.code));
   if (!lines.length || !stores.length) return [];
 
   const cardsById = new Map(cards.map((c) => [c.id, c]));

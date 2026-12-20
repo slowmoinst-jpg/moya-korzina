@@ -123,10 +123,12 @@ def test_vprok_address_has_two_dashes_before_the_article():
 
 
 def test_vprok_never_invents_a_price(monkeypatch):
+    from app import chains
     import app.catalog.crawlers.vprok as vmod
     from app.catalog.crawlers.vprok import VprokCrawler
 
     monkeypatch.setattr(vmod, "sitemap_locs", lambda *a, **k: iter(VPROK))
+    monkeypatch.setattr(chains, "INACTIVE", frozenset())
     got = list(VprokCrawler().crawl())
     assert [p.sku for p in got] == ["1284993", "548359"]
     assert all(p.price is None and p.in_stock is None for p in got)
@@ -143,10 +145,10 @@ def test_vprok_takes_only_sku_maps():
     assert not VM.search("https://www.vprok.ru/catalog.xml")
 
 
-def test_vprok_is_registered():
+def test_vprok_is_not_scheduled():
     from app.catalog import crawlers, worker
-    assert "vprok" in crawlers.registry()
-    assert "vprok" in worker.chains()
+    assert "vprok" not in crawlers.registry()
+    assert "vprok" not in worker.chains()
 
 
 # ---------- Монетка: каталог из карты, цен нет ----------

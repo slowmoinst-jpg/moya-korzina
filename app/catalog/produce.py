@@ -209,7 +209,7 @@ def _candidates(root: str, conn) -> list[dict]:
         part = ids[start:start + 500]
         rows += [dict(r) for r in conn.execute(
             f"SELECT p.* FROM chain_products p WHERE p.active = 1 AND p.item_id IN ({','.join('?' * len(part))})"
-            f"{store._NOT_PLACEHOLDER}", part)]
+            f"{store._NOT_PLACEHOLDER}" + store.active_chain_sql("p.chain"), part)]
     return rows
 
 

@@ -1,0 +1,1 @@
+function e(e){return String(e||``).trim().toLowerCase()!==`vprok`}export{e as t};
