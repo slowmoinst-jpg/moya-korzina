@@ -1,8 +1,13 @@
-import { num, plural, qtyLabel, where } from '../../src/shared/format';
+import { NBSP, num, plural, qtyLabel, where, wholeText } from '../../src/shared/format';
 import type { BasketItem, Store, StoreBreakdown, Variant } from '../../src/types';
 import type { ClientBoard, WorkspaceSnapshot } from '../types';
 import { usablePrice, type BasketItemView } from '../engine';
 import { linePrice } from './linePrice';
+
+/** В строке товара «900 г» и «1,5 л» переносятся целиком. */
+export function productLineName(name: string): string {
+  return name.replace(/(\d) +(?=(?:кг|г|мг|л|мл|шт|уп)(?:$|[\s.,)\/]))/gi, '$1' + NBSP);
+}
 
 // Сумма строки относится ко всему количеству. Развес в целых упаковках
 // показывается отдельно в примечании расчёта linePrice.
@@ -73,6 +78,16 @@ export interface VariantOptionModel {
   minOrderShortfall: number;
   liveVerified: boolean;
   segments: VariantSegment[];
+}
+
+/** Нулевая ставка в предварительном расчёте не обещает бесплатную доставку. */
+export function deliveryLabel(
+  opt: Pick<VariantOptionModel, 'delivery' | 'deliveryKnown' | 'liveVerified'>,
+  compact = false,
+): string {
+  if (!opt.deliveryKnown && opt.liveVerified) return compact ? 'в итоге' : 'в итоге сети';
+  if (!opt.deliveryKnown || (!opt.liveVerified && opt.delivery === 0)) return 'уточнить';
+  return wholeText(opt.delivery);
 }
 
 export interface StoreThresholdInfo {

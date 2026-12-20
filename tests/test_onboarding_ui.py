@@ -162,6 +162,130 @@ def test_prices_shortcut_matches_available_stores(browser, spa_server, demo):
         context.close()
 
 
+def test_connected_store_can_be_opened_without_redistributing_baskets(browser, spa_server):
+    context, page = page_at(browser, spa_server, bridge=True)
+
+    def connected_profile(route):
+        response = route.fetch()
+        data = response.json()
+        ws = data["snapshot"]
+        ws["connections"]["perekrestok"].update(connected=True, mode="session", again=False)
+        ws["basketStamp"] = "active"
+        ws["storeQuotes"] = {
+            "perekrestok": dict(store_code="perekrestok", status="collecting", stamp="previous")
+        }
+        route.fulfill(response=response, json=data)
+
+    try:
+        page.set_viewport_size({"width": 360, "height": 734})
+        page.route("**/*", block_external)
+        page.route(spa_server + "/api/auth/login", connected_profile)
+        enter_settings(page, spa_server)
+        page.evaluate("""() => {
+          window.Korzina.openStore = (...args) => { window.__bridgeCalls.push(args); return false };
+          window.Korzina.ordered = () => { window.__bridgeCalls.push('order'); return true };
+          window.Korzina.collect = () => { window.__bridgeCalls.push('collect'); return '{}' };
+        }""")
+        store = page.get_by_role("button", name="Перекрёсток", exact=False).first
+        store.click()
+        dialog = page.get_by_role("dialog", name="Настройки сети Перекрёсток")
+        dialog.get_by_role("button", name="Войти заново в Перекрёсток").wait_for()
+        action = dialog.get_by_role("button", name="Открыть магазин", exact=True)
+        assert action.count() == 1
+        assert "Состав корзины не подтверждён" in store.inner_text()
+        assert dialog.evaluate("e => e.scrollWidth <= e.clientWidth")
+        action.click()
+        assert "Не удалось открыть магазин" in dialog.get_by_role("alert").inner_text(timeout=3000)
+        assert page.evaluate("window.__bridgeCalls") == [["perekrestok"]]
+        page.evaluate("""() => {
+          window.Korzina.openStore = (...args) => { window.__bridgeCalls.push(args); return true };
+        }""")
+        action.click()
+        dialog.wait_for(state="hidden")
+        assert page.evaluate("window.__bridgeCalls") == [["perekrestok"], ["perekrestok"]]
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize("code,host", [("lenta", "lenta.com"), ("vkusvill", "vkusvill.ru")])
+def test_link_order_distinguishes_estimate_from_store_total(browser, spa_server, code, host):
+    context, page = page_at(browser, spa_server, bridge=True)
+    product_name = "Молоко ультрапастеризованное М 3,2%, без змж, 950 г"
+
+    def linked_basket(route):
+        response = route.fetch()
+        data = response.json()
+        ws = data["snapshot"]
+        store = next(row for row in ws["stores"] if row["code"] == code)
+        store.update(delivery_fee=0, free_delivery_from=0, min_order=0)
+        quote = dict(store_code=code, status="ready", stamp="link-check", available_count=0,
+                     total_count=1, missing_names=[], cart_link=f"https://{host}/basket/?share=test",
+                     source="ours", totals_usable=False, items_confirmed=False)
+        price = dict(store_code=code, price=119.99, sku="3390", raw_name=product_name, unit="pcs",
+                     in_stock=True, expires_at_ms=int(time.time() * 1000) + 3600000, source="live")
+        ws.update(stores=[store], connections={code: dict(store_code=code, connected=True, mode="session")},
+                  address="Москва, Тверская улица, 1",
+                  baskets=[dict(id=1, name="Список", source="manual")], lastBasketId=1,
+                  products=[dict(id=1, name=product_name, title=product_name, unit="pcs", active=True)],
+                  basketItems={"1": [dict(basket_id=1, product_id=1, qty=2)]},
+                  prices={"1": {code: price}}, storeQuotes={code: quote}, basketStamp=quote["stamp"])
+        route.fulfill(response=response, json=data)
+
+    try:
+        page.set_viewport_size({"width": 360, "height": 734})
+        page.route("**/*", block_external)
+        page.route(spa_server + "/api/auth/login", linked_basket)
+        page.goto(spa_server, wait_until="domcontentloaded")
+        page.get_by_label("Номер телефона").fill("+7 999 170-99-92")
+        page.get_by_role("button", name="Войти", exact=True).click()
+        assert page.locator(".ub-vt-del").inner_text(timeout=6000).strip() == "уточнить"
+        row = page.locator(".ub-split-row").first
+        row.wait_for(timeout=5000)
+        assert "950\u00a0г" in row.locator(".ub-split-row-name").text_content()
+        assert row.evaluate("""e => {
+            const label = e.querySelector('.ub-split-row-name');
+            const stepper = e.querySelector('.ub-mini-step').getBoundingClientRect();
+            const word = 'ультрапастеризованное';
+            const start = label.textContent.indexOf(word);
+            if (start < 0) return false;
+            const range = document.createRange();
+            range.setStart(label.firstChild, start);
+            range.setEnd(label.firstChild, start + word.length);
+            return range.getClientRects().length === 1 &&
+                label.getBoundingClientRect().bottom <= stepper.top &&
+                e.scrollWidth <= e.clientWidth + 1;
+        }""")
+        page.locator(".ub-variant-trigger").click()
+        assert "уточнить" in page.get_by_role("dialog", name="Варианты заказа").inner_text()
+        page.get_by_role("button", name="Свернуть варианты", exact=True).click()
+        page.locator(".ub-total-trigger").click(timeout=6000)
+        receipt = page.get_by_role("dialog", name="Расчёт заказа")
+        assert "Предварительно" in receipt.inner_text()
+        assert "Уточните в магазине" in receipt.inner_text()
+        assert "Бесплатно" not in receipt.inner_text()
+        assert "К оплате" not in receipt.inner_text()
+        receipt.get_by_role("button", name="Закрыть расчёт").click()
+        page.locator(".ub-cta-lime").click(timeout=6000)
+        dialog = page.get_by_role("dialog", name="Проверка корзины")
+        dialog.get_by_role("button", name="Открыть корзину", exact=True).wait_for(timeout=5000)
+        title = dialog.locator(".checkout-title").inner_text()
+        assert "Расчёт" in title and "239,98" in title
+        assert dialog.evaluate("e => e.scrollWidth <= e.clientWidth")
+        wording = dialog.inner_text()
+        if code == "lenta":
+            for term in ("Добавить в корзину", "самовывоз", "Обновите", "миним", "Подробнее", "сборк", "доставк"):
+                assert term in wording
+        else:
+            assert "самовывоз" not in wording and "Подробнее" not in wording
+        dialog.get_by_role("button", name="Закрыть", exact=True).click()
+        page.get_by_role("button", name="Настройки", exact=True).last.click()
+        row = page.locator(".spa-store-row").first
+        assert "По расчёту" in row.inner_text(timeout=3000)
+        assert "Доступно 0" not in row.inner_text()
+    finally:
+        context.close()
+
+
 def test_demo_store_settings_never_open_real_store(browser, spa_server):
     context, page = page_at(browser, spa_server, bridge=True)
     try:
@@ -173,6 +297,7 @@ def test_demo_store_settings_never_open_real_store(browser, spa_server):
             dialog.get_by_text("В демо вход в магазины недоступен", exact=False).wait_for()
             assert dialog.get_by_text("Аккаунт подключён").count() == 0
             assert dialog.get_by_text("Отключить", exact=True).count() == 0
+            assert dialog.get_by_role("button", name="Открыть магазин", exact=True).count() == 0
             assert dialog.locator("a").count() == 0
             assert page.evaluate("window.__bridgeCalls") == []
             dialog.get_by_role("button", name="Закрыть").click()

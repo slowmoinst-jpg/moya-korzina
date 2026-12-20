@@ -1,7 +1,8 @@
 import React from 'react';
-import { NNBSP, rub, wholeText } from '../../src/shared/format';
+import { rub, wholeText } from '../../src/shared/format';
 import { ChainMark, Icon, MoneyWhole } from './Icons';
 import {
+  deliveryLabel,
   pluralGoodsGenitive,
   pluralOrders,
   STORE_COLOR,
@@ -165,7 +166,7 @@ export const VariantPickerDropdown: React.FC<VariantPickerDropdownProps> = ({
           <span className="ub-vrow-kpi">
             {opt.includesService ? <span>Доставка и сборы</span> : <Icon name="truck" className="i ub-i-xs" />}
             <span className="num">
-              {!opt.deliveryKnown ? 'в итоге сети' : opt.delivery > 0 ? wholeText(opt.delivery) : `0${NNBSP}₽`}
+              {deliveryLabel(opt)}
             </span>
           </span>
           {opt.savingsTotal > 0 && (

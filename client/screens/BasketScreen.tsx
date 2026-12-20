@@ -1,13 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  NNBSP,
   num,
   qtyLabel,
   stepForUnit,
   STORE_HOME_URLS,
   unitLabel,
   where,
-  wholeText,
 } from '../../src/shared/format';
 import { purchasedProducts, rankProducts } from '../../src/shared/searchRank';
 import { searchPrice } from '../../src/shared/searchPrice';
@@ -50,11 +48,13 @@ import { getUnconfirmedStores, reportTime } from '../utils/unconfirmed';
 import {
   buildVariantOptions,
   chargedQuantity,
+  deliveryLabel,
   getStoreThresholdInfo,
   getStoreTopupSuggestions,
   pluralGoods,
   pluralGoodsGenitive,
   pluralOrders,
+  productLineName,
   type TopupSuggestion,
 } from '../utils/unifiedBasket';
 
@@ -765,7 +765,7 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
                 <ProductPic photo={item.photo} title={item.name} />
               </div>
               <div className="ub-split-row-body">
-                <div className="ub-split-row-name">{item.name}</div>
+                <div className="ub-split-row-name">{productLineName(item.name)}</div>
                 <div className="ub-split-row-sub">
                   {linePrice !== undefined && (
                     <>
@@ -875,7 +875,7 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
                     <circle cx="5.5" cy="18.5" r="2.2" />
                     <circle cx="18.5" cy="18.5" r="2.2" />
                   </svg>}
-                  {selectedOption.deliveryKnown === false ? 'в итоге' : selectedOption.delivery > 0 ? wholeText(selectedOption.delivery) : `0${NNBSP}₽`}
+                  {deliveryLabel(selectedOption, true)}
                 </span>
               </span>
             </span>
@@ -1107,7 +1107,7 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
                             .join(' · ')}
                         </span>
                         {store.action === 'store' && KorzinaBridge.available() && (
-                          <span>В магазине нажмите «Собрать».</span>
+                          <span>Проверьте адрес и товары в магазине. Если чего-то не хватает, нажмите «Собрать».</span>
                         )}
                       </span>
                     </span>

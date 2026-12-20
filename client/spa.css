@@ -2734,6 +2734,11 @@ a.cta {
   gap: 10px;
 }
 
+.spa-store-auth-box .bt {
+  min-height: 44px;
+  white-space: normal;
+}
+
 .spa-store-perks {
   display: flex;
   flex-direction: column;
@@ -3213,6 +3218,21 @@ a.cta {
   font-size: 13px;
   font-weight: 700;
   color: var(--ink);
+}
+
+@media (max-width: 459px) {
+  .spa-warn-item {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+  }
+  .spa-warn-store {
+    align-items: flex-start;
+  }
+  .spa-warn-item > .bt {
+    min-height: 44px;
+    margin-left: 32px;
+  }
 }
 
 /* Compact Basket layout & inline trusted replacements (DESIGN.md tokens) */
@@ -4541,6 +4561,38 @@ a.cta {
   line-height: 1.25;
   color: var(--ink);
   overflow-wrap: anywhere;
+}
+
+/* На телефоне оставляем названию ширину над ценой и кнопками количества. */
+@media (max-width: 430px) {
+  .ub-split-row {
+    display: grid;
+    grid-template-columns: 44px minmax(0, 1fr) max-content;
+    gap: 5px 10px;
+  }
+
+  .ub-split-row > .ub-split-thumb {
+    grid-area: 1 / 1 / 3 / 2;
+  }
+
+  .ub-split-row > .ub-split-row-body {
+    display: contents;
+  }
+
+  .ub-split-row-name,
+  .ub-split-row .ub-pack-note {
+    grid-column: 2 / -1;
+  }
+
+  .ub-split-row > .ub-mini-step {
+    grid-area: 2 / 3;
+  }
+
+  .ub-split-row .ub-split-row-sub {
+    grid-area: 2 / 2;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
 }
 
 .ub-split-row-sub {

@@ -428,7 +428,6 @@ export const ReceiptBottomSheet: React.FC<ReceiptBottomSheetProps> = ({
   const totalBonus = variant.stores.reduce((s, b) => s + (b.bonus_applied || 0), 0);
   const totalBonusAvail = variant.stores.reduce((s, b) => s + (b.bonus_available || 0), 0);
   const totalCashback = variant.stores.reduce((s, b) => s + (b.discount || 0), 0);
-  const liveCount = variant.stores.filter((b) => b.live_verified).length;
   const networkTotal = variant.stores.length === 1 ? variant.stores[0].network_total : null;
 
   return (
@@ -445,7 +444,7 @@ export const ReceiptBottomSheet: React.FC<ReceiptBottomSheetProps> = ({
           <div className="ub-sheet-head-txt">
             <div className="ub-sheet-title">Расчёт · {variant.title}</div>
             <div className="ub-sheet-sub">
-              {liveCount > 0 ? '✓ Итог из корзины магазина' : 'Пересчитано'} · {when}
+              {networkTotal != null ? '✓ Итог из корзины магазина' : 'Цены и доставка могут измениться'} · {when}
               {address ? ` · ${address}` : ''}
             </div>
           </div>
@@ -497,7 +496,7 @@ export const ReceiptBottomSheet: React.FC<ReceiptBottomSheetProps> = ({
           <div className="ub-rc-row">
             <span>Доставка</span>
             <span className="num">
-              {totalDelivery > 0 ? <MoneyExact value={totalDelivery} /> : 'Бесплатно'}
+              {totalDelivery > 0 ? <MoneyExact value={totalDelivery} /> : 'Уточните в магазине'}
             </span>
           </div>
 
@@ -532,7 +531,7 @@ export const ReceiptBottomSheet: React.FC<ReceiptBottomSheetProps> = ({
 
           {totalCashback > 0 && networkTotal == null && (
             <div className="ub-rc-row">
-              <span>К оплате</span>
+              <span>До кэшбэка</span>
               <span className="num"><MoneyExact value={variant.total + totalCashback} /></span>
             </div>
           )}
@@ -545,7 +544,7 @@ export const ReceiptBottomSheet: React.FC<ReceiptBottomSheetProps> = ({
           )}
 
           <div className="ub-rc-total">
-            <span>{totalCashback > 0 ? 'С учётом кэшбэка' : 'К оплате'}</span>
+            <span>{totalCashback > 0 ? 'С учётом кэшбэка' : networkTotal != null ? 'К оплате' : 'Предварительно'}</span>
             <span className="num">
               <MoneyExact value={variant.total} />
             </span>
