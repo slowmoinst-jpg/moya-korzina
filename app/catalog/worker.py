@@ -43,13 +43,9 @@ from datetime import datetime, timedelta
 from app import api, chains as chain_rules, config, pricewatch
 from app.catalog import refresh, store
 from app import places
-from app.catalog.crawlers import make
+from app.catalog.crawlers import make, registry
 
 log = logging.getLogger("catalog")
-# Запоминаем настоящий run_chain: тесты подменяют worker.refresh.run_chain
-# лёгкой заглушкой и ждут вызова в том же процессе. Боевой путь всегда идёт
-# отдельным процессом (см. _crawl_isolated).
-_RUN_CHAIN_ORIGINAL = refresh.run_chain
 
 
 QUEUE_POLL_SEC = 30.0          # как часто заглядывать в очередь адресов
@@ -269,16 +265,11 @@ def _split_lanes(codes: list[str], count: int,
     return groups
 
 
-def _prepare(code: str) -> tuple[str, object] | None:
-    """Подготовить сеть к обходу: точки, сборщик. None — сеть пропущена без обхода.
+def _prepare(code: str) -> tuple[str, list[str]] | None:
+    """Подобрать точки в одном потоке до запуска параллельных обходов.
 
-    ГОТОВИМ СЕТИ В ОДНОМ ПОТОКЕ, ДАЖЕ КОГДА ОБХОДИМ ПОЛОСАМИ (разбор 20.10.2026).
-    Первый же параллельный прогон упал на импортах: две полосы одновременно тянули
-    коннекторы, а они импортируют друг друга (`app.connectors.magnit` ↔ `app.connectors`),
-    и один поток получал «partially initialized module». Хуже того, из-за сбоя Магнит
-    остался без своей точки и мог уйти на запасной магазин из config — то есть в базу
-    поехали бы цены чужого города. Подготовка (импорты, адреса, сборщик) — короткая и
-    делается до старта полос; в потоках остаётся только сам обход, где импортов нет.
+    Импорты коннекторов при подборе могут пересекаться. Сами сборщики
+    создаются в дочерних процессах, куда передаём только коды точек.
     """
     if not chain_rules.is_active(code):
         return None
@@ -288,34 +279,18 @@ def _prepare(code: str) -> tuple[str, object] | None:
     # Запоминаем точку КАЖДОГО адреса, а не только обходимые: два рабочих места у одного
     # магазина дают одну точку обхода, но цену своей точки должны найти оба.
     _remember(places.resolved(code) or spots)
-    try:
-        crawler = make(code, spots)
-    except KeyError as exc:
-        log.warning("%s", exc)
+    if code not in registry():
+        log.warning("для сети «%s» сборщика нет", code)
         return None
     where = ", ".join(str(p) for p in spots) or "запасная точка из config.yaml"
     log.info("%s: обход начат, точки: %s", code, where)
-    try:
-        crawler._points_codes = [str(getattr(p, "code", p)) for p in spots]
-    except AttributeError:
-        pass
-    return code, crawler
+    return code, [str(p.code) for p in spots]
 
 
-def _crawl_prepared(code: str, crawler, budget: float) -> dict:
-    """Обойти уже подготовленную сеть. Тут нет импортов — только сеть и база.
-
-    Сам обход идёт в отдельном процессе: зависший вызов Playwright можно убить
-    вместе со всей группой процессов (Node и Chromium), а не ждать его вечно.
-    """
-    # Пошаговая отметка: если процесс убьют посреди ночи, `finally` не сработает,
-    # и без неё не узнать, на какой сети оборвалось (разбор 20.10.2026).
+def _crawl_prepared(code: str, points: list[str], budget: float | None,
+                    lock_fd: int | None) -> dict:
     store.mark_sweep_step(code)
-    if refresh.run_chain is not _RUN_CHAIN_ORIGINAL:
-        # Подмена в тестах: проверяем проводку worker без запуска дочернего Python.
-        return refresh.run_chain(crawler, budget_min=budget,
-                                 progress=lambda m, c=code: log.info("%s: %s", c, m))
-    return _crawl_isolated(code, getattr(crawler, "_points_codes", []), budget)
+    return _crawl_isolated(code, points, budget, lock_fd)
 
 
 def chain_stall_min() -> float:
@@ -345,14 +320,18 @@ def _kill_process_tree(proc: subprocess.Popen) -> None:
             pass
 
 
-def _interrupt_runs(chain: str, note: str) -> None:
+def _interrupted(chain: str, note: str) -> dict:
+    result = {"chain": chain, "status": "failed", "seen": 0, "added": 0,
+              "updated": 0, "gone": 0, "note": note}
     try:
-        store.interrupt_runs(chain, note)
+        result.update(store.interrupt_runs(chain, note))
     except Exception:  # noqa: BLE001 — отметка не должна прятать причину
         log.warning("%s: не удалось закрыть прерванный обход в базе", chain, exc_info=True)
+    return result
 
 
-def _crawl_isolated(code: str, points, budget: float | None) -> dict:
+def _crawl_isolated(code: str, points: list[str], budget: float | None,
+                    lock_fd: int | None = None) -> dict:
     """Обход сети отдельным процессом с жёстким сторожем по тишине и времени.
 
     Зависший Chromium живёт в своей сессии процессов. Нет строк прогресса
@@ -364,20 +343,21 @@ def _crawl_isolated(code: str, points, budget: float | None) -> dict:
     command = [
         sys.executable, "-u", "-m", "app.catalog.chain_process",
         "--chain", code,
-        "--points", json.dumps([str(p) for p in (points or [])]),
+        "--points", json.dumps(points),
         "--budget-min", str(float(budget or 0)),
         "--catalog-db", os.path.abspath(store.path()),
         "--users-dir", os.path.abspath(users.USERS_DIR),
         "--root", os.path.abspath(config.ROOT),
         "--config", os.path.abspath(config.CONFIG_PATH),
     ]
-    # Прогресс дочернего процесса виден в журнале, а его отсутствие — признак
-    # зависания. Замок каталога остаётся у родителя: дочерний его не открывает.
     kwargs: dict = {}
     if os.name == "nt":
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
     else:
         kwargs["start_new_session"] = True
+        if lock_fd is not None:
+            # При аварийном завершении родителя другой обход дождётся и этого процесса.
+            kwargs["pass_fds"] = (lock_fd,)
     proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             text=True, encoding="utf-8", errors="replace", **kwargs)
     started = last_activity = time.monotonic()
@@ -423,6 +403,8 @@ def _crawl_isolated(code: str, points, budget: float | None) -> dict:
     reason = ""
     while proc.poll() is None:
         time.sleep(0.25)
+        if proc.poll() is not None:
+            break
         now = time.monotonic()
         if stall and now - last_activity >= stall:
             reason = f"нет хода {chain_stall_min():.0f} мин"
@@ -441,9 +423,7 @@ def _crawl_isolated(code: str, points, budget: float | None) -> dict:
         log_reader.join(timeout=2)
         note = (f"обход прерван: {reason}; процесс с браузером остановлен — "
                 "следующей ночью сеть продолжит с этого места")
-        _interrupt_runs(code, note)
-        return {"chain": code, "status": "failed", "seen": 0, "added": 0,
-                "updated": 0, "gone": 0, "note": note}
+        return _interrupted(code, note)
     reader.join(timeout=5)
     log_reader.join(timeout=5)
     try:
@@ -452,19 +432,17 @@ def _crawl_isolated(code: str, points, budget: float | None) -> dict:
         status = -1
     if status != 0 or not isinstance(result, dict):
         note = f"дочерний обход завершился с кодом {status}"
-        _interrupt_runs(code, note)
         log.error("%s: %s", code, note)
-        return {"chain": code, "status": "failed", "seen": 0, "added": 0,
-                "updated": 0, "gone": 0, "note": note}
+        return _interrupted(code, note)
     return result
 
 
-def _lane(group: list[tuple[str, object]], budget: float, results: list[dict],
-          lock: threading.Lock) -> None:
+def _lane(group: list[tuple[str, list[str]]], budget: float | None, results: list[dict],
+          lock: threading.Lock, lock_fd: int | None) -> None:
     """Одна полоса: сети по очереди внутри себя. Падение сети не роняет полосу."""
-    for code, crawler in group:
+    for code, points in group:
         try:
-            result = _crawl_prepared(code, crawler, budget)
+            result = _crawl_prepared(code, points, budget, lock_fd)
         except Exception:  # noqa: BLE001 — соседние полосы и сети должны дойти
             log.exception("%s: полоса упала на этой сети — иду к следующей", code)
             continue
@@ -522,7 +500,7 @@ def run_all(only: str | None = None, fresh: float | None = None) -> list[dict]:
                     prepared = _prepare(code)
                     if not prepared:
                         continue
-                    result = _crawl_prepared(prepared[0], prepared[1], budget)
+                    result = _crawl_prepared(prepared[0], prepared[1], budget, lock_fd)
                     results.append(result)
                     # Сопоставляем после КАЖДОЙ сети, а не только в конце: первый обход длится
                     # часы (карточки Ленты и ВкусВилла по одной в секунду), и без этого каталог
@@ -543,13 +521,13 @@ def run_all(only: str | None = None, fresh: float | None = None) -> list[dict]:
             else:
                 # Сети готовим В ОДНОМ ПОТОКЕ: импорты и адреса, потом полосы (разбор 20.10.2026).
                 prepared = [item for item in (_prepare(code) for code in todo) if item]
-                by_code = {code: crawler for code, crawler in prepared}
+                by_code = dict(prepared)
                 groups = [[(code, by_code[code]) for code in group]
                           for group in _split_lanes(list(by_code), count, store.chain_minutes())]
                 log.info("полос обхода: %d — %s", len(groups),
                          " | ".join(",".join(code for code, _ in group) for group in groups))
                 lock = threading.Lock()
-                threads = [threading.Thread(target=_lane, args=(group, budget, results, lock),
+                threads = [threading.Thread(target=_lane, args=(group, budget, results, lock, lock_fd),
                                             name=f"lane-{index}", daemon=False)
                            for index, group in enumerate(groups, start=1)]
                 for thread in threads:

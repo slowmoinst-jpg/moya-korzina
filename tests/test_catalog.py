@@ -399,8 +399,7 @@ def quiet_run(catalog, monkeypatch):
     monkeypatch.setattr(worker, "chains", lambda: ["magnit", "metro"])
     monkeypatch.setattr(worker, "lanes", lambda: 1)      # по очереди: порядок проверяем
     monkeypatch.setattr(worker.places, "points", lambda code: [])
-    monkeypatch.setattr(worker, "make", lambda code, spots: code)
-    monkeypatch.setattr(worker.refresh, "run_chain", lambda crawler, progress=None, **kw: (
+    monkeypatch.setattr(worker, "_crawl_isolated", lambda crawler, points, budget, lock_fd: (
         seen["crawled"].append(crawler)
         or {"chain": crawler, "status": "ok", "seen": 1, "added": seen.get("added", 1)}))
     monkeypatch.setattr(worker, "_match_isolated", lambda lock_fd: (
@@ -450,10 +449,10 @@ def test_a_crashed_night_still_leaves_a_health_snapshot(quiet_run, monkeypatch):
     """
     from app.catalog import checkup
 
-    def boom(crawler, progress=None, **kw):
+    def boom(crawler, points, budget, lock_fd):
         raise RuntimeError("сеть сломала обход")
 
-    monkeypatch.setattr(worker.refresh, "run_chain", boom)
+    monkeypatch.setattr(worker, "_crawl_isolated", boom)
 
     with pytest.raises(RuntimeError):
         worker.run_all()
@@ -533,13 +532,12 @@ def test_two_lanes_walk_all_chains_and_match_once(catalog, monkeypatch):
     monkeypatch.setattr(worker, "chains", lambda: ["magnit", "metro", "lenta", "dixy"])
     monkeypatch.setattr(worker, "lanes", lambda: 2)
     monkeypatch.setattr(worker.places, "points", lambda code: [])
-    monkeypatch.setattr(worker, "make", lambda code, spots: code)
 
-    def run_chain(crawler, progress=None, **kw):
+    def run_chain(crawler, points, budget, lock_fd):
         walked.append(crawler)            # разные полосы пишут в один список — он потокобезопасен
         return {"chain": crawler, "status": "ok", "seen": 1, "added": 1}
 
-    monkeypatch.setattr(worker.refresh, "run_chain", run_chain)
+    monkeypatch.setattr(worker, "_crawl_isolated", run_chain)
     monkeypatch.setattr(worker, "_match_isolated",
                         lambda lock_fd: (matched.append(1) or {"items": 1}))
 
@@ -606,7 +604,7 @@ def test_a_second_crawler_waits_for_the_first(quiet_run, monkeypatch):
             calls.append({self.LOCK_EX: "дождался", self.LOCK_UN: "отпустил"}[op])
 
     monkeypatch.setitem(sys.modules, "fcntl", Kernel())
-    monkeypatch.setattr(worker.refresh, "run_chain", lambda crawler, progress=None, **kw: (
+    monkeypatch.setattr(worker, "_crawl_isolated", lambda crawler, points, budget, lock_fd: (
         calls.append(f"обход {crawler}") or {"chain": crawler, "status": "ok"}))
 
     worker.run_all()

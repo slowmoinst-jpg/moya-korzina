@@ -19,7 +19,7 @@ import re
 from typing import Iterator
 
 from app import config, homeexit
-from app.catalog.crawlers import Pace, blocked_page, store_product_rows
+from app.catalog.crawlers import Pace, blocked_page, closing_browser, store_product_rows
 from app.catalog.model import ChainProduct, CrawlBlocked, Crawler, Progress
 from app.matcher.normalize import parse_weight, unit_from_name
 
@@ -238,9 +238,10 @@ class PyaterochkaCrawler(Crawler):
         proxy_opts = {"server": proxy_url} if proxy_url else None
 
         with sync_playwright() as pw:
-            browser = pw.chromium.launch(headless=True, args=launch_args, proxy=proxy_opts)
-            saved_state = shopstore.load(self.code)
-            try:
+            with closing_browser(
+                pw.chromium.launch(headless=True, args=launch_args, proxy=proxy_opts)
+            ) as browser:
+                saved_state = shopstore.load(self.code)
                 context = browser.new_context(
                     locale="ru-RU",
                     timezone_id="Europe/Moscow",
@@ -249,84 +250,75 @@ class PyaterochkaCrawler(Crawler):
                     storage_state=saved_state if isinstance(saved_state, dict) else None,
                 )
                 page = context.new_page()
-                try:
-                    for section in self.sections:
-                        sec_url = f"{SITE}/catalog/{section}/"
-                        say(f"пятёрочка: обход раздела {section}")
-                        self.pace.wait()          # через дом — не чаще его темпа, не общего
-                        try:
-                            res = page.goto(sec_url, timeout=30000, wait_until="domcontentloaded")
-                        except Exception as e:
-                            log.info("пятёрочка: раздел %s не открылся: %s", section, e)
+                for section in self.sections:
+                    sec_url = f"{SITE}/catalog/{section}/"
+                    say(f"пятёрочка: обход раздела {section}")
+                    self.pace.wait()          # через дом — не чаще его темпа, не общего
+                    try:
+                        res = page.goto(sec_url, timeout=30000, wait_until="domcontentloaded")
+                    except Exception as e:
+                        log.info("пятёрочка: раздел %s не открылся: %s", section, e)
+                        continue
+
+                    # Проверка блокировки антиботом. Через дом это проверка на адресе
+                    # владельца — значит пауза для всех, кто ходит через дом, а не
+                    # только для нас (app/homeexit.py, 27.09.2026).
+                    #
+                    # ЖДЁМ, ПОКА СТРАНИЦА НАРИСУЕТСЯ. Замер 18.10.2026 на бою: сразу
+                    # после перехода у страницы защиты 5ka в body НОЛЬ символов, фраза
+                    # про VPN появляется через три секунды. Прежняя проверка читала текст
+                    # в тот же миг, ничего не находила и молча обходила все двенадцать
+                    # разделов по 1,8 КБ заглушки, а в журнал уходило «витрина пуста».
+                    block = blocked_page(page)
+                    if block:
+                        if proxy_url:
+                            homeexit.note_refusal(self.code)
+                            self.route_note = (f"через дом витрина показала проверку "
+                                               f"«{block}» — пауза для всех, кто ходит через дом")
+                        raise CrawlBlocked("пятёрочка: витрина заблокирована ServicePipe"
+                                           f" («{block}», проверьте VPN / домашний выход)")
+
+                    # Извлечение ссылок на товары
+                    cards_data = page.evaluate("""() => {
+                        const out = [];
+                        const links = document.querySelectorAll('a[href*="/product/"]');
+                        for (const a of links) {
+                            const href = a.getAttribute('href');
+                            const text = a.innerText;
+                            const img = a.querySelector('img');
+                            out.push({
+                                url: href,
+                                text: text,
+                                image: img ? (img.getAttribute('src') || img.getAttribute('data-src')) : null
+                            });
+                        }
+                        return out;
+                    }""")
+
+                    found_in_sec = 0
+                    for item in cards_data:
+                        sku = sku_from_url(item.get("url"))
+                        if not sku:
                             continue
-
-                        # Проверка блокировки антиботом. Через дом это проверка на адресе
-                        # владельца — значит пауза для всех, кто ходит через дом, а не
-                        # только для нас (app/homeexit.py, 27.09.2026).
-                        #
-                        # ЖДЁМ, ПОКА СТРАНИЦА НАРИСУЕТСЯ. Замер 18.10.2026 на бою: сразу
-                        # после перехода у страницы защиты 5ka в body НОЛЬ символов, фраза
-                        # про VPN появляется через три секунды. Прежняя проверка читала текст
-                        # в тот же миг, ничего не находила и молча обходила все двенадцать
-                        # разделов по 1,8 КБ заглушки, а в журнал уходило «витрина пуста».
-                        block = blocked_page(page)
-                        if block:
-                            if proxy_url:
-                                homeexit.note_refusal(self.code)
-                                self.route_note = (f"через дом витрина показала проверку "
-                                                   f"«{block}» — пауза для всех, кто ходит через дом")
-                            raise CrawlBlocked("пятёрочка: витрина заблокирована ServicePipe"
-                                               f" («{block}», проверьте VPN / домашний выход)")
-
-                        # Извлечение ссылок на товары
-                        cards_data = page.evaluate("""() => {
-                            const out = [];
-                            const links = document.querySelectorAll('a[href*="/product/"]');
-                            for (const a of links) {
-                                const href = a.getAttribute('href');
-                                const text = a.innerText;
-                                const img = a.querySelector('img');
-                                out.push({
-                                    url: href,
-                                    text: text,
-                                    image: img ? (img.getAttribute('src') || img.getAttribute('data-src')) : null
-                                });
-                            }
-                            return out;
-                        }""")
-
-                        found_in_sec = 0
-                        for item in cards_data:
-                            sku = sku_from_url(item.get("url"))
-                            if not sku:
-                                continue
-                            parsed = parse_card_text(item.get("text"))
-                            if not parsed:
-                                continue
-                            full_url = f"{SITE}{item['url']}" if item['url'].startswith("/") else item['url']
-                            p = to_product({
-                                "sku": sku,
-                                "name": parsed["name"],
-                                "price": parsed["price"],
-                                "weight_g": parsed["weight_g"],
-                                "unit": parsed["unit"],
-                                "url": full_url,
-                                "image": item.get("image"),
-                                "category": section,
-                                "in_stock": True,
-                            })
-                            if p:
-                                found_in_sec += 1
-                                yield p
-                        say(f"пятёрочка: раздел {section} дал {found_in_sec} товаров")
-                finally:
-                    browser.close()
-            except BaseException:
-                try:
-                    browser.close()
-                except Exception:
-                    pass
-                raise
+                        parsed = parse_card_text(item.get("text"))
+                        if not parsed:
+                            continue
+                        full_url = f"{SITE}{item['url']}" if item['url'].startswith("/") else item['url']
+                        p = to_product({
+                            "sku": sku,
+                            "name": parsed["name"],
+                            "price": parsed["price"],
+                            "weight_g": parsed["weight_g"],
+                            "unit": parsed["unit"],
+                            "url": full_url,
+                            "image": item.get("image"),
+                            "category": section,
+                            "in_stock": True,
+                        })
+                        if p:
+                            found_in_sec += 1
+                            yield p
+                    say(f"пятёрочка: раздел {section} дал {found_in_sec} товаров")
 
     def _from_store_products(self) -> Iterator[ChainProduct]:
         """Товары Пятёрочки из баз всех людей и из общей (чеки, прайс, закладка)."""

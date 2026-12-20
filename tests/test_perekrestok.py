@@ -95,6 +95,104 @@ def test_the_price_feed_stops_when_the_sweep_ceiling_is_gone():
     assert any("потолка обхода" in line for line in said), said
 
 
+@pytest.mark.parametrize(("seconds_per_page", "pages", "progress_every"), [
+    (1, 1600, 60),
+    (29, 50, 3),
+])
+def test_price_feed_reports_real_progress_without_flooding(
+        monkeypatch, seconds_per_page, pages, progress_every):
+    import requests
+
+    import app.catalog.crawlers.perekrestok as mod
+
+    now = [0]
+    calls = []
+    waits = []
+    said = []
+
+    class FakeResponse:
+        status_code = 200
+
+        def __init__(self, page):
+            self.page = page
+
+        def json(self):
+            return {"content": {"items": [
+                {"id": f"{self.page}-{i}", "price": 49.9, "inStock": True}
+                for i in range(mod.PER_PAGE)
+            ]}}
+
+    class FakeSession:
+        def __init__(self):
+            self.cookies = {}
+            self.headers = {}
+
+        def post(self, url, *, timeout, json):
+            assert len(waits) == len(calls) + 1
+            assert url == f"{mod.API}/catalog/product/feed"
+            assert timeout == 30
+            assert json == {"page": len(calls) + 1, "perPage": mod.PER_PAGE}
+            calls.append(json["page"])
+            return FakeResponse(json["page"])
+
+    def wait():
+        waits.append(now[0])
+        now[0] += seconds_per_page
+
+    monkeypatch.setattr(requests, "Session", FakeSession)
+    monkeypatch.setattr(mod, "monotonic", lambda: now[0], raising=False)
+    crawler = PerekrestokCrawler()
+    crawler.max_price_pages = pages
+    crawler.pace.gap = 1.0
+    monkeypatch.setattr(crawler.pace, "wait", wait)
+
+    prices = crawler._ask_api({"cookie": "value"}, lambda line: said.append((now[0], line)))
+
+    progress = [(at, line) for at, line in said if line.startswith("цены: страниц")]
+    assert progress == [
+        (page * seconds_per_page,
+         f"цены: страниц получено {page}, цен собрано {page * mod.PER_PAGE}")
+        for page in range(progress_every, pages, progress_every)
+    ]
+    assert said[-1] == (pages * seconds_per_page, f"цен под проверкой собрано: {pages * mod.PER_PAGE}")
+    assert calls == list(range(1, pages + 1))
+    assert len(waits) == pages
+    assert len(prices) == pages * mod.PER_PAGE
+    assert prices["1-0"] == {"price": 49.9, "in_stock": True}
+
+
+def test_price_feed_does_not_count_a_failed_page_as_progress(monkeypatch):
+    import requests
+
+    import app.catalog.crawlers.perekrestok as mod
+
+    now = [0]
+    said = []
+
+    class FakeResponse:
+        status_code = 403
+
+    class FakeSession:
+        def __init__(self):
+            self.cookies = {}
+            self.headers = {}
+
+        def post(self, *args, **kwargs):
+            return FakeResponse()
+
+    def wait():
+        now[0] += 60
+
+    monkeypatch.setattr(requests, "Session", FakeSession)
+    monkeypatch.setattr(mod, "monotonic", lambda: now[0], raising=False)
+    crawler = PerekrestokCrawler()
+    monkeypatch.setattr(crawler.pace, "wait", wait)
+
+    assert crawler._ask_api({"cookie": "value"}, said.append) == {}
+    assert any("сеть ответила 403 на странице 1" in line for line in said)
+    assert not any(line.startswith("цены: страниц") for line in said)
+
+
 def test_only_product_maps_are_downloaded():
     """В индексе лежат ещё отзывы, бренды и магазины — качать их незачем."""
     from app.catalog.crawlers.perekrestok import PRODUCT_MAPS

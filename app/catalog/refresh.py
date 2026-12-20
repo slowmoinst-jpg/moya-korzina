@@ -68,7 +68,8 @@ def _executemany_batched(conn, sql: str, rows) -> None:
         conn.executemany(sql, batch)
 
 
-def _save_batch(chain: str, batch: list, started: str, say: Callable[[str], None]) -> tuple[int, int, int]:
+def _save_batch(chain: str, batch: list, started: str, say: Callable[[str], None],
+                run_id: int) -> tuple[int, int, int]:
     """Записать пачку строк, подождав, если база занята чужой записью.
 
     ЗАЧЕМ (20.10.2026). Сети теперь можно вести полосами (catalog.lanes), и два потока
@@ -79,7 +80,7 @@ def _save_batch(chain: str, batch: list, started: str, say: Callable[[str], None
     """
     for attempt in range(1, 4):
         try:
-            return store.upsert_products(chain, batch, seen_at=started)
+            return store.upsert_products(chain, batch, seen_at=started, run_id=run_id)
         except sqlite3.OperationalError as exc:
             if "locked" not in str(exc).lower() or attempt == 3:
                 raise
@@ -128,7 +129,7 @@ def run_chain(crawler: Crawler, progress: Callable[[str], None] | None = None,
         for product in crawler.crawl(say):
             batch.append(product)
             if len(batch) >= 200:
-                s, a, u = _save_batch(crawler.code, batch, started, say)
+                s, a, u = _save_batch(crawler.code, batch, started, say, run_id)
                 seen, added, updated = seen + s, added + a, updated + u
                 batch = []
                 say(f"в каталоге {seen} товаров…")
@@ -136,7 +137,7 @@ def run_chain(crawler: Crawler, progress: Callable[[str], None] | None = None,
                     over = True
                     break
         if batch:
-            s, a, u = _save_batch(crawler.code, batch, started, say)
+            s, a, u = _save_batch(crawler.code, batch, started, say, run_id)
             seen, added, updated = seen + s, added + a, updated + u
     except CrawlBlocked as exc:
         status, note = "blocked", str(exc)

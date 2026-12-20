@@ -585,13 +585,17 @@ def finish_run(run_id: int, status: str, *, seen: int = 0, added: int = 0, updat
         conn.commit()
 
 
-def interrupt_runs(chain: str, note: str) -> None:
+def interrupt_runs(chain: str, note: str) -> dict:
     """Закрыть оборванные обходы сети: процесс убит сторожем, finally не сработал."""
     _ready()
     with connect() as conn:
+        row = conn.execute("SELECT seen, added, updated, gone FROM crawl_runs"
+                           " WHERE chain=? AND finished_at IS NULL ORDER BY id DESC LIMIT 1",
+                           (chain,)).fetchone()
         conn.execute("UPDATE crawl_runs SET finished_at=?, status='failed', note=?"
                      " WHERE chain=? AND finished_at IS NULL", (now(), note, chain))
         conn.commit()
+        return dict(row) if row is not None else {}
 
 
 def known_pairs() -> set[tuple[str, str]]:
@@ -899,8 +903,8 @@ def fresh_chains(hours: float) -> dict[str, str]:
         return {row["chain"]: row["at"] for row in rows}
 
 
-def upsert_products(chain: str, products: Iterable[ChainProduct], seen_at: str | None = None
-                    ) -> tuple[int, int, int]:
+def upsert_products(chain: str, products: Iterable[ChainProduct], seen_at: str | None = None,
+                    *, run_id: int | None = None) -> tuple[int, int, int]:
     """Сложить товары сети в каталог. Возвращает (увидено, новых, изменённых).
 
     Товар узнаётся по (chain, sku). Изменённым считается тот, у кого поменялось
@@ -995,6 +999,11 @@ def upsert_products(chain: str, products: Iterable[ChainProduct], seen_at: str |
                 (p.name, p.brand, weight, p.unit, category, p.url, p.image, p.image, p.image, p.barcode or None,
                  p.barcode or None, code, p.price, stock, price_seen, stamp, row["id"]))
             updated += int(changed)
+        if run_id is not None:
+            # При обрыве процесса в журнале остаются ровно те пачки, что попали в каталог.
+            conn.execute("UPDATE crawl_runs SET seen=seen+?, added=added+?, updated=updated+?"
+                         " WHERE id=? AND chain=? AND status='running'",
+                         (seen, added, updated, run_id, chain))
         conn.commit()
     return seen, added, updated
 

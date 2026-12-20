@@ -41,7 +41,7 @@ from typing import Iterator
 import time
 
 from app import config
-from app.catalog.crawlers import BACKOFF_SEC, RETRIES, Pace
+from app.catalog.crawlers import BACKOFF_SEC, RETRIES, Pace, closing_browser
 from app.catalog.model import ChainProduct, CrawlBlocked, Crawler, Progress
 from app.matcher.normalize import parse_weight, unit_from_name
 
@@ -156,23 +156,16 @@ class FixPriceCrawler(Crawler):
             raise CrawlBlocked("playwright не установлен — окна для Fix Price нет") from exc
 
         with sync_playwright() as pw:
-            browser = pw.chromium.launch(headless=True, args=["--no-sandbox"])
-            try:
+            with closing_browser(
+                pw.chromium.launch(headless=True, args=["--no-sandbox"])
+            ) as browser:
                 # Один контекст на весь обход: витрина видит одного посетителя, который
                 # листает каталог, а не сорок разных, пришедших в одну секунду.
                 context = browser.new_context(
                     locale="ru-RU", timezone_id="Europe/Moscow", user_agent=UA,
                     viewport={"width": 1366, "height": 900})
                 page = context.new_page()
-                try:
-                    yield from self._walk(page, progress)
-                finally:
-                    browser.close()
-            finally:
-                try:
-                    browser.close()
-                except Exception:
-                    pass
+                yield from self._walk(page, progress)
 
     def _walk(self, page, progress: Progress | None) -> Iterator[ChainProduct]:
         self.incomplete = False

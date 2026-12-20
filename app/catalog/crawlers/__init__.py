@@ -21,6 +21,7 @@
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import logging
 import re
 import time
@@ -36,6 +37,21 @@ log = logging.getLogger(__name__)
 
 USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+
+
+@contextmanager
+def closing_browser(browser):
+    """Закрыть браузер и сохранить исходную ошибку обхода."""
+    try:
+        yield browser
+    except BaseException:
+        try:
+            browser.close()
+        except Exception:
+            log.warning("Не удалось закрыть браузер после ошибки обхода", exc_info=True)
+        raise
+    else:
+        browser.close()
 
 
 class Pace:
