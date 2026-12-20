@@ -119,6 +119,12 @@ def shelf_product(card: dict) -> ChainProduct | None:
     if not sku or not name:
         return None
     path = str(card.get("url") or "").strip()
+    url = (SITE + path) if path.startswith("/") else (path or None)
+    if url:
+        from app.connectors.dixy import is_cart_card_url
+
+        if not is_cart_card_url(url, sku):
+            url = None
     symbol = str(card.get("symbol") or card.get("realSymbol") or "").strip().lower()
     can_buy = card.get("canBuy")
     weight_g, _ = parse_weight(name)
@@ -138,7 +144,7 @@ def shelf_product(card: dict) -> ChainProduct | None:
         category=(str(card.get("section") or "").strip() or None),
         weight_g=weight_g,
         unit=unit,
-        url=(SITE + path) if path.startswith("/") else (path or None),
+        url=url,
         price=None if card.get("hidePrice") else _price(card.get("priceSimple")),
         in_stock=bool(can_buy) if isinstance(can_buy, bool) else None,
     )
@@ -161,7 +167,7 @@ def with_shelf(product: ChainProduct, shelf: dict[str, ChainProduct]) -> ChainPr
     """Товар из карты или движка, дополненный тем, что про него сказала витрина.
 
     Витрина главнее: у неё название по-русски (в карте сайта оно латиницей, из адреса),
-    ссылка, которая открывается (движок собирает /product/<артикул> — это 404), цена и
+    ссылка, которая открывается (движок адрес карточки не даёт), цена и
     «можно купить». Картинку и бренд берём оттуда, где они есть.
     """
     hit = shelf.pop(product.sku, None)
@@ -169,6 +175,7 @@ def with_shelf(product: ChainProduct, shelf: dict[str, ChainProduct]) -> ChainPr
         return product
     return dataclasses.replace(
         hit, brand=hit.brand or product.brand, category=hit.category or product.category,
+        url=hit.url or product.url,
         image=product.image, weight_g=hit.weight_g or product.weight_g,
         in_stock=hit.in_stock if hit.in_stock is not None else product.in_stock)
 
@@ -194,7 +201,9 @@ def to_product(item: dict) -> ChainProduct | None:
     return ChainProduct(
         sku=str(sku), name=name, brand=(item.get("brand") or "").strip() or None,
         category=categories[0]["name"] if categories else None,
-        url=f"{SITE}/product/{sku}",
+        # По одному артикулу адрес не восстановить: /product/<sku> отвечает 404.
+        # None сохраняет уже известную ссылку при следующем обновлении каталога.
+        url=None,
         image=item.get("image_url") or (images[0] if images else None),
         in_stock=bool(available) if isinstance(available, bool) else None,
     )

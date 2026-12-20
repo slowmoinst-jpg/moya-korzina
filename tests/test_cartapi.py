@@ -249,7 +249,10 @@ function fakeXhr(answer) {
       sent.push({h: x.h, b: b});
       const body = answer(x.u, b, x.m);
       x.status = body === null ? 404 : (body.__status || 200);
-      x.responseText = body === null ? '' : typeof body === 'string' ? body : JSON.stringify(body);
+      x.responseText = body === null ? '' : typeof body === 'string' ? body :
+                       body.__raw !== undefined ? body.__raw : JSON.stringify(body);
+      x.responseURL = body && body.__url !== undefined ? body.__url :
+                      new URL(x.u, global.location ? global.location.origin : 'https://example.test').href;
       setTimeout(function () { x.onload(); }, 0);
     };
   };
@@ -1178,6 +1181,139 @@ function edit(q, more) {
 
 
 @pytest.mark.skipif(NODE is None, reason="node не установлен")
+def test_dixy_card_identity_is_checked_before_any_write_or_cache_update():
+    """Ошибочная страница и старая неподтверждённая пара не могут отправить чужой id в корзину."""
+    out = _run_node_script(FAKE_XHR + """
+global.location = {origin: 'https://dixy.ru'};
+const sku = '2000571331';
+const url = 'https://dixy.ru/product/moloko-lebedyan-2000571331/';
+let docs = {};
+function detail(id, bsk) {
+  return {getAttribute: (name) => name === 'data-id' ? String(id) : name === 'data-bsk_data' ? bsk : null};
+}
+function documentOf(cards, items, canonical) {
+  const scripts = items.map((item) => ({textContent: 'module.initElementData(' + JSON.stringify(item) + ')'}));
+  const links = (canonical || []).map((href) => ({getAttribute: () => href}));
+  return {querySelectorAll: (selector) => selector === 'script' ? scripts :
+    selector === 'link[rel~="canonical"]' ? links : cards};
+}
+global.DOMParser = class { parseFromString(html) { return docs[html]; } };
+const right = {id: 221766, xml_id: sku, url: '/product/moloko-lebedyan-2000571331/', canBuy: true};
+const other = {id: 999, xml_id: '2000999999', url: '/product/other-2000999999/', canBuy: true};
+docs.good = documentOf([detail(221766, '221766 1 8 шт 1')], [other, right]);
+docs.wrong = documentOf([detail(999, '999 1 8 шт 1')], [other, right]);
+docs.badid = documentOf([detail(999, '999 1 8 шт 1')], [right]);
+docs.ambiguous = documentOf([detail(221766, '221766 1 8 шт 1'), detail(999, '999 1 8 шт 1')], [right, other]);
+docs.legacy = documentOf([detail(221766, '221766 1 8 шт 1')], [], [url]);
+docs.noidentity = documentOf([detail(221766, '221766 1 8 шт 1')], []);
+
+async function check(name, status, finalUrl, initialCache, initialCart) {
+  const cart = initialCart ? {[sku]: 1} : {};
+  global.localStorage = {'kz.dixy.store': String(Date.now()), 'kz.dixy.ids': JSON.stringify(initialCache || {})};
+  seen.length = 0; sent.length = 0;
+  fakeXhr(function (u, b, method) {
+    if (method === 'GET') return {__status: status, __raw: name, __url: finalUrl || url};
+    const action = b.get('action');
+    if (action === 'add') {
+      if (String(b.get('id')) === '221766') cart[sku] = 1;
+      else cart['wrong-product'] = 1;
+      return {changedProducts: [{quantity: 1, amount: 8}]};
+    }
+    const items = Object.keys(cart).map(k => ({xml_id: k, id: k === sku ? 221766 : 999,
+      quantity: cart[k], ratio: 1, priceSimple: 100, canBuy: true}));
+    return {template_data: {items, toPay: String(items.length * 100), count: items.length}};
+  });
+  const result = await api.run({chain: 'dixy', lines: [{sku, url, target: 1}], mine: {},
+    want: {[sku]: 1}, drop: false, pause_ms: 300, burst: 20});
+  const writes = sent.filter(x => x.b && ['add', 'update', 'remove'].includes(x.b.get('action')))
+    .map(x => [x.b.get('action'), x.b.get('id')]);
+  return {writes, cart, line: result.lines && result.lines[sku], cache: JSON.parse(localStorage['kz.dixy.ids']),
+    get: seen.some(x => x.startsWith('GET '))};
+}
+(async function () {
+  const old = {[sku]: {id: '999', ratio: 1}};
+  const rows = {};
+  rows.missing = await check('good', 404, url, old);
+  rows.error = await check('good', 503, url, old);
+  rows.redirect = await check('good', 200, 'https://dixy.ru/product/other-2000999999/', old);
+  rows.wrong = await check('wrong', 200, url, old);
+  rows.badid = await check('badid', 200, url, old);
+  rows.ambiguous = await check('ambiguous', 200, url, old);
+  rows.noidentity = await check('noidentity', 200, url, old);
+  rows.good = await check('good', 200, url, old);
+  rows.legacy = await check('legacy', 200, url, {[sku]: {id: '221766', ratio: 1}});
+  rows.existing = await check('good', 200, url, old, true);
+  console.log(JSON.stringify(rows));
+})();
+""")
+    for name in ("missing", "error", "redirect", "wrong", "badid", "ambiguous", "noidentity"):
+        assert out[name]["writes"] == [] and out[name]["cart"] == {}, name
+        assert out[name]["line"]["ok"] is False and out[name]["line"]["retry"] is False, name
+        assert out[name]["cache"]["2000571331"] == {"id": "999", "ratio": 1}, name
+    for name in ("good", "legacy"):
+        assert out[name]["get"] is True and out[name]["writes"] == [["add", "221766"]], name
+        assert out[name]["cart"] == {"2000571331": 1} and out[name]["line"]["ok"] is True, name
+        assert out[name]["cache"]["2000571331"]["verified"] == "detail-v1", name
+    assert out["existing"]["get"] is False and out["existing"]["writes"] == []
+    assert out["existing"]["cache"]["2000571331"]["id"] == 221766
+
+
+def test_dixy_card_parser_scopes_the_real_markup_to_the_main_product():
+    """DOMParser в локальном браузере: рекомендации перед карточкой и старый формат."""
+    playwright = pytest.importorskip("playwright.sync_api")
+    with open(CARTAPI_JS, encoding="utf-8") as f:
+        script = f.read()
+    with open(os.path.join(ROOT, "tests", "fixtures", "dixy_card_live.html"), encoding="utf-8") as f:
+        live = f.read()
+    with open(os.path.join(ROOT, "tests", "fixtures", "dixy_product.html"), encoding="utf-8") as f:
+        legacy = f.read()
+
+    old_url = "https://dixy.ru/product/avokado-khass-v-upakovke-700-g-2000329470/"
+    milk_url = "/product/moloko-lebedyan-2000571331/"
+    recommendation = '<div class="card-line detail" data-template="detail-button" data-id="999" data-bsk_data="999 1 4 шт 1"></div>'
+    milk = ('<div class="main-info"><div class="card-line detail" data-template="detail-button" '
+            'data-id="221766" data-bsk_data="221766 1 8 шт 1"></div></div>'
+            '<script>module.initElementData({"id":221766,"xml_id":"2000571331",'
+            f'"url":"{milk_url}","canBuy":true,"nested":{{"text":"скобка }} в строке"}}' + '})</script>')
+    cases = [
+        {"html": recommendation + milk, "sku": "2000571331"},
+        {"html": recommendation, "sku": "2000571331"},
+        {"html": '<div class="main-info">' + live + '</div>', "sku": "2000329470"},
+        {"html": '<link rel="canonical" href="' + old_url + '">' + legacy, "sku": "2000329470"},
+        {"html": legacy, "sku": "2000329470"},
+        {"html": milk.replace('data-id="221766"', 'data-id="999"').replace('221766 1 8', '999 1 8'),
+         "sku": "2000571331"},
+        {"html": milk.replace('"xml_id":"2000571331"', '"xml_id":"2000999999"'), "sku": "2000571331"},
+    ]
+    with playwright.sync_playwright() as p:
+        candidates = [p.chromium.executable_path, shutil.which("chromium"), shutil.which("google-chrome"),
+                      r"C:\Program Files\Google\Chrome\Application\chrome.exe"]
+        executable = next((path for path in candidates if path and os.path.isfile(path)), None)
+        if not executable:
+            pytest.skip("локальный Chromium не установлен")
+        try:
+            browser = p.chromium.launch(executable_path=executable, headless=True,
+                args=["--disable-background-networking", "--disable-sync",
+                "--disable-component-update", "--host-resolver-rules=MAP * ~NOTFOUND"])
+        except playwright.Error as exc:
+            pytest.skip(f"локальный Chromium недоступен: {exc}")
+        try:
+            page = browser.new_page()
+            requests = []
+            page.route("**/*", lambda route: (requests.append(route.request.url), route.abort()))
+            page.add_script_tag(content=script)
+            results = page.evaluate("cases => cases.map(c => KZ_CARTAPI.parse.dixyCard(c.html, c.sku, 'https://dixy.ru'))", cases)
+            assert requests == []
+        finally:
+            browser.close()
+    assert results == [
+        {"id": "221766", "ratio": 1, "stock": 8}, None,
+        {"id": "242556", "ratio": 1, "stock": 0},
+        {"id": "242556", "ratio": 1, "stock": 1}, None, None, None,
+    ]
+
+
+@pytest.mark.skipif(NODE is None, reason="node не установлен")
 def test_dixy_refuses_to_claim_success_without_an_exact_final_cart():
     shop = DIXY_SHOP.replace("cart[sku] = Number(b.get('quantity'));",
                              "if (shop.disconnect) shop.failReads++;")
@@ -1274,7 +1410,7 @@ def test_dixy_add_by_an_old_memo_does_not_double_the_item():
 (async function () {
   ids['3003'] = 13;
   ids['3004'] = 14;
-  localStorage['kz.dixy.ids'] = JSON.stringify({'3003': {id: 13, ratio: 1}, '3004': {id: 14, ratio: 1}});
+  localStorage['kz.dixy.ids'] = JSON.stringify({'3003': {id: 13, ratio: 1, verified: 'detail-v1'}, '3004': {id: 14, ratio: 1, verified: 'detail-v1'}});
   function plus(sku) {
     const lines = [{sku: '3001', target: 2}, {sku: '3002', target: 1}, {sku: sku, target: 1}];
     const want = {'3001': 2, '3002': 1};
@@ -1393,7 +1529,7 @@ def test_dixy_series_of_overtaken_runs_reckons_a_new_item_and_ends_with_a_read()
     out = _run_node_script(DIXY_SHOP + """
 (async function () {
   ids['3003'] = 13;
-  localStorage['kz.dixy.ids'] = JSON.stringify({'3002': {id: 12, ratio: 1}, '3003': {id: 13, ratio: 1}});
+  localStorage['kz.dixy.ids'] = JSON.stringify({'3002': {id: 12, ratio: 1}, '3003': {id: 13, ratio: 1, verified: 'detail-v1'}});
   function put(q, more) {
     const lines = [{sku: '3001', target: 2}, {sku: '3002', target: 1}].concat(q ? [{sku: '3003', target: q}] : []);
     const want = Object.assign({'3001': 2, '3002': 1}, q ? {'3003': q} : {});

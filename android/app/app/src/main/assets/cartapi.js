@@ -179,6 +179,7 @@ var KZ_CARTAPI = (function () {
           if (header) retryAt = /^\d+$/.test(header) ? Date.now() + Number(header) * 1000 : Date.parse(header);
         }
         resolve({ status: status, ms: ms, json: json, text: text || '', failure: failure,
+          url: xhr.responseURL || '',
           deadline: !!deadlineHit,
           retryAt: Number.isSafeInteger(retryAt) && retryAt > Date.now() ? retryAt : 0 });
       }
@@ -1524,6 +1525,102 @@ var KZ_CARTAPI = (function () {
     return fd;
   }
 
+  // Адрес карточки и её ответ должны относиться к одному артикулу. Внутренний id
+  // из data-bsk_data — другой идентификатор, сравнивать его с артикулом нельзя.
+  function dixyCardUrl(raw, sku, origin) {
+    try {
+      var u = new URL(raw, origin), code = String(sku || '').trim().toUpperCase();
+      if (u.origin !== origin || u.protocol !== 'https:' || !/^[A-Z0-9]{6,}$/.test(code)
+          || /%2f|%5c/i.test(u.pathname)) return false;
+      var path = u.pathname.replace(/\/+$/, '').toUpperCase();
+      if (path.indexOf('/PRODUCT/') === 0) {
+        var product = path.slice('/PRODUCT/'.length);
+        return product.indexOf('/') < 0 && product.endsWith('-' + code) && product.length > code.length + 1;
+      }
+      var parts = path.split('/');
+      return parts.length >= 4 && parts[1] === 'CATALOG' && parts[parts.length - 1] === code;
+    } catch (e) { return false; }
+  }
+
+  // Только JSON, переданный initElementData; никакой код страницы не выполняем.
+  function dixyElementData(doc) {
+    var objects = [], scripts = doc.querySelectorAll('script');
+    for (var i = 0; i < scripts.length; i++) {
+      var text = scripts[i].textContent || '', marker = /\binitElementData\s*\(/g, hit;
+      while ((hit = marker.exec(text))) {
+        var start = marker.lastIndex;
+        while (/\s/.test(text.charAt(start)) && start < text.length) start++;
+        if (text.charAt(start) !== '{') continue;
+        var depth = 0, quoted = false, escaped = false;
+        for (var j = start; j < text.length; j++) {
+          var ch = text.charAt(j);
+          if (quoted) {
+            if (escaped) escaped = false;
+            else if (ch === '\\') escaped = true;
+            else if (ch === '"') quoted = false;
+          } else if (ch === '"') quoted = true;
+          else if (ch === '{') depth++;
+          else if (ch === '}' && --depth === 0) {
+            try {
+              var item = JSON.parse(text.slice(start, j + 1));
+              if (item && typeof item === 'object') objects.push(item);
+            } catch (e) { /* Не JSON: такую карточку не удостоверяем. */ }
+            marker.lastIndex = j + 1;
+            break;
+          }
+        }
+      }
+    }
+    return objects;
+  }
+
+  function dixyCard(html, sku, origin) {
+    if (typeof DOMParser === 'undefined') return null;
+    try {
+      var doc = new DOMParser().parseFromString(html || '', 'text/html');
+      // Карусели товаров не входят в главный блок карточки. Если блоков несколько
+      // и их идентификаторы расходятся, выбирать первый нельзя.
+      var nodes = doc.querySelectorAll('.main-info .card-line.detail[data-template="detail-button"]');
+      if (!nodes.length) return null;
+      var id = '', ratio = 0, stock = 0;
+      for (var i = 0; i < nodes.length; i++) {
+        var node = nodes[i], fields = String(node.getAttribute('data-bsk_data') || '').trim().split(/\s+/);
+        var thisId = String(node.getAttribute('data-id') || '');
+        if (fields.length !== 5 || !/^\d+$/.test(fields[0]) || fields[0] !== thisId
+            || !/^\d+(?:\.\d+)?$/.test(fields[1]) || !/^\d+(?:\.\d+)?$/.test(fields[2])
+            || !/^\d+(?:\.\d+)?$/.test(fields[4]) || !(Number(fields[1]) > 0)) return null;
+        if (id && (id !== thisId || ratio !== Number(fields[1]) || stock !== Number(fields[2]))) return null;
+        id = thisId; ratio = Number(fields[1]); stock = Number(fields[2]);
+      }
+      var code = String(sku || '').trim().toUpperCase(), data = dixyElementData(doc), matched = false;
+      for (var j = 0; j < data.length; j++) {
+        var item = data[j], itemId = String(item.id == null ? '' : item.id);
+        var itemSku = String(item.xml_id == null ? '' : item.xml_id).trim().toUpperCase();
+        if (itemId === id) {
+          if (!itemSku || itemSku !== code || (item.url && !dixyCardUrl(item.url, sku, origin))) return null;
+          if (item.canBuy === false) stock = 0;
+          matched = true;
+        } else if (itemSku === code) {
+          // Искомый товар присутствует только в чужом блоке или id не совпал.
+          return null;
+        }
+      }
+      if (!matched) {
+        // Старые страницы без initElementData принимаем только с собственным
+        // canonical на тот же артикул и найденным главным блоком покупки.
+        var links = doc.querySelectorAll('link[rel~="canonical"]');
+        if (links.length !== 1 || !dixyCardUrl(links[0].getAttribute('href'), sku, origin)) return null;
+      }
+      return { id: id, ratio: ratio, stock: stock };
+    } catch (e) { return null; }
+  }
+
+  function dixyVerifiedId(item) {
+    return !!item && (item.verified === 'cart-v1' || item.verified === 'detail-v1')
+      && /^[1-9]\d*$/.test(String(item.id || '')) && Number(item.ratio) > 0
+      && Number.isFinite(Number(item.ratio));
+  }
+
   function dixyReadFailure(result, makeFail) {
     var status = result.status;
     if (status === 0) return makeFail('net', 0, 'Дикси: обрыв сети');
@@ -1641,18 +1738,27 @@ var KZ_CARTAPI = (function () {
       dixyIds = {};
     }
 
-    for (var k in parsed.items) {
-      dixyIds[k] = { id: parsed.items[k].id, ratio: parsed.items[k].ratio };
+    // Старая запись могла попасть сюда из первой рекомендации на чужой странице.
+    // Принимаем пару из ответа реальной корзины либо подтверждённую карточкой;
+    // расчёт прерванной сборки (reckoned) не является ответом сети.
+    var changedCache = false;
+    if (!memo || !memo.reckoned) {
+      for (var k in parsed.items) {
+        var oldId = dixyIds[k];
+        if (!dixyVerifiedId(oldId) || String(oldId.id) !== String(parsed.items[k].id)
+            || Number(oldId.ratio) !== Number(parsed.items[k].ratio)) changedCache = true;
+        dixyIds[k] = { id: parsed.items[k].id, ratio: parsed.items[k].ratio, verified: 'cart-v1' };
+      }
     }
 
     var linesRes = {};
     var opsLines = [];
-    var changedCache = false;
 
     for (var i = 0; i < linesIn.length; i++) {
       var l = linesIn[i];
       var sku = String(l.sku || '');
-      if (dixyIds[sku]) {
+      var known = dixyIds[sku];
+      if (dixyVerifiedId(known)) {
         opsLines.push(l);
         continue;
       }
@@ -1662,12 +1768,13 @@ var KZ_CARTAPI = (function () {
       try {
         if (urlStr && typeof location !== 'undefined') {
           var uObj = new URL(urlStr, location.origin);
-          if (uObj.origin === location.origin) canFetch = true;
+          if (uObj.origin === location.origin && dixyCardUrl(uObj.href, sku, location.origin)) canFetch = true;
         }
       } catch (e) {}
 
       if (!canFetch) {
-        linesRes[sku] = { retry: true };
+        linesRes[sku] = { ok: false, how: 'request', put: 0, q: 0, price: 0, gone: false, retry: false,
+          why: 'адрес карточки Дикси не подтверждает артикул', calls: [] };
         continue;
       }
 
@@ -1676,21 +1783,26 @@ var KZ_CARTAPI = (function () {
       var cCalls = [formatCall('GET', urlStr, cardRes)];
       if (cardRes.status === 0) return makeFail('net', 0, 'Дикси: обрыв сети', lastCart);
 
-      var m = /data-bsk_data="(\d+)\s+([\d.]+)\s+([\d.]+)\s+(\S+)\s+([\d.]+)"/.exec(cardRes.text);
-      if (!m) {
-        // Отказ, а не повтор: телефон запомнит его на 30 мин и не станет тянуть карточку на
-        // каждой правке (замер 09.11.2026: лишний запрос в каждой сборке Дикси). Сбой сервера — повтор.
-        var busy = cardRes.status === 429 || cardRes.status >= 500;
-        linesRes[sku] = busy ? { retry: true } : {
+      if (cardRes.status < 200 || cardRes.status >= 300
+          || !cardRes.url || !dixyCardUrl(cardRes.url, sku, location.origin)) {
+        linesRes[sku] = {
           ok: false, how: 'request', put: 0, q: 0, price: 0, gone: false, retry: false,
-          why: 'карточка Дикси не отдала товар (' + cardRes.status + ')', calls: cCalls
+          why: 'карточка Дикси не подтвердила товар (' + cardRes.status + ')', calls: cCalls
         };
         continue;
       }
 
-      var numId = m[1];
-      var numRatio = parseFloat(m[2]) || 1;
-      var stock = parseFloat(m[3]) || 0;
+      var detail = dixyCard(cardRes.text, sku, location.origin);
+      if (!detail) {
+        // retry:false: автоматические касания не должны выбирать рекомендацию с
+        // неподтверждённой страницы. Не записываем пару и не меняем корзину.
+        linesRes[sku] = { ok: false, how: 'request', put: 0, q: 0, price: 0, gone: false, retry: false,
+          why: 'карточка Дикси не подтвердила артикул', calls: cCalls };
+        continue;
+      }
+      var numId = detail.id;
+      var numRatio = detail.ratio;
+      var stock = detail.stock;
       if (stock === 0) {
         linesRes[sku] = {
           ok: false,
@@ -1704,7 +1816,7 @@ var KZ_CARTAPI = (function () {
           calls: cCalls
         };
       } else {
-        dixyIds[sku] = { id: numId, ratio: numRatio };
+        dixyIds[sku] = { id: numId, ratio: numRatio, verified: 'detail-v1' };
         changedCache = true;
         opsLines.push(l);
       }
@@ -1872,7 +1984,7 @@ var KZ_CARTAPI = (function () {
       var dTo = dOp.to;
       tried[dSku] = true;
       var dInfo = dixyIds[dSku];
-      if (!dInfo) continue;
+      if (!dixyVerifiedId(dInfo)) continue;
       var dNid = dInfo.id;
       var dRatio = dInfo.ratio || 1;
       await pace(pauseMs, burst);
@@ -2896,6 +3008,7 @@ var KZ_CARTAPI = (function () {
       perekrestok: perekParse,
       pyaterochka: pyatParse,
       dixy: dixyParse,
+      dixyCard: dixyCard,
       magnit: magnitParse,
       magnitPreview: magnitPreview,
       metro: metroParse,

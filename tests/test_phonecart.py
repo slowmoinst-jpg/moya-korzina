@@ -74,6 +74,45 @@ def logged_in(web):
     return client
 
 
+@pytest.mark.parametrize(("state", "expected"), [
+    ("login", ["Молоко"]), ("address", ["Молоко"]), ("failed", ["Молоко"]),
+    ("going", []), ("empty", []),
+])
+def test_partial_cart_on_pause_keeps_only_processed_names_without_a_total(web, state, expected):
+    from app import cartrun
+
+    result = logged_in(web).post("/api/device/cartprogress", json={
+        "store": "magnit", "state": state, "planned": 2, "at": 1,
+        "confirmed_before_pause": [None, {}, "  Молоко  ", "Сыр"],
+        "total": 1000, "note": "Проверьте корзину магазина.",
+    })
+    assert result.status_code == 200, result.get_json()
+    users.open_workspace(PHONE)
+    try:
+        row = cartrun.get("magnit")
+        assert row.landed == expected
+        assert row.state == ("login" if state == "address" else state)
+        assert row.total is None and row.planned == 2
+    finally:
+        users.deactivate()
+
+
+def test_metro_product_badges_do_not_become_a_verified_cart_during_login(web):
+    from app import cartrun
+
+    result = logged_in(web).post("/api/device/cartprogress", json={
+        "store": "metro", "state": "login", "planned": 1, "at": 1,
+        "confirmed_before_pause": ["Молоко"], "total": 119,
+    })
+    assert result.status_code == 200, result.get_json()
+    users.open_workspace(PHONE)
+    try:
+        row = cartrun.get("metro")
+        assert row.state == "login" and not row.landed and row.total is None
+    finally:
+        users.deactivate()
+
+
 def test_phone_gets_the_whole_cart_on_the_chains_own_cards(web):
     answer = logged_in(web).post("/api/device/cartplan", json={"store": "magnit"})
 
@@ -1960,3 +1999,90 @@ def test_dixy_nids_persisted_from_report_and_attached_to_plan(web):
     pdata = plan_resp.get_json()
     assert pdata["dixy_nids"]["2000123456"]["id"] == "987654"
     assert pdata["lines"][0]["nid"] == "987654"
+
+
+def test_dixy_plan_resolves_card_and_drop_by_exact_sku_without_changing_mappings(web, monkeypatch):
+    from app.catalog import store as catalog
+
+    users.open_workspace(PHONE)
+    shop = repo.get_store("dixy")
+    product = repo.upsert_product(Product(id=None, name="Молоко Дикси 1 л", unit="pcs"))
+    sku, drop_sku = "2000655453", "2000571331"
+    broken = f"https://dixy.ru/product/{sku}"
+    sp = repo.upsert_store_product(shop.id, sku, "Молоко Дикси 1 л", unit="pcs", url=broken)
+    repo.confirm_mapping(product, sp, confirmed=True, method="manual")
+    repo.upsert_store_product(shop.id, drop_sku, "Молоко для снятия", url=f"https://dixy.ru/product/{drop_sku}")
+    basket = repo.create_basket("Точная ссылка Дикси")
+    repo.set_basket_item(basket, product, 2)
+    users.deactivate()
+
+    urls = {
+        sku: f"https://dixy.ru/product/moloko-tochnoe-{sku}/",
+        drop_sku: f"https://dixy.ru/product/moloko-dlya-snyatiya-{drop_sku}/",
+    }
+    asked = []
+    monkeypatch.setattr(catalog, "product_url", lambda chain, code: asked.append((chain, code)) or urls.get(code))
+    client = logged_in(web)
+    answer = client.post("/api/device/cartplan", json={"store": "dixy", "basket": basket,
+                                                      "background": True, "drop": [drop_sku]})
+    assert answer.status_code == 200
+    plan = answer.get_json()
+    assert [(row["sku"], row["url"], row["clicks"]) for row in plan["lines"]] == [(sku, urls[sku], 2)]
+    assert plan["drop"] == [{"sku": drop_sku, "name": "Молоко для снятия", "url": urls[drop_sku]}]
+    assert ("dixy", sku) in asked and ("dixy", drop_sku) in asked
+
+    users.open_workspace(PHONE)
+    mapping = repo.confirmed_mapping(product, shop.id, real_only=True)
+    assert mapping["sku"] == sku and mapping["url"] == broken and mapping["id"] == sp
+    users.deactivate()
+
+
+def test_dixy_plan_leaves_same_sku_without_card_when_catalog_has_only_another_sku(web, monkeypatch):
+    from app.catalog import store as catalog
+
+    users.open_workspace(PHONE)
+    shop = repo.get_store("dixy")
+    product = repo.upsert_product(Product(id=None, name="Молоко Дикси 1 л", unit="pcs"))
+    sku = "2000655453"
+    sp = repo.upsert_store_product(shop.id, sku, "Молоко Дикси 1 л", url=f"https://dixy.ru/product/{sku}")
+    repo.confirm_mapping(product, sp, confirmed=True, method="manual")
+    basket = repo.create_basket("Нет точной ссылки")
+    repo.set_basket_item(basket, product, 1)
+    users.deactivate()
+
+    monkeypatch.setattr(catalog, "product_url", lambda *_: "https://dixy.ru/product/pohozhee-2000571331/")
+    answer = logged_in(web).post("/api/device/cartplan", json={"store": "dixy", "basket": basket,
+                                                               "background": True})
+    assert answer.status_code == 200
+    plan = answer.get_json()
+    assert len(plan["lines"]) == 1 and plan["lines"][0]["sku"] == sku
+    assert plan["lines"][0]["url"] == "" and not plan["search"]
+    users.open_workspace(PHONE)
+    assert repo.confirmed_mapping(product, shop.id, real_only=True)["id"] == sp
+    users.deactivate()
+
+
+@pytest.mark.parametrize("background", [False, True])
+def test_dixy_plan_reads_the_exact_card_from_the_local_catalog(web, tmp_path, monkeypatch, background):
+    from app.catalog import store as catalog
+    from app.catalog.model import ChainProduct
+
+    sku = "2000571331"
+    url = f"https://dixy.ru/product/moloko-lebedyan-otbornoe-{sku}/"
+    monkeypatch.setattr(catalog, "path", lambda: str(tmp_path / "catalog.db"))
+    catalog.init()
+    catalog.upsert_products("dixy", [ChainProduct(sku, "Молоко", url=url)])
+    users.open_workspace(PHONE)
+    shop = repo.get_store("dixy")
+    product = repo.upsert_product(Product(id=None, name="Молоко", unit="pcs"))
+    sp = repo.upsert_store_product(shop.id, sku, "Молоко", url=f"https://dixy.ru/product/{sku}")
+    repo.confirm_mapping(product, sp, confirmed=True, method="manual")
+    basket = repo.create_basket("Каталог Дикси")
+    repo.set_basket_item(basket, product, 1)
+    users.deactivate()
+
+    response = logged_in(web).post("/api/device/cartplan", json={"store": "dixy", "basket": basket,
+                                                                 "background": background})
+    assert response.status_code == 200
+    line = response.get_json()["lines"][0]
+    assert line["sku"] == sku and line["url"] == url and line["clicks"] == 1
