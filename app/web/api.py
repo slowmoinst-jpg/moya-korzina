@@ -414,6 +414,19 @@ def _number(value) -> float | None:
         return None
 
 
+def _saved_point_for_address(location, address):
+    """Сохранённая точка относится только к сохранённому адресу профиля."""
+    try:
+        saved_address = location.address()
+        same_address = address is None or (
+            saved_address and " ".join(address.casefold().split()) ==
+            " ".join(saved_address.casefold().split())
+        )
+        return location.point() if same_address else None
+    except Exception:  # noqa: BLE001 — нет базы: ищем без точки
+        return None
+
+
 def _find_in_store(payload: dict) -> dict:
     """Поиск товара в сети сервером. Точка человека — из его настроек, если не прислана.
 
@@ -435,11 +448,8 @@ def _find_in_store(payload: dict) -> dict:
     # Точку человек не выбирает — она живёт в его настройках (app/location.py). Берём
     # её, только когда не прислали ни широту, ни долготу: половинку координат,
     # склеенную с чужой точкой, сети отдавать нельзя.
-    if lat is None and lon is None:
-        try:
-            point = location.point()
-        except Exception:  # noqa: BLE001 — нет базы: ищем без точки
-            point = None
+    if lat is None and lon is None and not any(payload.get(k) not in (None, "") for k in ("lat", "lon")):
+        point = _saved_point_for_address(location, address)
         if point:
             lat, lon = float(point[0]), float(point[1])
     if address is None:
@@ -493,11 +503,8 @@ def _cart_link_for_phone(payload: dict) -> dict:
     lon = _number(payload.get("lon"))
     address = str(payload.get("address") or "").strip() or None
     # Половинку координат не склеиваем с сохранённой точкой: сети нужна точка целиком.
-    if lat is None and lon is None:
-        try:
-            point = location.point()
-        except Exception:  # noqa: BLE001 — нет базы: собираем без точки
-            point = None
+    if lat is None and lon is None and not any(payload.get(k) not in (None, "") for k in ("lat", "lon")):
+        point = _saved_point_for_address(location, address)
         if point:
             lat, lon = float(point[0]), float(point[1])
     if address is None:

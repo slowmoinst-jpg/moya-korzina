@@ -169,7 +169,8 @@ CART_PAGES: dict[str, tuple[str, ...]] = {
     "lenta": ("https://lenta.com/basket/",),
     "pyaterochka": ("https://5ka.ru/cart/",),
     "samokat": ("https://samokat.ru/cart",),
-    "dixy": ("https://dixy.ru/cart/",),
+    # На мобильной витрине кнопка «Корзина» открывает панель. /cart/ даёт 404.
+    "dixy": ("https://dixy.ru/",),
     "metro": ("https://online.metro-cc.ru/cart",),
     "perekrestok": ("https://www.perekrestok.ru/cart",),
     # Замер владельца 17.10.2026 в 1.6: кнопка «Корзина» нижнего меню ведёт на
@@ -606,7 +607,10 @@ def plan(body: dict, shared: dict | None = None) -> dict:
     """Наряд для телефона (собирает _plan). Пока он считается, фоновый счёт ждёт: wait_for_plans."""
     began = time.monotonic()
     ask = body.get("ask")               # время работы телефона в мс: _count отбросил бы всё больше 1e9
-    key = (str(config.db_path()), str(body.get("store")), ask) if isinstance(ask, int) else None
+    run = body.get("order_run")
+    run_key = ((str(run.get("install")), str(run.get("selection")), str(run.get("run")))
+               if isinstance(run, dict) else None)
+    key = (str(config.db_path()), str(body.get("store")), ask, run_key) if isinstance(ask, int) else None
     mine: list = [threading.Event(), None]
     joined = False
     with _PLANS_LOCK:
@@ -779,6 +783,14 @@ def _plan(body: dict, shared: dict | None = None) -> dict:
             if sp and sp.get("url"):
                 item["url"] = sp["url"]
             res["drop"].append(item)
+    if not _report_basket_current(body) or not _report_order_current(body):
+        raise ValueError("Корзина изменилась. Обновите данные и повторите.")
+    full_stamp = _full_plan_stamp(picked, lines, body.get("basket_stamp"))
+    if not _report_basket_current(body) or not _report_order_current(body):
+        raise ValueError("Корзина изменилась. Обновите данные и повторите.")
+    if full_stamp:
+        res["stamp"] = full_stamp
+        res["basket_complete"] = True
     return res
 
 
@@ -1185,6 +1197,51 @@ def _stamp(basket_id: int | None, custom_lines: list | None = None) -> str:
     return cartrun.stamp_of(basket_id) if basket_id is not None else ""
 
 
+def _full_plan_stamp(picked: dict, prepared_lines: list, expected: object) -> str | None:
+    """Подтвердить полную корзину только для неизменного снимка и без подмены строк."""
+    from decimal import Decimal, InvalidOperation
+    from app import cartrun
+
+    raw = picked.get("lines")
+    raw_basket = picked.get("basket")
+    if not isinstance(raw, list) or not raw or isinstance(raw_basket, bool):
+        return None
+    if not isinstance(expected, str) or not expected:
+        return None
+    try:
+        basket_id = int(raw_basket)
+        if basket_id <= 0:
+            return None
+
+        def by_id(rows):
+            result = {}
+            for row in rows:
+                get = row.get if isinstance(row, dict) else lambda key: getattr(row, key, None)
+                pid, unit, quantity = get("product_id"), get("unit"), get("qty")
+                if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0 or pid in result:
+                    return None
+                if unit not in ("pcs", "kg") or isinstance(quantity, bool):
+                    return None
+                amount = Decimal(str(quantity))
+                if not amount.is_finite() or amount <= 0:
+                    return None
+                result[pid] = (unit, amount)
+            return result or None
+
+        before = cartrun.stamp_of(basket_id)
+        if before != expected:
+            return None
+        requested = by_id(raw)
+        basket = by_id(repo.basket_items(basket_id))
+        prepared = by_id(prepared_lines)
+        if requested is None or requested != basket or prepared != basket:
+            return None
+        # Состав или адрес могли измениться, пока строился наряд.
+        return before if cartrun.stamp_of(basket_id) == before else None
+    except (ArithmeticError, InvalidOperation, TypeError, ValueError):
+        return None
+
+
 def _ask_later(product_ids: list[int], store: str) -> None:
     """Спросить живой поиск сети в фоне, не задерживая наряд.
 
@@ -1526,8 +1583,19 @@ def _card_name(raw: Any) -> str:
 
 
 def accept_report(body: dict, device: str = "") -> dict:
+    if "order_run" in body:
+        from app import cartrun
+
+        with cartrun.checkout_lock(_count(body.get("basket"))):
+            return _accept_report(body, device)
+    return _accept_report(body, device)
+
+
+def _accept_report(body: dict, device: str = "") -> dict:
     """Принять отчёт телефона о собранной корзине и сохранить последний по сети."""
     store = _store(body)
+    if not _report_basket_current(body) or not _report_order_current(body):
+        return {"ok": True, "stale": True, "store": store}
     items = []
     for raw in (body.get("items") or [])[:ITEMS_LIMIT]:
         if not isinstance(raw, dict):
@@ -1558,6 +1626,17 @@ def accept_report(body: dict, device: str = "") -> dict:
             # Путь телефон уже свернул ({id}); здесь сворачиваем ещё раз.
             "calls": [_call(c) for c in (raw.get("calls") or [])[:6] if isinstance(c, str)],
         }
+        # У касания times — сколько новых нажатий требовалось, put — сколько
+        # удалось. Запрос сети и kept сюда не подходят: у них часть уже могла
+        # лежать в корзине, а put учитывает только добавленное сейчас.
+        put, times = _num(raw.get("put")), _num(raw.get("times"))
+        if (item["ok"] and raw.get("how") in (None, "", "tap")
+                and put is not None and times is not None
+                and put.is_integer() and times.is_integer()
+                and 0 <= put < times):
+            item["ok"] = False
+            previous = item["why"]
+            item["why"] = f"положено {int(put)} из {int(times)}" + (f": {previous}" if previous else "")
         # Пометка строки с телефона: «нашёл по короткому запросу» — позиция нашлась
         # вторым, коротким запросом поиска сети. Храним рядом с остальными полями
         # пункта; пустое не пишем, чтобы отчёт не обрастал пустыми ключами.
@@ -1623,9 +1702,14 @@ def accept_report(body: dict, device: str = "") -> dict:
 
     extra = []
     for raw in (body.get("extra") or [])[:ITEMS_LIMIT]:
-        if isinstance(raw, dict) and _text(raw.get("name"), 120):
-            extra.append({"name": _text(raw.get("name"), 120), "sku": _text(raw.get("sku"), 40),
-                          "more": _count(raw.get("more")) or 1})
+        if not isinstance(raw, dict):
+            continue
+        sku, more = _text(raw.get("sku"), 40), _count(raw.get("more"))
+        name = _text(raw.get("name"), 120) or sku
+        if not name and more:
+            name = "Неизвестный товар"
+        if name:
+            extra.append({"name": name, "sku": sku, "more": more or 1})
 
     report = {
         "store": store,
@@ -1650,7 +1734,13 @@ def accept_report(body: dict, device: str = "") -> dict:
         # Сколько из них сборка ждала наряд, мс (приложение 1.44): сервер это или дорога к нему.
         "plan_ms": _count(body.get("plan_ms")),
     }
+    if "basket_stamp" in body:
+        report["basket_stamp"] = _text(body.get("basket_stamp"), 40)
+    if "order_run" in body:
+        report["order_run"] = body["order_run"]
     trace = _trace(body.get("trace"))
+    if not _report_basket_current(report) or not _report_order_current(report):
+        return {"ok": True, "stale": True, "store": store}
     repo.set_setting(REPORT_KEY + store, json.dumps(report, ensure_ascii=False))
     if store == "dixy" and body.get("dixy_nids"):
         try:
@@ -1678,6 +1768,8 @@ def accept_report(body: dict, device: str = "") -> dict:
     except Exception:  # noqa: BLE001 — артикул товару — прибыль, а не условие приёма отчёта
         log.warning("%s: товар не связался с найденной карточкой", store, exc_info=True)
     _stock(report)
+    if not _report_basket_current(report) or not _report_order_current(report):
+        return {"ok": True, "stale": True, "store": store}
     try:
         _cart_prices(report)
     except Exception:  # noqa: BLE001
@@ -1779,7 +1871,36 @@ def accept_cards(body: dict) -> dict:
             "sku_rule": bool(fromurl.RULES.get(store))}
 
 
+def _report_basket_current(body: dict) -> bool:
+    """Новый телефон присылает снимок общей корзины; старый работает как раньше."""
+    if "basket_stamp" not in body:
+        return True
+    from app import cartrun
+
+    return cartrun.basket_is_current(_count(body.get("basket")), _text(body.get("basket_stamp"), 40))
+
+
+def _report_order_current(body: dict) -> bool:
+    if "order_run" not in body:
+        return True
+    from app import cartrun
+
+    if "basket_stamp" not in body:
+        return False
+    return cartrun.checkout_is_current(_count(body.get("basket")), str(body.get("store") or ""),
+                                       body.get("order_run"))
+
+
 def progress(body: dict) -> dict:
+    if "order_run" in body:
+        from app import cartrun
+
+        with cartrun.checkout_lock(_count(body.get("basket"))):
+            return _progress(body)
+    return _progress(body)
+
+
+def _progress(body: dict) -> dict:
     """Ход сборки телефона в одной сети — в строку «Сборки корзин» (cartrun.progress).
 
     Телефон шлёт его, начиная сборку, на каждой позиции и когда сборка кончилась без
@@ -1790,12 +1911,31 @@ def progress(body: dict) -> dict:
     from app import cartrun
 
     store = _store(body)
-    row = cartrun.progress({
+    if not _report_basket_current(body):
+        return {"ok": True, "stale": True, "store": store}
+    if "order_run" in body:
+        run = body["order_run"]
+        if isinstance(run, dict) and run.get("initial") is True:
+            valid = cartrun.checkout_register(_count(body.get("basket")),
+                                              _text(body.get("basket_stamp"), 40), store, run)
+        else:
+            valid = _report_order_current(body)
+        if not valid:
+            return {"ok": True, "stale": True, "store": store}
+    fields = {
         "store": store, "basket": body.get("basket"), "stamp": _text(body.get("stamp"), 40),
         "planned": _count(body.get("planned")) or 0, "at": _count(body.get("at")) or 0,
         "now": _text(body.get("now"), 160), "state": _text(body.get("state"), 10),
         "note": _text(body.get("note"), 400),
-    }, by=cartrun.DEVICE)
+    }
+    if "basket_stamp" in body:
+        fields["basket_stamp"] = _text(body.get("basket_stamp"), 40)
+    if "order_run" in body:
+        fields["order_run"] = body["order_run"]
+    try:
+        row = cartrun.progress(fields, by=cartrun.DEVICE)
+    except cartrun.StaleBasket:
+        return {"ok": True, "stale": True, "store": store}
     # Телефон может завершить попытку до отчёта. Следующая правка перезапишет строку cartrun.
     phase = _text(body.get("phase"), 24)
     if (store == "pyaterochka" and body.get("state") in ("failed", "address", "refused", "login")
@@ -2255,6 +2395,10 @@ def _to_row(report: dict) -> None:
             reply["basket"] = report["basket"]
         if report.get("stamp"):
             reply["stamp"] = report["stamp"]
+        if "basket_stamp" in report:
+            reply["basket_stamp"] = report["basket_stamp"]
+        if "order_run" in report:
+            reply["order_run"] = report["order_run"]
         cartrun.accept(reply, by=cartrun.DEVICE)
     except Exception:  # noqa: BLE001
         log.warning("%s: строка «Сборки корзин» не обновилась отчётом телефона",

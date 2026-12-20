@@ -23,6 +23,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import threading
@@ -75,6 +76,21 @@ def _pace(store_code: str) -> None:
 
 def _key(name: str) -> str:
     return " ".join((name or "").lower().split())[:160]
+
+
+def _cache_name(store_code: str, name: str, lat: float | None, lon: float | None,
+                address: str | None) -> str:
+    """Кэш ответа Ленты включает место: одна и та же позиция в точках имеет разные цены."""
+    if store_code != "lenta":
+        return name
+    if lat is not None or lon is not None:
+        place = f"point:{lat!r},{lon!r}"
+    elif address:
+        place = "address:" + " ".join(address.casefold().split())
+    else:
+        place = "configured:" + configured_location("lenta").key
+    scope = hashlib.sha256(place.encode("utf-8")).hexdigest()[:20]
+    return f"location:{scope} {name}"
 
 
 def _cached(store_code: str, name: str) -> dict | None:
@@ -250,7 +266,9 @@ def _search(store_code: str, name: str, lat: float | None, lon: float | None,
     """Сырые кандидаты сети серверной дорогой. Пусто — сеть не нашла или не умеет."""
     location = (_magnit_location(lat, lon, address) if store_code == "magnit"
                 else configured_location(store_code))
-    if address and store_code != "magnit":
+    if store_code == "lenta" and (address or lat is not None or lon is not None):
+        location = Location(address=address, latitude=lat, longitude=lon)
+    elif address and store_code != "magnit":
         location = Location(address=address)
     connector = get_connector(store_code, location)
     return connector.search(name, limit=limit) or []
@@ -447,8 +465,8 @@ def cart_link(store_code: str, items: list[dict], lat: float | None = None,
     from app.connectors import lenta as lenta_connector
 
     location = configured_location("lenta")
-    if address:
-        location = Location(address=address)
+    if address or lat is not None or lon is not None:
+        location = Location(address=address, latitude=lat, longitude=lon)
     try:
         url = lenta_connector.cart_link(with_sku, location)
     except Exception as exc:  # noqa: BLE001 — сеть не ответила: это причина, не падение
@@ -517,8 +535,9 @@ def find(store_code: str, name: str, pack_g: float | None = None,
                f"у сети «{store_code}» серверного поиска нет")
         return {"ok": False, "store": store_code, "found": [], "why": why, "cached": False}
 
+    cache_name = _cache_name(store_code, name, lat, lon, address)
     if use_cache:
-        cached = _cached(store_code, name)
+        cached = _cached(store_code, cache_name)
         if cached:
             return cached
 
@@ -592,7 +611,7 @@ def find(store_code: str, name: str, pack_g: float | None = None,
     # «марка совпала, фасовка неизвестна — проверьте на экране «Связи»».
     answer["hint"] = "" if answer["ok"] else _hint(
         (answer.get("found") or [{}])[0], answer.get("why") or "")
-    _remember(store_code, name, answer)
+    _remember(store_code, cache_name, answer)
     return answer
 
 

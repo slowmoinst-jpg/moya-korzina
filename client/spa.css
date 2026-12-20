@@ -2401,7 +2401,9 @@ a.cta {
 .spa-toast {
   position: fixed;
   left: 50%;
-  bottom: 92px;
+  bottom: max(92px, env(safe-area-inset-bottom, 0px));
+  pointer-events: none;
+  width: max-content;
   transform: translateX(-50%);
   background: var(--ink);
   color: #FFFFFF;
@@ -2413,6 +2415,12 @@ a.cta {
   max-width: calc(100vw - 32px);
   box-shadow: 0 10px 28px rgba(17, 18, 20, 0.25);
   text-align: center;
+}
+
+@media (max-width: 959px) {
+  .spa-toast {
+    bottom: calc(164px + env(safe-area-inset-bottom, 0px));
+  }
 }
 
 /* ==========================================================================
@@ -4335,10 +4343,7 @@ a.cta {
   font-weight: 700;
   line-height: 1.25;
   color: var(--ink2);
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
+  overflow-wrap: anywhere;
 }
 
 .ub-miss-sug-box {
@@ -4522,10 +4527,7 @@ a.cta {
   font-weight: 700;
   line-height: 1.25;
   color: var(--ink);
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
+  overflow-wrap: anywhere;
 }
 
 .ub-split-row-sub {
@@ -5568,4 +5570,39 @@ summary:focus-visible {
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
+}
+
+.checkout-dialog {
+  margin: auto;
+  background: var(--card);
+  color: var(--ink);
+  border: 0;
+  width: min(440px, calc(100% - 24px));
+  box-shadow: none;
+  overscroll-behavior: contain;
+}
+.checkout-dialog::backdrop { background: rgba(17, 18, 20, .48); }
+.checkout-dialog p, .checkout-dialog h3 { margin: 0; overflow-wrap: anywhere; }
+.checkout-dialog .bt { width: 100%; min-height: 44px; white-space: normal; }
+.checkout-dialog .bt:disabled { opacity: .55; }
+.checkout-store { display: grid; gap: 8px; padding-top: 12px; border-top: 1px solid var(--line); }
+.checkout-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.checkout-title > span:last-child { margin-left: auto; font-weight: 800; }
+.checkout-store details { user-select: text; -webkit-user-select: text; font-size: 14px; }
+.checkout-store summary { padding: 10px 0; cursor: pointer; }
+.checkout-store details p { padding-block: 4px; }
+.checkout-warning { color: var(--warn); background: var(--warn-bg); padding: 12px; border-radius: var(--r-md); font-size: 14px; }
+
+.ub-no-price { padding: 12px; display: flex; flex-wrap: wrap; gap: 8px; }
+.ub-no-price p { width: 100%; margin: 0; color: var(--ink2); font-size: 14px; }
+.ub-price-unknown { color: var(--warn); font-weight: 700; }
+
+.ub-pack-note {
+  display: block;
+  margin-top: 4px;
+  font-size: 13px;
+  line-height: 1.35;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  color: var(--ink2);
 }

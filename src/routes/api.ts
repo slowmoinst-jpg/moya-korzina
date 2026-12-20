@@ -55,6 +55,7 @@ export interface SerializedWorkspace {
   nextBasketId: number;
   /** basket_id (as string key) -> BasketItem[] */
   basketItems: Record<string, BasketItem[]>;
+  basketStamp: string | null;
   history: PurchaseRow[];
   receipts: ReceiptRecord[];
   connections: Record<string, StoreConnection>;
@@ -118,6 +119,7 @@ export function serializeWorkspace(ws: Workspace): SerializedWorkspace {
     baskets: ws.baskets.map((b) => ({ ...b })),
     nextBasketId: ws.nextBasketId,
     basketItems,
+    basketStamp: workspaceStamp(ws),
     history: ws.history.map((h) => ({ ...h })),
     receipts: ws.receipts.map((r) => ({ ...r })),
     connections,
@@ -305,6 +307,10 @@ apiRouter.post('/sync', (req, res) => {
 
   const body = req.body || {};
 
+  if ('workspacePhone' in body && body.workspacePhone !== auth.phone) {
+    res.status(409).json({ ok: false, error: 'Профиль изменился. Войдите в нужный профиль.' });
+    return;
+  }
   if (Array.isArray(body.baskets)) {
     ws.baskets = body.baskets.map((b: Basket) => ({
       id: Number(b.id),
@@ -331,6 +337,7 @@ apiRouter.post('/sync', (req, res) => {
             basket_id: bid,
             product_id: Number(it.product_id),
             qty: Math.round(Number(it.qty) * 1000) / 1000,
+            preferred_store: SEED_STORES.some(s => s.code === it.preferred_store) ? it.preferred_store : null,
           }))
       );
     }
@@ -422,12 +429,12 @@ apiRouter.post('/sync', (req, res) => {
         promo_percent: Math.max(0, Math.min(90, Number(val.promo_percent) || 0)),
         promo_rub: Math.max(0, Number(val.promo_rub) || 0),
         bonus_balance: Math.max(0, Number(val.bonus_balance) || 0),
-        bonus_max_pct: Math.max(0, Math.min(100, Number(val.bonus_max_pct) || 30)),
+        bonus_max_pct: Math.max(0, Math.min(100, Number(val.bonus_max_pct ?? 30))),
       });
     }
   }
 
-  res.json({ ok: true, syncedAt: new Date().toISOString() });
+  res.json({ ok: true, syncedAt: new Date().toISOString(), basketStamp: workspaceStamp(ws) });
 });
 
 apiRouter.get('/search', (req, res) => {
@@ -614,6 +621,7 @@ apiRouter.get('/runs', (req, res) => {
   }
   res.json({
     ok: true,
+    basketStamp: snap.basketStamp,
     storeQuotes: snap.storeQuotes,
     connections: snap.connections,
     prices,
@@ -696,6 +704,12 @@ const CHAIN_CART_RULES: Record<
     gone: ['нет в наличии', 'разобрали'],
   },
 };
+
+function workspaceStamp(ws: Workspace) {
+  const id = ws.lastBasketId ?? ws.baskets[0]?.id;
+  const items = id == null ? [] : ws.basketItems.get(id) || [];
+  return id != null && items.length ? computePlanStamp(id, items, ws.address) : null;
+}
 
 function computePlanStamp(basketId: number, items: BasketItem[], address: string | null): string {
   const parts = items
@@ -950,6 +964,7 @@ apiRouter.post('/device/cartreport', (req, res) => {
               : prev?.price_per_kg ?? null,
           in_stock: ok,
           fetched_at: now,
+          expires_at_ms: Date.parse(now) + 6 * 3600000,
           source: 'live',
         });
       }

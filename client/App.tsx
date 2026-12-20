@@ -1,3 +1,5 @@
+import { CheckoutDialog } from './components/CheckoutDialog';
+import { connected, storeKey, orderLines, minimumsAfterEdit } from './utils/checkout';
 import { ApkUpdateBanner } from './components/ApkUpdateBanner';
 import { MobileTabs } from './components/MobileTabs';
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -15,15 +17,10 @@ import {
   snapshotSyncBody,
 } from './api';
 import { KorzinaBridge } from './device';
-import {
-  buildLocalWorkspace,
-  DEMO_PHONE,
-  formatPhoneDisplayLocal,
-  resolveLoginLocal,
-} from './localSeed';
 import { Icon } from './components/Icons';
 import {
   buildBoardClient,
+  usablePrice,
   buildOrdersClient,
   computeBasketStamp,
   computeSingleStoreTotals,
@@ -33,10 +30,12 @@ import {
   groupOrdersByMonth,
 } from './engine';
 import { reportFromCollection } from './utils/unconfirmed';
+import { addTopupToBasket, type TopupSuggestion } from './utils/unifiedBasket';
 import { computeCollectionBudgetMs } from './utils/collectionBudget';
 import { BasketScreen } from './screens/BasketScreen';
 import { CheaperScreen } from './screens/CheaperScreen';
 import {
+  flushPendingSnapshot,
   isSyncDirty,
   loadBasketViewMode,
   loadCachedAuth,
@@ -125,13 +124,75 @@ interface CollectionWindow {
 export const App: React.FC = () => {
   const [apkUpdate, setApkUpdate] = useState<ApkUpdate | null>(null);
   const [auth, setAuth] = useState<AuthState | null>(() => loadCachedAuth());
-  const [ws, setWs] = useState<WorkspaceSnapshot | null>(() => {
+  const [rawWorkspace, setWs] = useState<WorkspaceSnapshot | null>(() => {
     const cached = loadCachedAuth();
     return cached?.phone ? loadCachedSnapshot(cached.phone) : null;
   });
+  // Expiry does not change the price id on the server. Invalidate once at
+  // the next expiry even when the buyer leaves the same basket open.
+  const [expiryTick, setExpiryTick] = useState(0);
+  const [ws, nextExpiry] = useMemo(() => {
+    if (!rawWorkspace) return [rawWorkspace, Infinity] as const;
+    let earliest = Infinity;
+    const stores = rawWorkspace.basketMinimums ? rawWorkspace.stores.map(store => {
+      const floor = rawWorkspace.basketMinimums?.[store.code];
+      if (!floor || !(floor.until > Date.now())) return store;
+      earliest = Math.min(earliest, floor.until);
+      return { ...store, min_order: floor.amount };
+    }) : rawWorkspace.stores;
+    const current = stores === rawWorkspace.stores ? rawWorkspace : { ...rawWorkspace, stores };
+    if (rawWorkspace.isDemo) return [current, earliest] as const;
+    const prices: WorkspaceSnapshot['prices'] = {};
+    let filtered = false;
+    for (const [id, offers] of Object.entries(rawWorkspace.prices)) {
+      let valid = offers;
+      for (const [code, offer] of Object.entries(offers)) {
+        if (usablePrice(rawWorkspace, offer)) {
+          earliest = Math.min(earliest, offer.expires_at_ms!);
+        } else {
+          if (valid === offers) valid = { ...offers };
+          delete valid[code];
+          filtered = true;
+        }
+      }
+      prices[id] = valid;
+    }
+    const storeQuotes = { ...rawWorkspace.storeQuotes };
+    for (const [code, quote] of Object.entries(storeQuotes)) {
+      const expires = quote.expires_at_ms;
+      if (typeof expires === 'number' && Number.isFinite(expires)) {
+        if (expires > Date.now()) {
+          earliest = Math.min(earliest, expires);
+          continue;
+        }
+        delete storeQuotes[code];
+        filtered = true;
+      } else if (quote.items_confirmed || quote.totals_usable) {
+        // A pre-upgrade quote with no expiry cannot verify today's order.
+        storeQuotes[code] = { ...quote, items_confirmed: false, totals_usable: false };
+        filtered = true;
+      }
+    }
+    return [filtered ? { ...current, prices, storeQuotes } : current, earliest] as const;
+  }, [rawWorkspace, expiryTick]);
+  useEffect(() => {
+    if (!Number.isFinite(nextExpiry)) return;
+    const timer = window.setTimeout(() => setExpiryTick(t => t + 1),
+      Math.min(2147483647, Math.max(50, nextExpiry - Date.now() + 10)));
+    return () => window.clearTimeout(timer);
+  }, [nextExpiry, expiryTick]);
   const [booting, setBooting] = useState<boolean>(() => !loadCachedAuth());
   const [screen, setScreen] = useState<SpaScreen>(() => readScreenFromLocation());
-  const [pickedPlace, setPickedPlace] = useState<number | null>(null);
+  // Returning from a shop loads a new document. Restore the user's choice
+  // by store codes, since live quotes can change the order of the ranking.
+  const [pickedPlace, setPickedPlace] = useState<string | null>(() => {
+    try {
+      const back = JSON.parse(sessionStorage.getItem('korzina.checkout.return') || 'null');
+      return back && back.phone === ws?.phone && back.basket === ws?.lastBasketId &&
+        back.stamp === ws?.basketStamp ? back.key : null;
+    } catch { return null; }
+  });
+  const [checkoutKey, setCheckoutKey] = useState('');
   const [pendingAuthStore, setPendingAuthStore] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<'grid' | 'list'>(() => loadBasketViewMode());
   const [toast, setToast] = useState<string | null>(null);
@@ -141,13 +202,20 @@ export const App: React.FC = () => {
   );
 
   const syncTimerRef = useRef<number | null>(null);
-  const serverBasketStampRef = useRef<string | null>(ws?.basketStamp ?? null);
+  const revision = useRef(0);
+  const profile = useRef(0);
+  const afterSync = useRef<() => void>(() => {});
   const pricesVersionRef = useRef<number | null>(null);
   const activeBasketIdRef = useRef<number | null>(null);
   const collectTimerRef = useRef<number | null>(null);
   const lastCollectedKeyRef = useRef<string>('');
   const collectionRef = useRef<CollectionWindow | null>(null);
   const editedAtRef = useRef(0);
+  const [serverCarts, setServerCarts] = useState<{
+    stamp: string; phone: string; basket: number | null; codes: string[];
+  } | null>(null);
+  const liveRead = useRef(0);
+  const appliedRead = useRef(0);
   const syncRef = useRef<{
     phone: string;
     body: string;
@@ -158,14 +226,41 @@ export const App: React.FC = () => {
     const body = snapshotSyncBody(snapshot);
     const current = syncRef.current;
     if (current?.phone === snapshot.phone && current.body === body) return current.request;
+    const owner = profile.current;
     // Serialize writes so a slower response cannot roll back a later edit.
     const request = Promise.resolve(current?.request)
       .catch(() => undefined)
-      .then(() => pushSyncSnapshot(snapshot, body));
+      .then(() => {
+        if (owner !== profile.current || snapshot.phone !== loadCachedAuth()?.phone) {
+          throw new Error('Профиль изменился. Войдите в нужный профиль.');
+        }
+        return pushSyncSnapshot(snapshot, body);
+      });
+    const edit = revision.current;
     const entry = { phone: snapshot.phone, body, request };
     syncRef.current = entry;
-    void request.catch(() => {
-      if (syncRef.current === entry) syncRef.current = null;
+    void request.then(({ serverStarted, basketStamp, snapshot: saved }) => {
+      if (syncRef.current !== entry || revision.current !== edit) return;
+      if (saved && saved.phone === snapshot.phone) {
+        // The server imported a new catalog item. Both the price map and the
+        // native shopping plan must use its permanent id immediately.
+        if (syncTimerRef.current) window.clearTimeout(syncTimerRef.current);
+        entry.body = snapshotSyncBody(saved);
+        setSyncDirty(saved.phone, false);
+        pricesVersionRef.current = null;
+        lastCollectedKeyRef.current = '';
+        setWs(saved);
+        scheduleSaveCachedSnapshot(saved);
+      }
+      if (!basketStamp || !serverStarted?.length) return;
+      setServerCarts({ phone: snapshot.phone, basket: saved?.lastBasketId ?? snapshot.lastBasketId,
+        stamp: basketStamp, codes: serverStarted });
+    }).catch((err) => {
+      if (syncRef.current !== entry) return;
+      syncRef.current = null;
+      if (err?.status === 422 || err?.status === 409) {
+        setToast(err.message);
+      }
     });
     return request;
   }, []);
@@ -175,10 +270,6 @@ export const App: React.FC = () => {
     setCollection(windowState ? { ...windowState } : null);
   }, []);
   const toastTimerRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    serverBasketStampRef.current = ws?.basketStamp ?? null;
-  }, [ws?.phone, ws?.basketStamp]);
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
@@ -213,28 +304,32 @@ export const App: React.FC = () => {
 
   // Background server hydration & reconciliation on mount (never blocks cached UI!)
   useEffect(() => {
+    const openingRevision = revision.current;
     const existingToken = loadSessionToken();
     if (existingToken) KorzinaBridge.setAuthToken(existingToken);
     let active = true;
     (async () => {
       try {
         const { apkUpdate: update, ...me } = await fetchAuthMe();
-        if (!active) return;
+        if (!active || revision.current !== openingRevision) return;
         setApkUpdate(update ?? null);
         if (me.authenticated && me.phone) {
           setAuth(me);
           saveCachedAuth(me);
           const cached = loadCachedSnapshot(me.phone);
+          // Demo edits are local. Only an explicit new demo session starts over.
+          if (cached?.isDemo && me.isDemo) return;
           if (cached && isSyncDirty(me.phone) && !me.isDemo) {
             try {
-              await pushSyncSnapshot(cached);
+              await syncWorkspace(cached);
+              if (!active || revision.current !== openingRevision) return;
               setSyncDirty(me.phone, false);
             } catch {
-              // still offline or failed; keep local dirty state
+              return; // Never replace unsent edits with an older server copy.
             }
           }
           const fresh = await fetchSyncSnapshot();
-          if (!active) return;
+          if (!active || revision.current !== openingRevision) return;
           setWs(fresh);
           saveCachedSnapshot(fresh);
         } else {
@@ -247,9 +342,10 @@ export const App: React.FC = () => {
             if (!cachedAuth.isDemo && !me.pinRequired && cachedAuth.phone) {
               try {
                 await loginByPhone(cachedAuth.phone, '');
+                if (!active || revision.current !== openingRevision) return;
                 if (isSyncDirty(cachedAuth.phone)) {
-                  await pushSyncSnapshot(cachedWs);
-                  setSyncDirty(cachedAuth.phone, false);
+                  await syncWorkspace(cachedWs);
+                  if (revision.current === openingRevision) setSyncDirty(cachedAuth.phone, false);
                 }
               } catch {
                 // offline or proxy-redirected; stay in Local-First mode seamlessly
@@ -287,9 +383,13 @@ export const App: React.FC = () => {
   useEffect(() => {
     const onOnline = () => {
       if (ws && !ws.isDemo && isSyncDirty(ws.phone)) {
+        const edit = revision.current;
         void syncWorkspace(ws)
           .then(() => {
+            if (edit !== revision.current) return;
+            lastCollectedKeyRef.current = '';
             setSyncDirty(ws.phone, false);
+            afterSync.current();
             notify('Изменения синхронизированы с сервером');
           })
           .catch(() => {});
@@ -301,10 +401,16 @@ export const App: React.FC = () => {
 
   const commitWorkspace = useCallback(
     (updater: (prev: WorkspaceSnapshot) => WorkspaceSnapshot) => {
+      const edit = ++revision.current;
       editedAtRef.current = performance.now();
       setWs((prev) => {
         if (!prev) return prev;
-        const next = updater(prev);
+        let next = updater(prev);
+        if (prev.lastBasketId !== next.lastBasketId || prev.basketItems !== next.basketItems ||
+            prev.address !== next.address || String(prev.point) !== String(next.point)) {
+          next = { ...next, basketMinimums: minimumsAfterEdit(prev, next), basketStamp: null, storeQuotes: {} };
+          pricesVersionRef.current = null;
+        }
         scheduleSaveCachedSnapshot(next);
 
         if (!next.isDemo) {
@@ -312,7 +418,17 @@ export const App: React.FC = () => {
           if (syncTimerRef.current) window.clearTimeout(syncTimerRef.current);
           syncTimerRef.current = window.setTimeout(() => {
             void syncWorkspace(next)
-              .then(() => setSyncDirty(next.phone, false))
+              .then(({ basketStamp }) => {
+                if (edit !== revision.current) return;
+                setSyncDirty(next.phone, false);
+                setWs(latest => {
+                  if (!latest || latest.phone !== next.phone || latest.basketStamp === basketStamp) return latest;
+                  const synced = { ...latest, basketStamp };
+                  scheduleSaveCachedSnapshot(synced);
+                  return synced;
+                });
+                afterSync.current();
+              })
               .catch(() => {
                 // Keep dirty flag for next online sync
               });
@@ -379,23 +495,25 @@ export const App: React.FC = () => {
 
   const connectedSig = useMemo(() => {
     if (!ws) return '';
-    return PHONE_CHAINS.filter((c) => ws.connections[c]?.connected).join(',');
+    return PHONE_CHAINS.filter((c) => connected(ws.connections[c])).join(',');
   }, [ws]);
 
   // Pull live collection quotes, delta prices for active basket, connections, and detected bonuses from server
   const refreshLiveRuns = useCallback(async () => {
+    const readRevision = revision.current;
     const checking = collectionRef.current;
+    if (!ws || ws.isDemo || isSyncDirty(ws.phone)) return;
     try {
       const requestedBasket = activeBasketIdRef.current;
       const requestedPhone = ws?.phone;
+      const requestId = ++liveRead.current;
       const live = await fetchLiveRuns({
         basketId: requestedBasket,
         pricesVersion: pricesVersionRef.current,
       });
       if (requestedBasket !== activeBasketIdRef.current || requestedPhone !== loadCachedAuth()?.phone) return;
-      if (live.basketStamp) {
-        serverBasketStampRef.current = live.basketStamp;
-      }
+      if (readRevision !== revision.current || requestId <= appliedRead.current) return;
+      appliedRead.current = requestId;
       if (typeof live.pricesVersion === 'number') {
         pricesVersionRef.current = live.pricesVersion;
       }
@@ -424,10 +542,13 @@ export const App: React.FC = () => {
         });
         updateCollection(checking);
       }
+      return live;
     } catch {
-      // The five-second deadline still applies when the API is unreachable.
+      // Collection has a bounded retry window. Manual refresh reports a failure.
+      return undefined;
     }
-  }, [updateCollection, ws?.phone]);
+  }, [updateCollection, ws?.phone, ws?.isDemo]);
+  afterSync.current = refreshLiveRuns;
 
   useEffect(() => {
     if (!collection || collection.expired || (!collection.syncing && !collection.pending.length)) return;
@@ -446,10 +567,10 @@ export const App: React.FC = () => {
   }, [collection, refreshLiveRuns, updateCollection]);
 
   const returnStore = new URLSearchParams(window.location.search).get('store');
-  const loginVisible = !!(returnStore && ws?.connections[returnStore]?.connected);
+  const loginVisible = !!(returnStore && connected(ws?.connections[returnStore]));
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
-    if (!auth?.authenticated || screen !== 'settings' || params.get('saved') !== 'connected') return;
+    if (!auth?.authenticated || !['settings', 'basket'].includes(screen) || params.get('saved') !== 'connected') return;
     if (!returnStore || loginVisible) return;
     // Android confirms the login asynchronously, sometimes after opening Settings.
     const timers = [0, 700, 2000, 5000].map(delay => window.setTimeout(refreshLiveRuns, delay));
@@ -476,18 +597,29 @@ export const App: React.FC = () => {
     };
   }, [auth?.authenticated, refreshLiveRuns]);
 
-  const pendingChains = collection?.expired ? 0 : collection?.pending.length || 0;
-
-  // Adaptive live polling while any chain (server LINK or Android WebView) is actively collecting
+  // The server can be creating a link even when no phone session is active.
+  // Stop after a bounded number of reads or when the basket changes.
   useEffect(() => {
-    if (!auth?.authenticated || pendingChains === 0) return;
-    const id = window.setInterval(() => {
-      if (document.visibilityState === 'visible') {
-        void refreshLiveRuns();
-      }
-    }, 2500);
-    return () => window.clearInterval(id);
-  }, [auth?.authenticated, pendingChains, refreshLiveRuns]);
+    const pending = serverCarts;
+    if (!pending || pending.phone !== ws?.phone || pending.basket !== activeBasketId ||
+        (ws.basketStamp && pending.stamp !== ws.basketStamp)) return;
+    let active = true;
+    let timer: number;
+    const { codes, stamp } = pending;
+    const delays = [600, 1000, 1600, 2400, 4000, 6000];
+    async function check(index: number) {
+      if (!active) return;
+      const live = await refreshLiveRuns();
+      if (!active) return;
+      if (live && codes.every(code => {
+        const quote = live.storeQuotes?.[code];
+        return quote?.stamp === stamp && !!quote.cart_link;
+      })) return;
+      if (index + 1 < delays.length) timer = window.setTimeout(() => void check(index + 1), delays[index + 1]);
+    }
+    timer = window.setTimeout(() => void check(0), delays[0]);
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [serverCarts, activeBasketId, ws?.phone, ws?.basketStamp, refreshLiveRuns]);
 
   // Trigger Android background cart assembly automatically after any basket or address change across all 11 chains
   const triggerBackgroundCollect = useCallback(
@@ -495,6 +627,7 @@ export const App: React.FC = () => {
       if (!ws || ws.isDemo || activeBasketId === null || !items.length || !basketStamp) return;
       if (!KorzinaBridge.available()) return;
 
+      const collectingRevision = revision.current;
       const collectKey = `${basketStamp}::${ws.basketStamp || ""}::${connectedSig}`;
       if (!force && lastCollectedKeyRef.current === collectKey) return;
       lastCollectedKeyRef.current = collectKey;
@@ -517,12 +650,21 @@ export const App: React.FC = () => {
       updateCollection(checking);
 
       try {
-        const knownStamp = !isSyncDirty(ws.phone) && ws.basketStamp && syncRef.current?.body === snapshotSyncBody(ws) ? ws.basketStamp : null;
+        // A clean server snapshot is already persisted. Reposting the cached
+        // workspace on every launch could erase changes from another device.
+        const knownStamp = !isSyncDirty(ws.phone) && ws.basketStamp ? ws.basketStamp : null;
         const synced = knownStamp ? { basketStamp: knownStamp } : await syncWorkspace(ws);
-        if (checking !== collectionRef.current) return;
+        if (checking !== collectionRef.current || revision.current !== collectingRevision) return;
+        if ('snapshot' in synced && synced.snapshot) return; // new IDs restart collection from saved workspace
         setSyncDirty(ws.phone, false);
         checking.syncing = false;
         checking.stamp = synced.basketStamp;
+        if (!checking.stamp) {
+          checking.startMissed = true;
+          checking.expired = true;
+          updateCollection(checking);
+          return;
+        }
         const remaining = Math.floor(checking.deadline - performance.now());
         if (remaining <= 0) {
           checking.startMissed = true;
@@ -532,7 +674,7 @@ export const App: React.FC = () => {
         }
         const chains = PHONE_CHAINS.map((code) => ({
           code,
-          login: ws.connections[code]?.connected ? 'in' : 'connect',
+          login: connected(ws.connections[code]) ? 'in' : 'connect',
           cookies: code === 'magnit' ? ['mg_at'] : [],
           sent: false,
         }));
@@ -577,54 +719,46 @@ export const App: React.FC = () => {
     };
   }, [ws, activeBasketId, items.length, basketStamp, connectedSig, triggerBackgroundCollect, updateCollection]);
 
-  // Auth handlers (server-first with seamless Local-First fallback if offline or proxy-redirected)
+  // Only an already authenticated session can keep editing offline. Starting
+  // a blank profile for an unreachable account could overwrite its real basket.
   const handleLogin = async (phone: string, pin: string) => {
-    const digits = phone.replace(/\D/g, '');
-    if (!digits) {
-      throw new Error('Введите номер телефона');
-    }
-
+    if (!phone.replace(/\D/g, '')) throw new Error('Введите номер телефона');
+    const edit = ++revision.current;
+    profile.current++;
+    let res: Awaited<ReturnType<typeof loginByPhone>>;
     try {
-      const res = await loginByPhone(phone, pin);
-      pricesVersionRef.current = null;
-      setAuth(res.auth);
-      saveCachedAuth(res.auth);
-      setWs(res.snapshot);
-      saveCachedSnapshot(res.snapshot);
-      setPickedPlace(null);
-      navigate('basket');
-      return;
+      res = await loginByPhone(phone, pin);
     } catch (err) {
-      if (!(err instanceof ApiUnavailableError)) {
-        throw err;
-      }
-      // Backend unreachable or intercepted by preview proxy redirect — open Local-First workspace immediately
-      const seed = await import('./localSeed');
-      const [normalized, validationErr] = seed.resolveLoginLocal(phone);
-      if (!normalized) {
-        throw new Error(validationErr || 'Введите номер телефона');
-      }
-      const localAuth: AuthState = {
-        authenticated: true,
-        phone: normalized,
-        phoneLabel: seed.formatPhoneDisplayLocal(normalized),
-        isDemo: false,
-        pinRequired: false,
-      };
-      const localWs = loadCachedSnapshot(normalized) || seed.buildLocalWorkspace(normalized);
-      pricesVersionRef.current = null;
-      setAuth(localAuth);
-      saveCachedAuth(localAuth);
-      setWs(localWs);
-      saveCachedSnapshot(localWs);
-      setSyncDirty(normalized, true);
-      setPickedPlace(null);
-      navigate('basket');
-      notify('Работаем локально на устройстве — синхронизация выполнится при подключении к серверу');
+      if (!(err instanceof ApiUnavailableError)) throw err;
+      throw new Error('Для входа нужен интернет. Проверьте соединение или откройте демо-корзину.');
+    }
+    if (edit !== revision.current) return;
+    pricesVersionRef.current = null;
+    setAuth(res.auth);
+    saveCachedAuth(res.auth);
+    const cached = isSyncDirty(res.snapshot.phone) ? loadCachedSnapshot(res.snapshot.phone) : null;
+    const pending = cached && !cached.isDemo && !res.auth.isDemo ? cached : null;
+    setWs(pending ?? res.snapshot);
+    if (!pending) saveCachedSnapshot(res.snapshot);
+    setPickedPlace(null);
+    navigate('basket');
+    if (!pending) return;
+    try {
+      const result = await syncWorkspace(pending);
+      if (edit !== revision.current) return;
+      setSyncDirty(pending.phone, false);
+      const restored = result.snapshot ?? await fetchSyncSnapshot();
+      if (edit !== revision.current || restored.phone !== pending.phone) return;
+      setWs(restored);
+      saveCachedSnapshot(restored);
+    } catch {
+      if (edit === revision.current) notify('Показан список с телефона. Не удалось свериться с сервером.');
     }
   };
 
   const handleDemo = async () => {
+    revision.current++;
+    profile.current++;
     try {
       const res = await loginDemo();
       pricesVersionRef.current = null;
@@ -659,13 +793,24 @@ export const App: React.FC = () => {
   };
 
   const handleLogout = async () => {
+    revision.current++;
+    profile.current++;
+    flushPendingSnapshot();
+    saveCachedAuth(null);
+    try { sessionStorage.removeItem('korzina.checkout.return'); } catch { /* private mode */ }
+    if (syncTimerRef.current) window.clearTimeout(syncTimerRef.current);
+    if (collectTimerRef.current) window.clearTimeout(collectTimerRef.current);
+    syncRef.current = null;
+    setCheckoutKey('');
+    setServerCarts(null);
+    lastCollectedKeyRef.current = '';
+    updateCollection(null);
     KorzinaBridge.leaveReceiptProfile();
     try {
       await logoutSession();
     } catch {
       // clear locally anyway
     }
-    saveCachedAuth(null);
     setAuth({ authenticated: false, phone: null, phoneLabel: '', isDemo: false, pinRequired: Boolean(auth?.pinRequired) });
     setWs(null);
     setPickedPlace(null);
@@ -766,13 +911,16 @@ export const App: React.FC = () => {
   );
 
   const handleAddTopupProduct = useCallback(
-    (productId: number, productName: string) => {
-      const existing = items.find((i) => i.product_id === productId);
-      const nextQty = existing ? Math.round((existing.qty + 1) * 1000) / 1000 : 1;
-      handleUpdateQty(productId, nextQty);
-      notify(`Добавлено: ${productName}`);
+    (item: TopupSuggestion, storeCode: string) => {
+      commitWorkspace((prev) => {
+        const { next, basketId } = ensureBasket(prev);
+        const key = String(basketId);
+        const list = addTopupToBasket(next.basketItems[key] || [], basketId, item, storeCode);
+        return {...next, basketItems: {...next.basketItems, [key]: list}, lastBasketId: basketId};
+      });
+      notify(`Добавлено: ${item.name} · ${item.quantityLabel}`);
     },
-    [items, handleUpdateQty, notify]
+    [commitWorkspace, notify]
   );
 
   const handleClearBasket = useCallback(() => {
@@ -785,15 +933,32 @@ export const App: React.FC = () => {
     notify('Корзина очищена');
   }, [activeBasketId, commitWorkspace, notify]);
 
-  const handleRefreshLive = useCallback(() => {
-    void refreshLiveRuns();
-    if (KorzinaBridge.available()) {
-      void triggerBackgroundCollect(true);
-      notify('Запущена проверка цен и корзин в сетях…');
-    } else {
-      notify('Данные обновлены');
+  const handleRefreshLive = useCallback(async () => {
+    if (!ws || ws.isDemo) {
+      notify('В демо показаны цены из примера. Войдите, чтобы обновить цены.');
+      return 'demo' as const;
     }
-  }, [refreshLiveRuns, triggerBackgroundCollect, notify]);
+    const edit = revision.current;
+    pricesVersionRef.current = null;
+    notify('Проверяем данные корзины…');
+    if (KorzinaBridge.available()) await triggerBackgroundCollect(true);
+    else if (isSyncDirty(ws.phone)) {
+      try {
+        await syncWorkspace(ws);
+        if (edit === revision.current) setSyncDirty(ws.phone, false);
+      } catch { /* The failure is reported below. */ }
+    }
+    if (edit !== revision.current) return 'failed' as const;
+    const live = await refreshLiveRuns();
+    const check = collectionRef.current;
+    if (check?.pending.length && !check.expired) return 'pending' as const;
+    if (!live) {
+      notify('Не удалось получить данные. Проверьте соединение и повторите попытку.');
+      return 'failed' as const;
+    }
+    notify('Показаны последние данные с сервера. Сверьте цены в магазине.');
+    return 'read' as const;
+  }, [refreshLiveRuns, triggerBackgroundCollect, notify, syncWorkspace, ws]);
 
   const handleRepeatOrder = useCallback(
     (order: OrderEntry) => {
@@ -827,7 +992,9 @@ export const App: React.FC = () => {
         };
       });
       setPickedPlace(null);
-      notify(`Заказ из ${order.store_name} добавлен как новая корзина`);
+      const skipped = order.lines.length - lines.length;
+      notify(skipped ? `Добавлено позиций: ${lines.length} из ${order.lines.length}. Проверьте список.`
+        : `Создана корзина «${order.store_name} · ${order.day}»`);
       navigate('basket');
     },
     [commitWorkspace, notify, navigate]
@@ -932,7 +1099,7 @@ export const App: React.FC = () => {
             promo_percent: Math.max(0, Math.min(90, Number(perk.promo_percent) || 0)),
             promo_rub: Math.max(0, Number(perk.promo_rub) || 0),
             bonus_balance: Math.max(0, Number(perk.bonus_balance) || 0),
-            bonus_max_pct: Math.max(0, Math.min(100, Number(perk.bonus_max_pct) || 30)),
+            bonus_max_pct: Math.max(0, Math.min(100, Number(perk.bonus_max_pct ?? 30))),
           },
         },
       }));
@@ -954,7 +1121,7 @@ export const App: React.FC = () => {
       commitWorkspace((prev) => ({
         ...prev,
         offers: prev.offers.map((o) =>
-          o.id === offerId ? { ...o, activated: !o.activated } : o
+          o.id === offerId ? { ...o, requires_activation: true, activated: !o.activated } : o
         ),
       }));
     },
@@ -993,7 +1160,7 @@ export const App: React.FC = () => {
               min_check_rub: 0,
               valid_from: validFrom,
               valid_to: validTo,
-              requires_activation: false,
+              requires_activation: true,
               activated: true,
               cap_used: 0,
             },
@@ -1104,8 +1271,25 @@ export const App: React.FC = () => {
       ? 'Часть сетей не подтвердила корзину'
       : '';
 
-  const effectiveBasketStamp =
-    (!ws.isDemo && (ws.basketStamp || serverBasketStampRef.current)) || basketStamp;
+  const chosen = board.chosenVariant;
+  const selectionKey = chosen ? JSON.stringify([ws.phone, activeBasketId, storeKey(chosen)]) : '';
+  const openCheckout = () => {
+    if (!chosen) return;
+    setPickedPlace(storeKey(chosen));
+    setCheckoutKey(selectionKey);
+  };
+  const pickPlace = (index: number) => {
+    try { sessionStorage.removeItem('korzina.checkout.return'); } catch { /* private mode */ }
+    const selected = board.allVariants[index];
+    setPickedPlace(selected ? storeKey(selected) : null);
+  };
+  const checkout = chosen && checkoutKey && checkoutKey === selectionKey && (
+    <CheckoutDialog key={JSON.stringify([basketStamp, orderLines(chosen)])} ws={ws} variant={chosen} basket={activeBasketId}
+      close={() => setCheckoutKey('')}
+      login={() => { setCheckoutKey(''); void handleLogout(); }}
+      settings={() => { setCheckoutKey(''); navigate('settings'); }}
+      refresh={handleRefreshLive} />
+  );
 
   const leftScreenContent = (() => {
     if (screen === 'cheaper') {
@@ -1113,13 +1297,13 @@ export const App: React.FC = () => {
         <CheaperScreen
           ws={ws}
           basketId={activeBasketId}
-          basketStamp={effectiveBasketStamp}
+          onCheckout={openCheckout}
           board={board}
           itemsCount={items.length}
           applyBonuses={applyBonuses}
           activeCollecting={collectingChains}
           onToggleApplyBonuses={handleToggleApplyBonuses}
-          onPickPlace={(idx) => setPickedPlace(idx)}
+          onPickPlace={pickPlace}
           onAddTopupProduct={handleAddTopupProduct}
           onOpenBasketReplacements={() => {
             navigate('basket');
@@ -1127,16 +1311,6 @@ export const App: React.FC = () => {
           onBack={() => navigate('basket')}
           onOpenSettings={() => navigate('settings')}
           onRefreshLive={handleRefreshLive}
-          onConnectStore={(code) => {
-            if (KorzinaBridge.available()) {
-              KorzinaBridge.login(code);
-              notify('Открываем вход в магазин…');
-              return;
-            }
-            setPendingAuthStore(code);
-            navigate('settings');
-          }}
-          onNotify={notify}
         />
       );
     }
@@ -1146,8 +1320,14 @@ export const App: React.FC = () => {
         <Suspense fallback={screenFallback}>
         <OrdersScreen
           groupedOrders={groupedOrders}
-          repeatedKey={ws.repeated?.key ?? null}
-          onRepeatOrder={handleRepeatOrder}
+          repeatedKey={ws.repeated && ws.baskets.some(b => b.id === ws.repeated?.basket) ? ws.repeated.key : null}
+          onRepeatOrder={order => {
+            if (ws.repeated?.key === order.key && ws.baskets.some(b => b.id === ws.repeated?.basket)) {
+              handleSelectBasket(ws.repeated.basket);
+            } else {
+              handleRepeatOrder(order);
+            }
+          }}
           onBack={() => navigate('basket')}
           onOpenSettings={() => navigate('settings')}
         />
@@ -1211,8 +1391,7 @@ export const App: React.FC = () => {
     return (
       <BasketScreen
         ws={ws}
-        basketId={activeBasketId}
-        basketStamp={effectiveBasketStamp}
+        onCheckout={openCheckout}
         basketName={activeBasket?.name || 'Корзина'}
         items={items}
         habits={habits}
@@ -1226,7 +1405,7 @@ export const App: React.FC = () => {
         reportStores={collection?.starting.filter((code) => !collection.pending.includes(code) && ws.storeQuotes?.[code]?.stamp === collection.stamp) || []}
         onChangeView={handleChangeView}
         onUpdateQty={handleUpdateQty}
-        onPickPlace={(idx) => setPickedPlace(idx)}
+        onPickPlace={pickPlace}
         onToggleApplyBonuses={handleToggleApplyBonuses}
         onAddFromSearch={handleAddFromSearch}
         onAddHabit={handleAddHabit}
@@ -1239,8 +1418,7 @@ export const App: React.FC = () => {
         onOpenSettings={() => navigate('settings')}
         onConnectStore={(code) => {
           if (KorzinaBridge.available()) {
-            KorzinaBridge.login(code);
-            notify('Открываем вход в магазин…');
+            if (!KorzinaBridge.login(code)) notify('Вход не открылся. Повторите попытку.');
             return;
           }
           setPendingAuthStore(code);
@@ -1318,32 +1496,23 @@ export const App: React.FC = () => {
               <CheaperScreen
                 ws={ws}
                 basketId={activeBasketId}
-                basketStamp={effectiveBasketStamp}
+                onCheckout={openCheckout}
                 board={board}
                 embedded
                 applyBonuses={applyBonuses}
                 activeCollecting={collectingChains}
                 onToggleApplyBonuses={handleToggleApplyBonuses}
-                onPickPlace={(idx) => setPickedPlace(idx)}
+                onPickPlace={pickPlace}
                 onAddTopupProduct={handleAddTopupProduct}
                 onOpenBasketReplacements={() => {
                   navigate('basket');
                 }}
                 onRefreshLive={handleRefreshLive}
-                onConnectStore={(code) => {
-                  if (KorzinaBridge.available()) {
-                    KorzinaBridge.login(code);
-                    notify('Открываем вход в магазин…');
-                    return;
-                  }
-                  setPendingAuthStore(code);
-                  navigate('settings');
-                }}
-                onNotify={notify}
               />
             </aside>
           )}
         </main>
+        {checkout}
 
         {toast && (
           <div className="spa-toast" role="status">
@@ -1358,6 +1527,7 @@ export const App: React.FC = () => {
     <div className="ph spa-mobile-shell">
       {apkUpdate && <ApkUpdateBanner update={apkUpdate} />}
       {leftScreenContent}
+      {checkout}
       <MobileTabs
         active={screen === 'orders' || screen === 'settings' ? screen : 'basket'}
         itemsCount={items.length}

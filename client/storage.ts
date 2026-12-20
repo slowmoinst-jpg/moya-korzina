@@ -3,6 +3,7 @@ import type { AuthState, WorkspaceSnapshot } from './types';
 
 const SNAPSHOT_PREFIX = 'korzina.spa.ws.v1.';
 const AUTH_KEY = 'korzina.spa.auth.v1';
+const SIGNED_OUT_KEY = 'korzina.spa.signed-out.v1';
 const TOKEN_KEY = 'korzina.spa.token.v1';
 const VIEW_KEY = 'korzina.basket.view';
 const DIRTY_PREFIX = 'korzina.spa.dirty.v1.';
@@ -37,12 +38,20 @@ export function loadCachedAuth(): AuthState | null {
   return null;
 }
 
+// A failed logout request can leave a valid server cookie. Keep the explicit
+// sign-out across restarts, until an interactive login succeeds.
+export function signedOutLocally(): boolean {
+  try { return localStorage.getItem(SIGNED_OUT_KEY) === '1'; } catch { return false; }
+}
+
 export function saveCachedAuth(auth: AuthState | null): void {
   try {
     if (!auth || !auth.authenticated) {
       localStorage.removeItem(AUTH_KEY);
+      if (auth === null) localStorage.setItem(SIGNED_OUT_KEY, '1');
     } else {
       localStorage.setItem(AUTH_KEY, JSON.stringify(auth));
+      localStorage.removeItem(SIGNED_OUT_KEY);
     }
   } catch {
     // ignore storage quota errors
@@ -54,8 +63,10 @@ export function loadCachedSnapshot(phone: string): WorkspaceSnapshot | null {
     const raw = localStorage.getItem(SNAPSHOT_PREFIX + phone);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as WorkspaceSnapshot;
-    if (parsed && Array.isArray(parsed.stores) && Array.isArray(parsed.baskets)) {
-      return parsed;
+    if (parsed && parsed.phone === phone && Array.isArray(parsed.stores) && Array.isArray(parsed.baskets)) {
+      // Links and old network quotes can change while the app is closed.
+      // Keep local items and price snapshots until the next live read.
+      return parsed.isDemo ? parsed : { ...parsed, storeQuotes: {}, basketMinimums: {} };
     }
   } catch {
     return null;
@@ -92,6 +103,7 @@ function bindFlushListeners(): void {
 }
 
 export function saveCachedSnapshot(snapshot: WorkspaceSnapshot): void {
+  if (pendingSnapshot && pendingSnapshot.phone !== snapshot.phone) flushPendingSnapshot();
   pendingSnapshot = null;
   if (snapshotTimer !== null) {
     window.clearTimeout(snapshotTimer);
@@ -107,6 +119,7 @@ export function saveCachedSnapshot(snapshot: WorkspaceSnapshot): void {
 export function scheduleSaveCachedSnapshot(snapshot: WorkspaceSnapshot, delayMs = 260): void {
   if (typeof window === 'undefined') return;
   bindFlushListeners();
+  if (pendingSnapshot && pendingSnapshot.phone !== snapshot.phone) flushPendingSnapshot();
   pendingSnapshot = snapshot;
   if (snapshotTimer !== null) window.clearTimeout(snapshotTimer);
   snapshotTimer = window.setTimeout(() => {

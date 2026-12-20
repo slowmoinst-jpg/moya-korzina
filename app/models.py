@@ -204,9 +204,12 @@ class Location:
     store_id: str | None = None      # код точки; надёжнее адреса — его сервер разбирает сам
     shop_type: str | None = None     # формат точки у Магнита: ME, MM, DG, GM, MC…
     delivery: bool = True            # цены доставки или самовывоза — они разные
+    latitude: float | None = None     # координаты выбранного адреса, если известны
+    longitude: float | None = None
 
     def __bool__(self) -> bool:
-        return bool(self.address or self.store_id)
+        # Даже неполная пара — явно заданное место, её нельзя заменить точкой из config.
+        return bool(self.address or self.store_id or self.latitude is not None or self.longitude is not None)
 
     @property
     def key(self) -> str:
@@ -215,9 +218,12 @@ class Location:
         Без неё цены одной точки достались бы клиенту другой — молча и
         правдоподобно, потому что цена чужого города выглядит как настоящая.
         """
-        return "|".join((
+        parts = [
             str(self.store_id or ""),
             str(self.address or ""),
             str(self.shop_type or ""),
             "d" if self.delivery else "p",
-        ))
+        ]
+        if self.latitude is not None or self.longitude is not None:
+            parts.extend((str(self.latitude), str(self.longitude)))
+        return "|".join(parts)

@@ -1,8 +1,9 @@
 interface RawKorzinaBridge {
   info?: () => string;
   updateApp?: () => boolean;
-  openStore?: (code: string) => boolean;
+  openStore?: (code: string, options?: string) => boolean;
   login?: (code: string) => boolean;
+  loginForCheckout?: (code: string) => boolean;
   openApp?: (path: string) => void;
   receiptStatus?: (phone: string) => string;
   setAuthToken?: (token: string) => void;
@@ -59,6 +60,30 @@ export const KorzinaBridge = {
     } catch {
       return false;
     }
+  },
+
+  openCart(code: string, lines: unknown[], link: string | null, ready: boolean, basket: number): boolean {
+    try {
+      const bridge = rawBridge();
+      if (!bridge?.openStore) return false;
+      // Previous Android versions only accept a bare array of selected lines.
+      if (typeof bridge.loginForCheckout !== 'function') {
+        if (link) {
+          window.location.assign(link);
+          return true;
+        }
+        return bridge.openStore(code, JSON.stringify(lines)) === true;
+      }
+      return bridge.openStore(code, JSON.stringify({ lines, link, ready, basket })) === true;
+    } catch {
+      return false;
+    }
+  },
+
+  loginForCheckout(code: string): boolean {
+    const k = rawBridge();
+    if (!k?.loginForCheckout) return this.login(code);
+    try { return k.loginForCheckout(code) === true; } catch { return false; }
   },
 
   login(code: string): boolean {

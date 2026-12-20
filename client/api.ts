@@ -1,6 +1,6 @@
 import { searchPhoton } from '../src/shared/addressSearch';
 import { KorzinaBridge } from './device';
-import { loadCachedAuth, loadSessionToken, saveSessionToken } from './storage';
+import { loadCachedAuth, loadSessionToken, saveSessionToken, signedOutLocally } from './storage';
 import type {
   AddressSuggestion,
   ApkUpdate,
@@ -50,12 +50,22 @@ async function fetchOnce(path: string, init?: RequestInit): Promise<Response> {
 }
 
 let reauthInFlight: Promise<boolean> | null = null;
+// A queued retry or a late login response must never switch the user back.
+let sessionGeneration = 0;
+function changeSession() {
+  reauthInFlight = null;
+  sessionGeneration++;
+}
+function checkSession(generation: number) {
+  if (generation !== sessionGeneration) throw new Error('Профиль изменился. Повторите действие.');
+}
 
 async function trySilentReauth(): Promise<boolean> {
   const cached = loadCachedAuth();
   if (!cached?.authenticated || !cached.phone || cached.pinRequired) return false;
   if (reauthInFlight) return reauthInFlight;
 
+  const generation = sessionGeneration;
   reauthInFlight = (async () => {
     try {
       const endpoint = cached.isDemo ? '/api/auth/demo' : '/api/auth/login';
@@ -73,6 +83,7 @@ async function trySilentReauth(): Promise<boolean> {
       const raw = await res.text();
       if (!raw || raw.trimStart().startsWith('<')) return false;
       const parsed = JSON.parse(raw) as { ok?: boolean; token?: string };
+      if (generation !== sessionGeneration || cached.phone !== loadCachedAuth()?.phone) return false;
       if (parsed.ok && parsed.token) {
         saveSessionToken(parsed.token);
         return true;
@@ -81,7 +92,7 @@ async function trySilentReauth(): Promise<boolean> {
     } catch {
       return false;
     } finally {
-      reauthInFlight = null;
+      if (generation === sessionGeneration) reauthInFlight = null;
     }
   })();
 
@@ -93,22 +104,27 @@ async function requestJson<T>(
   init?: RequestInit,
   allowReauth = true
 ): Promise<T> {
+  const generation = sessionGeneration;
   let res: Response;
   try {
     res = await fetchOnce(path, init);
     if ([502, 503, 504].includes(res.status)) {
       await new Promise((r) => window.setTimeout(r, 650));
+      checkSession(generation);
       res = await fetchOnce(path, init);
     }
   } catch (err) {
+    checkSession(generation);
     throw new ApiUnavailableError(
       err instanceof Error ? err.message : 'Нет соединения с сервером'
     );
   }
 
+  checkSession(generation);
   // If session cookie/token expired on the server while user is logged in locally, silently re-issue Bearer token once
   if (res.status === 401 && allowReauth && !path.startsWith('/api/auth/')) {
     const recovered = await trySilentReauth();
+    checkSession(generation);
     if (recovered) {
       return requestJson<T>(path, init, false);
     }
@@ -116,6 +132,7 @@ async function requestJson<T>(
 
   const contentType = (res.headers.get('content-type') || '').toLowerCase();
   const rawText = await res.text();
+  checkSession(generation);
   let data: Record<string, unknown> | null = null;
   if (rawText && !rawText.trimStart().startsWith('<')) {
     try {
@@ -154,6 +171,10 @@ async function requestJson<T>(
 
 export async function fetchAuthMe(): Promise<AuthState & { apkUpdate?: ApkUpdate }> {
   const data = await requestJson<AuthState & { ok: boolean; token?: string; apkUpdate?: ApkUpdate }>('/api/auth/me');
+  if (signedOutLocally()) {
+    return { authenticated: false, phone: null, phoneLabel: '', isDemo: false,
+      pinRequired: Boolean(data.pinRequired), apkUpdate: data.apkUpdate };
+  }
   if (data.authenticated && data.token) {
     saveSessionToken(data.token);
   }
@@ -171,6 +192,7 @@ export async function loginByPhone(
   phone: string,
   pin?: string
 ): Promise<{ auth: AuthState; snapshot: WorkspaceSnapshot }> {
+  changeSession();
   const data = await requestJson<{ token?: string; auth: AuthState; snapshot: WorkspaceSnapshot }>(
     '/api/auth/login',
     {
@@ -183,6 +205,7 @@ export async function loginByPhone(
 }
 
 export async function loginDemo(): Promise<{ auth: AuthState; snapshot: WorkspaceSnapshot }> {
+  changeSession();
   const data = await requestJson<{ token?: string; auth: AuthState; snapshot: WorkspaceSnapshot }>(
     '/api/auth/demo',
     {
@@ -195,10 +218,12 @@ export async function loginDemo(): Promise<{ auth: AuthState; snapshot: Workspac
 }
 
 export async function logoutSession(): Promise<void> {
+  changeSession();
+  const generation = sessionGeneration;
   try {
     await requestJson('/api/auth/logout', { method: 'POST', body: JSON.stringify({}) });
   } finally {
-    saveSessionToken(null);
+    if (generation === sessionGeneration) saveSessionToken(null);
   }
 }
 
@@ -209,6 +234,7 @@ export async function fetchSyncSnapshot(): Promise<WorkspaceSnapshot> {
 
 export function snapshotSyncBody(snapshot: WorkspaceSnapshot): string {
   return JSON.stringify({
+      workspacePhone: snapshot.phone,
       products: snapshot.products,
       baskets: snapshot.baskets,
       nextBasketId: snapshot.nextBasketId,
@@ -228,8 +254,14 @@ export function snapshotSyncBody(snapshot: WorkspaceSnapshot): string {
 }
 
 export async function pushSyncSnapshot(snapshot: WorkspaceSnapshot, body = snapshotSyncBody(snapshot)):
-  Promise<{ ok: boolean; syncedAt: string; basketStamp: string }> {
+  Promise<{ ok: boolean; syncedAt: string; basketStamp: string; serverStarted?: string[]; snapshot?: WorkspaceSnapshot }> {
   return requestJson('/api/sync', { method: 'POST', body });
+}
+
+export async function requestCartLink(store: string, basket: number, stamp: string, productIds: number[]) {
+  return requestJson<{ url: string; stamp: string }>('/api/cart-link', {
+    method: 'POST', body: JSON.stringify({ store, basket, stamp, productIds }),
+  });
 }
 
 export async function fetchLiveRuns(opts?: {

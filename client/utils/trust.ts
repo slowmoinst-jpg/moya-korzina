@@ -1,3 +1,4 @@
+import { linePrice } from './linePrice';
 import type { Product, PurchaseRow, StoreProductPrice, UnitType } from '../../src/types';
 import type { BasketItemView } from '../engine';
 import type { SearchResultItem, WorkspaceSnapshot } from '../types';
@@ -27,6 +28,7 @@ export interface SuggestedReplacement {
   storeCode: string;
   unitPrice: number;
   lineTotal: number;
+  packNote?: string | null;
   tier: TrustTier;
   label: string;
 }
@@ -317,7 +319,7 @@ export function estimateSingleStoreWithReplacements(
       if (!prod.active || prod.id === miss.product_id || usedIds.has(prod.id)) continue;
       if (prod.unit !== miss.unit) continue;
       const offer = ws.prices[String(prod.id)]?.[storeCode];
-      if (!offer || !offer.in_stock || offer.price <= 0) continue;
+      if (!offer || !offer.in_stock || offer.price <= 0 || !linePrice(prod, miss.qty, offer, storeCode)) continue;
       const sim = similarityScore(targetProd, prod);
       if (sim < 0.5) continue;
       candidates.push({
@@ -361,8 +363,14 @@ export function estimateSingleStoreWithReplacements(
       continue;
     }
 
+    const snap = top.row.prices[storeCode];
+    const amount = snap && linePrice(top.row.product, miss.qty, snap, storeCode);
+    if (!amount) {
+      unresolvedCount += 1;
+      continue;
+    }
     usedIds.add(top.row.product.id);
-    const lineTotal = Math.round(top.price * miss.qty * 100) / 100;
+    const lineTotal = amount.value;
     addedTotal += lineTotal;
 
     if (top.tier === 'bought') boughtCount += 1;
@@ -379,6 +387,7 @@ export function estimateSingleStoreWithReplacements(
       storeCode,
       unitPrice: top.price,
       lineTotal,
+      packNote: amount.note,
       tier: top.tier,
       label: top.label,
     });

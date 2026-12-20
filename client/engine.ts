@@ -1,3 +1,5 @@
+import { connected as connectedStore, storeKey } from './utils/checkout';
+import { linePrice } from './utils/linePrice';
 import { purchasedProducts, rankProducts } from '../src/shared/searchRank';
 import {
   chooseBestVariant,
@@ -49,6 +51,14 @@ export interface BasketItemView {
   preferredStore?: string | null;
 }
 
+/** Сервер задаёт срок для каждой цены; локальный кэш без этого срока не подтверждён. */
+export function usablePrice(ws: WorkspaceSnapshot, snap: {source: string; expires_at_ms?: number | null}): boolean {
+  if (ws.isDemo) return true;
+  if (snap.source === 'fallback') return false;
+  const expiry = snap.expires_at_ms;
+  return typeof expiry === 'number' && Number.isFinite(expiry) && Date.now() <= expiry;
+}
+
 export function computeBasketStamp(
   basketId: number | null,
   items: Array<{ product_id: number; qty: number }>,
@@ -83,7 +93,7 @@ export function getActiveBasketItems(ws: WorkspaceSnapshot, basketId: number | n
 export function buildBoardClient(
   ws: WorkspaceSnapshot,
   basketId: number | null,
-  pickedIndex: number | null
+  selection: number | string | null
 ): ClientBoard {
   const now = new Date();
   const when = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
@@ -139,10 +149,13 @@ export function buildBoardClient(
 
     for (const [code, snap] of Object.entries(storePrices)) {
       if (item.preferredStore && item.preferredStore !== code) continue;
-      prices[code] = Math.round(snap.price * item.qty * 100) / 100;
+      if (!usablePrice(ws, snap)) continue;
+      const found = linePrice(item, item.qty, snap, code);
+      if (!found) continue;
+      prices[code] = found.value;
       inStock[code] = snap.in_stock;
-      notes[code] = null;
-      adjust[code] = 0;
+      notes[code] = found.note;
+      adjust[code] = found.adjust;
     }
 
     const rPrice = receiptPriceByProduct.get(item.product_id);
@@ -176,6 +189,8 @@ export function buildBoardClient(
 
   const offersMap = new Map<number, Offer[]>();
   for (const o of ws.offers) {
+    // Older Android builds saved the toggle but left requires_activation false.
+    if (o.activated === false) continue;
     const arr = offersMap.get(o.store_id) || [];
     arr.push(o);
     offersMap.set(o.store_id, arr);
@@ -194,6 +209,7 @@ export function buildBoardClient(
     handover,
     baselineLines,
     storeQuotes: ws.storeQuotes ?? null,
+    basketStamp: ws.basketStamp ?? null,
     storePerks: ws.storePerks ?? null,
     applyBonuses,
   });
@@ -209,6 +225,7 @@ export function buildBoardClient(
     handover,
     baselineLines,
     storeQuotes: ws.storeQuotes ?? null,
+    basketStamp: ws.basketStamp ?? null,
     storePerks: ws.storePerks ?? null,
     applyBonuses,
   });
@@ -249,6 +266,7 @@ export function buildBoardClient(
 
   const { best } = chooseBestVariant(variants.length ? variants : every, null);
   const bestIndex = Math.max(0, every.indexOf(best));
+  const pickedIndex = typeof selection === 'string' ? every.findIndex(v => storeKey(v) === selection) : selection;
   const onIndex =
     pickedIndex !== null && pickedIndex >= 0 && pickedIndex < every.length
       ? pickedIndex
@@ -478,7 +496,7 @@ export function localSearchProducts(ws: WorkspaceSnapshot, query: string, limit 
   if (q.length < 2) return [];
   const tokens = q.split(/\s+/).filter(Boolean);
   const connected = Object.entries(ws.connections || {})
-    .filter(([, conn]) => Boolean(conn?.connected))
+    .filter(([, conn]) => connectedStore(conn))
     .map(([code]) => code);
   const out: SearchResultItem[] = [];
   for (const p of ws.products) {
@@ -486,9 +504,8 @@ export function localSearchProducts(ws: WorkspaceSnapshot, query: string, limit 
     const hay = normalize(`${p.title || ''} ${p.name} ${p.brand || ''}`);
     if (!tokens.every((t) => hay.includes(t)) && normalize(p.category || '') !== q) continue;
     const rawPrices = ws.prices[String(p.id)] || {};
-    const prices = connected.length > 0
-      ? Object.fromEntries(Object.entries(rawPrices).filter(([code]) => connected.includes(code)))
-      : rawPrices;
+    const prices = Object.fromEntries(Object.entries(rawPrices).filter(([code, price]) =>
+      (!connected.length || connected.includes(code)) && usablePrice(ws, price)));
     const chainsCount = Object.values(prices).filter(p => p.in_stock && p.price > 0).length;
     if (connected.length > 0 && Object.keys(rawPrices).length > 0 && chainsCount === 0) continue;
     const parts: string[] = [];
@@ -531,7 +548,7 @@ export function buildStorePartMeta(
   const kind = KIND_BY_STORE[code] || 'list';
   const byLink = kind === 'link';
   const conn = ws.connections[code];
-  const needsLogin = byLink ? false : !(conn && conn.connected);
+  const needsLogin = !byLink && !connectedStore(conn);
   const again = Boolean(conn && conn.again);
   const thumbs = breakdown.lines.slice(0, 5).map((ln) => ({
     name: ln.product_name,
@@ -564,8 +581,11 @@ export function computeSingleStoreTotals(
   for (const it of items) {
     const pMap = ws.prices[String(it.product_id)] || {};
     for (const [code, snap] of Object.entries(pMap)) {
-      if (!snap.in_stock) continue;
-      totals[code] = Math.round(((totals[code] || 0) + snap.price * it.qty) * 100) / 100;
+      if (!snap.in_stock || (it.preferredStore && it.preferredStore !== code)) continue;
+      if (!usablePrice(ws, snap)) continue;
+      const found = linePrice(it, it.qty, snap, code);
+      if (!found) continue;
+      totals[code] = Math.round(((totals[code] || 0) + found.value) * 100) / 100;
     }
   }
   return totals;

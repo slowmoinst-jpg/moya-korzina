@@ -36,6 +36,8 @@ export interface WorkspaceSnapshot {
   address: string | null;
   point: [number, number] | null;
   stores: Store[];
+  // Only the store minimum survives a quantity edit, never a quote or link.
+  basketMinimums?: Record<string, { amount: number; until: number }>;
   products: Product[];
   nextProductId: number;
   prices: Record<string, Record<string, StoreProductPrice>>;

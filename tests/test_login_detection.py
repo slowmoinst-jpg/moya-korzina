@@ -42,6 +42,11 @@ def _make_report(store: str, items: list[dict], **extra) -> dict:
 
 # ───── 1. STORE_WHY ────────────────────────────────────────────────────────
 
+def _saved_row(row, *, expected_basket_stamp=None, order_run=None):
+    """Вернуть переданную строку без записи в базу."""
+    return row
+
+
 @pytest.mark.parametrize("phrase", [
     "выберите магазин",
     "Выберите адрес доставки",
@@ -110,7 +115,7 @@ def test_to_row_sets_login_store_when_store_pattern():
                            login=reply.get("login", ""))
 
     with patch("app.cartrun.accept", side_effect=fake_accept), \
-         patch("app.cartrun.save", side_effect=lambda r: r), \
+         patch("app.cartrun.save", autospec=True, side_effect=_saved_row), \
          patch("app.cartrun.networks", return_value=["magnit"]), \
          patch("app.cartrun.get", return_value=None), \
          patch("app.repo.get_store", return_value=MagicMock(name="Магнит")):
@@ -143,7 +148,7 @@ def test_to_row_sets_login_again_when_login_pattern():
                            login=reply.get("login", ""))
 
     with patch("app.cartrun.accept", side_effect=fake_accept), \
-         patch("app.cartrun.save", side_effect=lambda r: r), \
+         patch("app.cartrun.save", autospec=True, side_effect=_saved_row), \
          patch("app.cartrun.networks", return_value=["dixy"]), \
          patch("app.cartrun.get", return_value=None), \
          patch("app.repo.get_store", return_value=MagicMock(name="Дикси")):
@@ -168,7 +173,7 @@ def test_cartrun_accept_preserves_store_login():
         "landed": [],
         "missing": [{"name": "Молоко", "why": "выберите магазин", "gone": False}],
     }
-    with patch("app.cartrun.save", side_effect=lambda r: r), \
+    with patch("app.cartrun.save", autospec=True, side_effect=_saved_row), \
          patch("app.cartrun.networks", return_value=["magnit"]), \
          patch("app.cartrun.get", return_value=None), \
          patch("app.repo.get_store", return_value=MagicMock(name="Магнит")):
@@ -199,7 +204,7 @@ def test_to_row_does_not_set_login_for_out_of_stock():
         return cartrun.Row(code=reply["store"], state=state)
 
     with patch("app.cartrun.accept", side_effect=fake_accept), \
-         patch("app.cartrun.save", side_effect=lambda r: r), \
+         patch("app.cartrun.save", autospec=True, side_effect=_saved_row), \
          patch("app.cartrun.networks", return_value=["dixy"]), \
          patch("app.cartrun.get", return_value=None), \
          patch("app.repo.get_store", return_value=MagicMock(name="Дикси")):
@@ -230,7 +235,7 @@ def test_to_row_done_when_all_landed_no_login_pattern():
         return cartrun.Row(code=reply["store"], state=state)
 
     with patch("app.cartrun.accept", side_effect=fake_accept), \
-         patch("app.cartrun.save", side_effect=lambda r: r), \
+         patch("app.cartrun.save", autospec=True, side_effect=_saved_row), \
          patch("app.cartrun.networks", return_value=["pyaterochka"]), \
          patch("app.cartrun.get", return_value=None), \
          patch("app.repo.get_store", return_value=MagicMock(name="Пятёрочка")):

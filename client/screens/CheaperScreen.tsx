@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
-  buildStoreSearchUrl,
   goods,
   plural,
   qtyLabel,
@@ -9,14 +8,14 @@ import {
 } from '../../src/shared/format';
 import type { StoreBreakdown } from '../../src/types';
 import { ChainMark, Icon, MoneyExact, MoneyWhole, ProductPic } from '../components/Icons';
-import { KorzinaBridge } from '../device';
 import { buildStorePartMeta, type StorePartMeta } from '../engine';
 import type { BoardPlace, ClientBoard, WorkspaceSnapshot } from '../types';
+import { getStoreThresholdInfo, getStoreTopupSuggestions, type TopupSuggestion } from '../utils/unifiedBasket';
 
 interface CheaperScreenProps {
   ws: WorkspaceSnapshot;
   basketId: number | null;
-  basketStamp?: string | null;
+  onCheckout: () => void;
   board: ClientBoard;
   itemsCount?: number;
   embedded?: boolean;
@@ -24,13 +23,11 @@ interface CheaperScreenProps {
   activeCollecting?: string[];
   onToggleApplyBonuses?: (next: boolean) => void;
   onPickPlace: (index: number) => void;
-  onAddTopupProduct?: (productId: number, productName: string) => void;
+  onAddTopupProduct?: (item: TopupSuggestion, storeCode: string) => void;
   onOpenBasketReplacements?: (mode: 'best' | 'single') => void;
   onBack?: () => void;
   onOpenSettings?: () => void;
   onRefreshLive?: () => void;
-  onConnectStore: (code: string) => void;
-  onNotify: (msg: string) => void;
 }
 
 function formatOrderAmount(amount: number) {
@@ -40,7 +37,7 @@ function formatOrderAmount(amount: number) {
 export const CheaperScreen: React.FC<CheaperScreenProps> = ({
   ws,
   basketId,
-  basketStamp,
+  onCheckout,
   board,
   itemsCount = 0,
   embedded = false,
@@ -53,12 +50,9 @@ export const CheaperScreen: React.FC<CheaperScreenProps> = ({
   onBack,
   onOpenSettings,
   onRefreshLive,
-  onConnectStore,
-  onNotify,
 }) => {
   const [showMore, setShowMore] = useState(false);
   const [openStoreCode, setOpenStoreCode] = useState<string | null>(null);
-  const [orderedCodes, setOrderedCodes] = useState<Record<string, boolean>>({});
   const [frozenOrderKeys, setFrozenOrderKeys] = useState<string[] | null>(null);
 
   const boardListRef = useRef<HTMLOListElement | null>(null);
@@ -66,9 +60,6 @@ export const CheaperScreen: React.FC<CheaperScreenProps> = ({
   const touchFrozenRef = useRef<boolean>(false);
   const unfreezeTimerRef = useRef<number | null>(null);
 
-  useEffect(() => {
-    setOrderedCodes({});
-  }, [basketId, basketStamp]);
 
   useEffect(() => {
     return () => {
@@ -170,52 +161,18 @@ export const CheaperScreen: React.FC<CheaperScreenProps> = ({
       ),
     [ws.basketItems, basketId]
   );
-  const historyCounts = useMemo(() => {
-    const map = new Map<number, number>();
-    for (const row of ws.history) {
-      if (row.product_id != null) {
-        map.set(row.product_id, (map.get(row.product_id) || 0) + 1);
-      }
-    }
-    return map;
-  }, [ws.history]);
-
-  const getTopupSuggestions = (storeCode: string, shortfall: number) => {
-    const candidates: Array<{ id: number; name: string; price: number; score: number }> = [];
-    for (const prod of ws.products) {
-      if (!prod.active || inBasketIds.has(prod.id)) continue;
-      const sp = ws.prices[String(prod.id)]?.[storeCode];
-      if (!sp || sp.in_stock === false || !(sp.price > 0)) continue;
-      const times = historyCounts.get(prod.id) || 0;
-      const ratio = sp.price / Math.max(shortfall, 1);
-      // Prefer habitual items whose price closes or nearly closes shortfall without huge overspend
-      const coversBonus = sp.price >= shortfall && sp.price <= shortfall * 1.65 ? 30 : 0;
-      const nearBonus = Math.max(0, 20 - Math.abs(ratio - 1) * 18);
-      const habitBonus = times > 0 ? 50 + Math.min(times, 10) * 5 : 0;
-      const overspendPenalty = sp.price > shortfall * 2.5 ? 25 : 0;
-      candidates.push({
-        id: prod.id,
-        name: prod.name,
-        price: sp.price,
-        score: habitBonus + coversBonus + nearBonus - overspendPenalty,
-      });
-    }
-    candidates.sort((a, b) => b.score - a.score || a.price - b.price);
-    return candidates.slice(0, 3);
-  };
-
   const renderMinimumOrder = (
     part: StoreBreakdown,
     showStoreName = false,
     showTopups = false
   ) => {
-    const minimum = storesByCode.get(part.store_code)?.min_order;
-    if (!part.below_min_order || !minimum) return null;
-    const shortfall = Math.round((minimum - part.subtotal) * 100) / 100;
-    if (shortfall <= 0) return null;
+    const threshold = getStoreThresholdInfo(part, storesByCode.get(part.store_code));
+    if (threshold?.type !== 'min') return null;
+    const minimum = threshold.target;
+    const shortfall = threshold.shortfall;
     const topups =
       showTopups && onAddTopupProduct
-        ? getTopupSuggestions(part.store_code, shortfall)
+        ? getStoreTopupSuggestions(part.store_code, shortfall, ws, inBasketIds)
         : [];
     return (
       <div key={part.store_code}>
@@ -227,17 +184,17 @@ export const CheaperScreen: React.FC<CheaperScreenProps> = ({
         </div>
         {topups.length > 0 && onAddTopupProduct && (
           <div className="spa-topup-wrap">
-            <span className="spa-topup-label">Чем добить до минималки:</span>
+            <span className="spa-topup-label">Что добавить к заказу</span>
             <div className="spa-topup-chips">
               {topups.map((item) => (
                 <button
                   key={item.id}
                   type="button"
                   className="spa-topup-chip"
-                  onClick={() => onAddTopupProduct(item.id, item.name)}
+                  onClick={() => onAddTopupProduct(item, part.store_code)}
                 >
                   <span className="spa-topup-name">+ {item.name}</span>
-                  <span className="spa-topup-price">{wholeText(item.price)}</span>
+                  <span className="spa-topup-price">{item.quantityLabel} · {formatOrderAmount(item.price)}</span>
                 </button>
               ))}
             </div>
@@ -254,73 +211,14 @@ export const CheaperScreen: React.FC<CheaperScreenProps> = ({
   const chosenBonusApplied = parts.reduce((acc, p) => acc + (p.breakdown.bonus_applied || 0), 0);
   const chosenBonusAvail = parts.reduce((acc, p) => acc + (p.breakdown.bonus_available || 0), 0);
 
-  const handleOrder = (part: StorePartMeta) => {
-    if (KorzinaBridge.available()) {
-      if (part.needsLogin) {
-        KorzinaBridge.login(part.code);
-        onNotify(`Открываем вход ${part.where}…`);
-        return;
-      }
-
-      if (orderedCodes[part.code]) {
-        KorzinaBridge.openStore(part.code);
-        return;
-      }
-
-      const storesMap: Record<
-        string,
-        Array<{ product_id: number; name: string; qty: number; unit: string }>
-      > = {};
-      for (const p of parts) {
-        storesMap[p.code] = p.breakdown.lines.map((ln) => ({
-          product_id: ln.product_id,
-          name: ln.product_name,
-          qty: ln.qty,
-          unit: ln.unit,
-        }));
-      }
-
-      const accepted = KorzinaBridge.ordered({
-        stamp: basketStamp || '',
-        basket: basketId,
-        stores: storesMap,
-      });
-
-      const quote = ws.storeQuotes?.[part.code];
-      const alreadyReadySingle =
-        parts.length === 1 &&
-        quote?.status === 'ready' &&
-        (!basketStamp || !quote.stamp || quote.stamp === basketStamp);
-
-      if (!accepted || alreadyReadySingle) {
-        KorzinaBridge.openStore(part.code);
-      }
-
-      setOrderedCodes((prev) => ({ ...prev, [part.code]: true }));
-      onNotify(
-        accepted
-          ? parts.length > 1
-            ? `Заказ передан: собираем долю в ${part.name} и убираем лишнее в других сетях`
-            : `Заказ передан в ${part.name}, лишнее в других сетях убираем`
-          : `Открываем ${part.name}…`
-      );
-      return;
-    }
-
-    if (part.needsLogin) {
-      onConnectStore(part.code);
-      return;
-    }
-
-    setOrderedCodes((prev) => ({ ...prev, [part.code]: true }));
-    if (navigator.clipboard?.writeText) {
-      const summary = part.breakdown.lines
-        .map((l) => `${l.product_name} — ${qtyLabel(l.qty, l.unit)}`)
-        .join('\n');
-      void navigator.clipboard.writeText(summary).catch(() => {});
-    }
-    onNotify(`Список для ${part.name} скопирован (${goods(part.count)}). Переходите к оформлению.`);
-  };
+  const checkout = chosen && parts.length > 0 && (
+    <div className="spa-cta-wrap">
+      <button type="button" className="cta" onClick={onCheckout}>
+        <span>{ws.isDemo ? 'Демо · Войти' : parts.length > 1 ? 'К магазинам' : 'К оформлению'}</span>
+        <span className="r"><MoneyWhole value={chosen.total} /></span>
+      </button>
+    </div>
+  );
 
   const bestPlace = board.places[0] ?? null;
   const firstSinglePlaceN = useMemo(() => {
@@ -398,10 +296,8 @@ export const CheaperScreen: React.FC<CheaperScreenProps> = ({
               {p.best ? (
                 hasShortfall ? (
                   <>добивка +<MoneyWhole value={p.minOrderShortfall} /></>
-                ) : board.baseline > p.total + 5 ? (
-                  <>−<MoneyWhole value={board.baseline - p.total} /></>
                 ) : (
-                  'выгоднее всех'
+                  'рекомендуем'
                 )
               ) : hasShortfall ? (
                 <>добивка +<MoneyWhole value={p.minOrderShortfall} /></>
@@ -597,8 +493,8 @@ export const CheaperScreen: React.FC<CheaperScreenProps> = ({
                               <Icon name="check" />
                               <span>
                                 {sb.address_checked
-                                  ? `Проверено в живой корзине (${sb.address_checked})`
-                                  : 'Цены, наличие и доставка из живой корзины'}
+                                  ? `Итог из корзины магазина (${sb.address_checked})`
+                                  : 'Итог из корзины магазина'}. Цены отдельных товаров могут отличаться.
                               </span>
                             </div>
                           )}
@@ -615,6 +511,12 @@ export const CheaperScreen: React.FC<CheaperScreenProps> = ({
                             </div>
                           ))}
 
+                          {sb.network_total != null ? (
+                            <div className="ln meta">
+                              <span className="n">Итог сети</span>
+                              <span className="p"><MoneyExact value={sb.network_total} /></span>
+                            </div>
+                          ) : (<>
                           <div className="ln meta">
                             <span className="n">
                               <Icon name="truck" /> Доставка
@@ -654,14 +556,21 @@ export const CheaperScreen: React.FC<CheaperScreenProps> = ({
                               <span className="p">до {rub(sb.bonus_available)}</span>
                             </div>
                           ) : null}
+                          </>)}
 
                           {sb.discount > 0 && (
+                            <>
+                            <div className="ln meta">
+                              <span className="n">К оплате</span>
+                              <span className="p"><MoneyExact value={sb.total + sb.discount} /></span>
+                            </div>
                             <div className="ln meta disc">
                               <span className="n">
-                                Кэшбэк{sb.card_name ? ` (${sb.card_name})` : ''}
+                                Ожидаемый кэшбэк{sb.card_name ? ` (${sb.card_name})` : ''}
                               </span>
                               <span className="p">{rub(-sb.discount)}</span>
                             </div>
+                            </>
                           )}
 
                         </div>
@@ -699,133 +608,12 @@ export const CheaperScreen: React.FC<CheaperScreenProps> = ({
               </section>
             )}
 
-            {embedded && chosen && parts.length > 0 && (
-              <div className="spa-cta-wrap">
-                {parts.map((part, idx) => {
-                  const done = orderedCodes[part.code];
-                  const cartLink = ws.storeQuotes?.[part.code]?.cart_link || null;
-                  const directWebCart = !KorzinaBridge.available() && !part.needsLogin && Boolean(cartLink);
-                  return (
-                    <div key={part.code} className="spa-cta-row">
-                      {directWebCart && cartLink ? (
-                        <a
-                          href={cartLink}
-                          target="_blank"
-                          rel="noreferrer"
-                          className={`cta${idx > 0 ? ' alt' : ''}`}
-                          onClick={() => setOrderedCodes((prev) => ({ ...prev, [part.code]: true }))}
-                        >
-                          <span>
-                            {done
-                              ? `✓ Открыть корзину ${part.where}`
-                              : `Открыть корзину ${part.where}`}
-                          </span>
-                          <span className="r">
-                            <MoneyWhole value={part.total} />
-                          </span>
-                        </a>
-                      ) : (
-                        <button
-                          type="button"
-                          className={`cta${idx > 0 ? ' alt' : ''}`}
-                          onClick={() => handleOrder(part)}
-                        >
-                          <span>
-                            {done
-                              ? `✓ Открыть ${part.name}`
-                              : part.needsLogin
-                                ? `Подключить ${part.whom} и заказать`
-                                : `Заказать ${part.where}`}
-                          </span>
-                          <span className="r">
-                            <MoneyWhole value={part.total} />
-                          </span>
-                        </button>
-                      )}
-                      {!directWebCart && (!KorzinaBridge.available() || Boolean(cartLink)) && !part.needsLogin && (
-                        <a
-                          href={cartLink || buildStoreSearchUrl(part.code, part.breakdown.lines)}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="spa-ext-link"
-                          title={cartLink ? `Открыть собранную корзину ${part.name}` : `Открыть сайт ${part.name}`}
-                        >
-                          <Icon name="out" />
-                        </a>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
+            {embedded && checkout}
           </>
         )}
       </div>
 
-      {!embedded && (
-        <div className="ph-foot">
-          {chosen && parts.length > 0 && (
-            <div className="spa-cta-wrap">
-              {parts.map((part, idx) => {
-                const done = orderedCodes[part.code];
-                const cartLink = ws.storeQuotes?.[part.code]?.cart_link || null;
-                const directWebCart = !KorzinaBridge.available() && !part.needsLogin && Boolean(cartLink);
-                return (
-                  <div key={part.code} className="spa-cta-row">
-                    {directWebCart && cartLink ? (
-                      <a
-                        href={cartLink}
-                        target="_blank"
-                        rel="noreferrer"
-                        className={`cta${idx > 0 ? ' alt' : ''}`}
-                        onClick={() => setOrderedCodes((prev) => ({ ...prev, [part.code]: true }))}
-                      >
-                        <span>
-                          {done
-                            ? `✓ Открыть корзину ${part.where}`
-                            : `Открыть корзину ${part.where}`}
-                        </span>
-                        <span className="r">
-                          <MoneyWhole value={part.total} />
-                        </span>
-                      </a>
-                    ) : (
-                      <button
-                        type="button"
-                        className={`cta${idx > 0 ? ' alt' : ''}`}
-                        onClick={() => handleOrder(part)}
-                      >
-                        <span>
-                          {done
-                            ? `✓ Открыть ${part.name}`
-                            : part.needsLogin
-                              ? `Подключить ${part.whom} и заказать`
-                              : `Заказать ${part.where}`}
-                        </span>
-                        <span className="r">
-                          <MoneyWhole value={part.total} />
-                        </span>
-                      </button>
-                    )}
-                    {!directWebCart && (!KorzinaBridge.available() || Boolean(cartLink)) && !part.needsLogin && (
-                      <a
-                        href={cartLink || buildStoreSearchUrl(part.code, part.breakdown.lines)}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="spa-ext-link"
-                        title={cartLink ? `Открыть собранную корзину ${part.name}` : `Открыть сайт ${part.name}`}
-                      >
-                        <Icon name="out" />
-                      </a>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          )}
-
-        </div>
-      )}
+      {!embedded && <div className="ph-foot">{checkout}</div>}
     </div>
   );
 };

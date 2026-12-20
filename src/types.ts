@@ -48,11 +48,12 @@ export interface StoreProductPrice {
   sku: string;
   raw_name: string;
   price: number;
-  unit: UnitType;
+  unit: UnitType | null;
   weight_g: number | null;
   price_per_kg: number | null;
   in_stock: boolean;
   fetched_at: string;
+  expires_at_ms?: number | null;
   source: 'live' | 'fallback';
   from_cart?: boolean;
 }
@@ -119,6 +120,10 @@ export interface StoreBreakdown {
   free_delivery_from_effective?: number;
   address_checked: string | null;
   live_verified: boolean;
+  /** Итог сети до будущего кэшбэка, когда прочитан и проверен. */
+  network_total?: number | null;
+  /** Сеть может вернуть итог, не раскрыв стоимость доставки. */
+  delivery_known?: boolean;
 }
 
 export interface Variant {
@@ -194,6 +199,7 @@ export interface StoreCartQuote {
   reason?: StoreQuoteReason | null;
   stamp: string | null;
   updated_at: string | null;
+  expires_at_ms?: number | null;
   address: string | null;
   available_count: number;
   total_count: number;
@@ -208,6 +214,10 @@ export interface StoreCartQuote {
   bonus_balance: number;
   bonus_max_use: number;
   store_total: number | null;
+  /** Сервер проверил свежесть, полноту и отсутствие лишних товаров в денежной смете. */
+  totals_usable?: boolean;
+  /** Сервер подтвердил свежий полный состав без лишних товаров. */
+  items_confirmed?: boolean;
   source?: 'network' | 'ours' | null;
   note: string | null;
   cart_link?: string | null;

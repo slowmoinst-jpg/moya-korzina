@@ -165,6 +165,7 @@ def lenta_address(monkeypatch):
     monkeypatch.setattr(config, "get", lambda key, default=None: (
         "Москва, Ходынский бульвар 4" if key == "connectors.lenta_address"
         else None if key == "connectors.lenta_store_id" else real(key, default)))
+    monkeypatch.setattr("app.geo.coords", lambda _: (55.79, 37.53))
 
 
 def _details(price, stock, name="Молоко пастеризованное 2,5%, 930мл"):
@@ -264,14 +265,8 @@ def test_lenta_zero_price_in_search_is_no_price_but_candidate_stays(monkeypatch,
     assert found[0].sku == "11993" and found[0].price is None and found[0].unit == "kg"
 
 
-def test_lenta_resolves_address_once_and_asks_by_hub_code(monkeypatch, lenta_address):
-    """Адрес разрешается в хаб доставки, а поиск и его кэш живут по коду хаба.
-
-    Проверено 16.09.2026: по адресу «Москва, Ходынский бульвар 4» resolve_store
-    называет хабом доставки ТК291 (aliasId 291), и поиск по storeId 291 отвечает
-    тем же, что по адресу. Ключ кэша поиска строится по коду: два написания одного
-    адреса и два соседа с одним хабом делят один кэш.
-    """
+def test_lenta_search_passes_coordinates_and_reads_actual_hub(monkeypatch, lenta_address):
+    """Актуальный MCP сам выбирает хаб, когда поиск получает координаты."""
     seen: list = []
 
     def call(url, store_code, tool, arguments, cache_key=None):
@@ -286,13 +281,14 @@ def test_lenta_resolves_address_once_and_asks_by_hub_code(monkeypatch, lenta_add
         return None
 
     monkeypatch.setattr(mcp_client, "call_tool", call)
-    get_connector("lenta").search("молоко", limit=3)
+    connector = get_connector("lenta")
+    connector.search("молоко", limit=3)
 
-    resolve, search = seen
-    assert resolve[0] == "storefront_resolve_store" and resolve[1] == {"address": "Москва, Ходынский бульвар 4"}
+    search, = seen
     assert search[0] == "storefront_products_search"
-    assert search[1] == {"query": "молоко", "page": 1, "storeId": 291, "channel": "lo"}
-    assert "291" in search[2] and "Ходынский" not in search[2], "кэш поиска должен строиться по коду хаба"
+    assert search[1] == {"query": "молоко", "page": 1, "latitude": 55.79, "longitude": 37.53, "channel": "lo"}
+    assert connector.resolved_store_id == 291
+    assert "55.79" in search[2] and "37.53" in search[2]
 
 
 def test_lenta_cart_link_sends_items_in_lentas_own_shape(monkeypatch):

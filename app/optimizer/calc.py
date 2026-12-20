@@ -11,7 +11,14 @@
 """
 from __future__ import annotations
 
+from decimal import Decimal, ROUND_HALF_UP
+
 from app.models import Offer, Store
+
+
+def _money(value: float) -> float:
+    """Округление до копейки: половина копейки вверх."""
+    return float(Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
 
 def store_total(subtotal: float, store: Store, offer: Offer | None) -> tuple[float, float, float]:
@@ -30,9 +37,9 @@ def store_total(subtotal: float, store: Store, offer: Offer | None) -> tuple[flo
     # скидка
     discount = offer_discount(subtotal, offer)
 
-    delivery = round(delivery, 2)
-    discount = round(discount, 2)
-    total = round(subtotal + delivery - discount, 2)
+    delivery = _money(delivery)
+    discount = _money(discount)
+    total = _money(subtotal + delivery - discount)
     return delivery, discount, total
 
 
@@ -43,7 +50,9 @@ def offer_discount(subtotal: float, offer: Offer | None) -> float:
     if subtotal < offer.min_check_rub:
         return 0.0
     # cap_left = cap_rub - cap_used (свойство Offer, не уходит ниже нуля)
-    return min(subtotal * offer.percent / 100.0, offer.cap_left)
+    amount = Decimal(str(subtotal)) * Decimal(str(offer.percent)) / Decimal("100")
+    cap = max(Decimal(0), Decimal(str(offer.cap_rub)) - Decimal(str(offer.cap_used)))
+    return float(min(amount, cap))
 
 
 def best_offer(subtotal: float, store: Store, offers: list[Offer]) -> tuple[Offer | None, float]:
@@ -66,4 +75,4 @@ def best_offer(subtotal: float, store: Store, offers: list[Offer]) -> tuple[Offe
             # детерминированный разбор ничьей: больший процент, затем меньший id
             if (offer.percent, -(offer.id or 0)) > (best.percent, -(best.id or 0)):
                 best, best_discount = offer, discount
-    return best, round(best_discount, 2)
+    return best, _money(best_discount)

@@ -69,57 +69,44 @@ def _lenta_mcp(monkeypatch, hub=203, calls=None):
     monkeypatch.setattr(mcp_client, "call_tool", call)
 
 
-def test_address_resolves_once_into_delivery_hub(db, monkeypatch):
-    """Спрашиваем кодом хаба доставки, который Лента сама назвала для адреса.
-
-    Проверено 16.09.2026: suggested.delivery.aliasId из storefront_resolve_store
-    (203 для Щербакова 4 в Екатеринбурге) витрина принимает как storeId и отвечает
-    тем же, что по адресу. Ответ resolve_store уходит в кэш под ключом с адресом —
-    поэтому «один раз»: следующий запрос по тому же адресу в сеть не ходит.
-    """
+def test_saved_point_goes_to_lenta_without_geocoding(db, monkeypatch):
+    """Лента сама подбирает актуальный хаб по выбранной точке."""
     from app.connectors.lenta import _where
 
     calls: list = []
     _lenta_mcp(monkeypatch, hub=203, calls=calls)
     location.save_address("Екатеринбург, улица Щербакова 4")
+    location.save_point(56.83, 60.61)
+    monkeypatch.setattr("app.geo.coords", lambda _: pytest.fail("сохранённую точку не геокодируем"))
 
     where = _where(location.for_store("lenta"))
 
-    assert where == {"storeId": 203, "channel": "lo"}
-    assert [c[0] for c in calls] == ["storefront_resolve_store"]
-    assert calls[0][2] == "stores:екатеринбург, улица щербакова 4", "без ключа кэша адрес разрешался бы каждый раз"
+    assert where == {"latitude": 56.83, "longitude": 60.61, "channel": "lo"}
+    assert calls == []
 
 
 def test_address_beats_store_code(monkeypatch):
-    """Есть и адрес, и код — уходит хаб, в который разрешился адрес, а не код.
-
-    Код в Location может оказаться чем угодно: до 16.09 сюда попадал id ближайшего
-    физического магазина (1278 — ТК202138), по которому витрина отвечает пустотой,
-    а чужой aliasId отвечает чужими ценами. Ошибка тихая: неверный код не падает.
-    Адрес же разрешает сама Лента, поэтому при наличии адреса верим ему.
-    """
+    """Адрес переводится в координаты; случайный код другого магазина не побеждает."""
     from app.connectors.lenta import _where
 
     _lenta_mcp(monkeypatch, hub=291)
+    monkeypatch.setattr("app.geo.coords", lambda _: (55.79, 37.53))
 
     where = _where(Location(address="Москва, Ходынский бульвар 4", store_id="1278"))
 
-    assert where == {"storeId": 291, "channel": "lo"}
+    assert where == {"latitude": 55.79, "longitude": 37.53, "channel": "lo"}
 
 
-def test_unresolved_address_is_sent_as_it_is(monkeypatch):
-    """Хаб не добыт (сервер молчит, город не обслуживается) — уходит сам адрес.
-
-    Витрина принимает и адрес и подбирает хаб сама; терять цены из-за одного
-    неотвеченного вызова незачем.
-    """
+def test_unresolved_address_is_not_sent_as_text(monkeypatch):
+    """Новая схема MCP не принимает строку адреса и не даёт подставить чужую точку."""
     from app.connectors.lenta import _where
 
     _lenta_mcp(monkeypatch, hub=None)
+    monkeypatch.setattr("app.geo.coords", lambda _: None)
 
     where = _where(Location(address="Москва, Ходынский бульвар 4"))
 
-    assert where == {"address": "Москва, Ходынский бульвар 4", "channel": "lo"}
+    assert where == {}
 
 
 def test_store_code_alone_goes_without_the_network(monkeypatch):
@@ -139,13 +126,14 @@ def test_nearest_stores_and_hub_share_one_answer(monkeypatch):
 
     calls: list = []
     _lenta_mcp(monkeypatch, hub=203, calls=calls)
+    monkeypatch.setattr("app.geo.coords", lambda _: (56.83, 60.61))
 
     hubs = nearest_stores("Екатеринбург, улица Щербакова 4")
     hub = delivery_hub("Екатеринбург, улица Щербакова 4")
 
     assert [h["aliasId"] for h in hubs] == [202138, 203]
     assert hub == 203
-    assert {c[2] for c in calls} == {"stores:екатеринбург, улица щербакова 4"}, "ключ кэша один — ответ один"
+    assert {c[2] for c in calls} == {"stores:coords:56.83,60.61"}, "ключ кэша один — ответ один"
 
 
 # ---------- магазин Магнита по адресу ----------
