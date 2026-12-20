@@ -231,87 +231,93 @@ class SamokatCrawler(Crawler):
         with sync_playwright() as pw:
             browser = pw.chromium.launch(headless=True, args=launch_args, proxy=proxy_opts)
             saved_state = shopstore.load(self.code)
-            context = browser.new_context(
-                locale="ru-RU",
-                timezone_id="Europe/Moscow",
-                user_agent=UA,
-                viewport={"width": 1366, "height": 900},
-                storage_state=saved_state if isinstance(saved_state, dict) else None,
-            )
-            page = context.new_page()
             try:
-                for cat in self.categories:
-                    cat_url = f"{SITE}/category/{cat}"
-                    say(f"самокат: обход раздела {cat}")
-                    self.pace.wait()          # через дом — не чаще его темпа, не общего
-                    try:
-                        res = page.goto(cat_url, timeout=30000, wait_until="domcontentloaded")
-                    except Exception as e:
-                        log.info("самокат: раздел %s не открылся: %s", cat, e)
-                        continue
-
-                    # Проверка капчи и блокировки. Через дом это проверка на адресе
-                    # владельца — значит пауза для всех, кто ходит через дом, а не
-                    # только для нас (app/homeexit.py, 27.09.2026).
-                    #
-                    # ЖДЁМ, ПОКА СТРАНИЦА НАРИСУЕТСЯ. Замер 18.10.2026 на бою: через
-                    # домашний выход Самокат отвечает 403 и страницей «Forbidden», а
-                    # сразу после перехода в body пусто. Прежние слова-признаки
-                    # («пройдите проверку», «servicepipe», «разверните картинку») этого
-                    # отказа не знали вовсе — обход молча листал все категории по 1,3 КБ
-                    # запрета и записывал «витрина закрыта» без причины.
-                    block = blocked_page(page)
-                    if block:
-                        if proxy_url:
-                            homeexit.note_refusal(self.code)
-                            self.route_note = (f"через дом витрина показала проверку "
-                                               f"«{block}» — пауза для всех, кто ходит через дом")
-                        raise CrawlBlocked("самокат: витрина встретила проверкой"
-                                           f" («{block}», пройдите её в кабинете приложения)")
-
-                    # Извлечение карточек
-                    cards_data = page.evaluate("""() => {
-                        const out = [];
-                        const links = document.querySelectorAll('a[href*="/product/"]');
-                        for (const a of links) {
-                            const href = a.getAttribute('href');
-                            const text = a.innerText;
-                            const img = a.querySelector('img');
-                            out.push({
-                                url: href,
-                                text: text,
-                                image: img ? (img.getAttribute('src') || img.getAttribute('data-src')) : null
-                            });
-                        }
-                        return out;
-                    }""")
-
-                    found_in_cat = 0
-                    for item in cards_data:
-                        sku = sku_from_url(item.get("url"))
-                        if not sku:
+                context = browser.new_context(
+                    locale="ru-RU",
+                    timezone_id="Europe/Moscow",
+                    user_agent=UA,
+                    viewport={"width": 1366, "height": 900},
+                    storage_state=saved_state if isinstance(saved_state, dict) else None,
+                )
+                page = context.new_page()
+                try:
+                    for cat in self.categories:
+                        cat_url = f"{SITE}/category/{cat}"
+                        say(f"самокат: обход раздела {cat}")
+                        self.pace.wait()          # через дом — не чаще его темпа, не общего
+                        try:
+                            res = page.goto(cat_url, timeout=30000, wait_until="domcontentloaded")
+                        except Exception as e:
+                            log.info("самокат: раздел %s не открылся: %s", cat, e)
                             continue
-                        parsed = parse_card_text(item.get("text"))
-                        if not parsed:
-                            continue
-                        full_url = f"{SITE}{item['url']}" if item['url'].startswith("/") else item['url']
-                        p = to_product({
-                            "sku": sku,
-                            "name": parsed["name"],
-                            "price": parsed["price"],
-                            "weight_g": parsed["weight_g"],
-                            "unit": parsed["unit"],
-                            "url": full_url,
-                            "image": item.get("image"),
-                            "category": cat,
-                            "in_stock": True,
-                        })
-                        if p:
-                            found_in_cat += 1
-                            yield p
-                    say(f"самокат: раздел {cat} дал {found_in_cat} товаров")
+
+                        # Проверка капчи и блокировки. Через дом это проверка на адресе
+                        # владельца — значит пауза для всех, кто ходит через дом, а не
+                        # только для нас (app/homeexit.py, 27.09.2026).
+                        #
+                        # ЖДЁМ, ПОКА СТРАНИЦА НАРИСУЕТСЯ. Замер 18.10.2026 на бою: через
+                        # домашний выход Самокат отвечает 403 и страницей «Forbidden», а
+                        # сразу после перехода в body пусто. Прежние слова-признаки
+                        # («пройдите проверку», «servicepipe», «разверните картинку») этого
+                        # отказа не знали вовсе — обход молча листал все категории по 1,3 КБ
+                        # запрета и записывал «витрина закрыта» без причины.
+                        block = blocked_page(page)
+                        if block:
+                            if proxy_url:
+                                homeexit.note_refusal(self.code)
+                                self.route_note = (f"через дом витрина показала проверку "
+                                                   f"«{block}» — пауза для всех, кто ходит через дом")
+                            raise CrawlBlocked("самокат: витрина встретила проверкой"
+                                               f" («{block}», пройдите её в кабинете приложения)")
+
+                        # Извлечение карточек
+                        cards_data = page.evaluate("""() => {
+                            const out = [];
+                            const links = document.querySelectorAll('a[href*="/product/"]');
+                            for (const a of links) {
+                                const href = a.getAttribute('href');
+                                const text = a.innerText;
+                                const img = a.querySelector('img');
+                                out.push({
+                                    url: href,
+                                    text: text,
+                                    image: img ? (img.getAttribute('src') || img.getAttribute('data-src')) : null
+                                });
+                            }
+                            return out;
+                        }""")
+
+                        found_in_cat = 0
+                        for item in cards_data:
+                            sku = sku_from_url(item.get("url"))
+                            if not sku:
+                                continue
+                            parsed = parse_card_text(item.get("text"))
+                            if not parsed:
+                                continue
+                            full_url = f"{SITE}{item['url']}" if item['url'].startswith("/") else item['url']
+                            p = to_product({
+                                "sku": sku,
+                                "name": parsed["name"],
+                                "price": parsed["price"],
+                                "weight_g": parsed["weight_g"],
+                                "unit": parsed["unit"],
+                                "url": full_url,
+                                "image": item.get("image"),
+                                "category": cat,
+                                "in_stock": True,
+                            })
+                            if p:
+                                found_in_cat += 1
+                                yield p
+                        say(f"самокат: раздел {cat} дал {found_in_cat} товаров")
+                finally:
+                    browser.close()
             finally:
-                browser.close()
+                try:
+                    browser.close()
+                except Exception:
+                    pass
 
     def _from_store_products(self) -> Iterator[ChainProduct]:
         """Товары Самоката из баз всех людей и из общей (чеки, прайс, закладка)."""

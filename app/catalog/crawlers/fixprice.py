@@ -157,16 +157,22 @@ class FixPriceCrawler(Crawler):
 
         with sync_playwright() as pw:
             browser = pw.chromium.launch(headless=True, args=["--no-sandbox"])
-            # Один контекст на весь обход: витрина видит одного посетителя, который
-            # листает каталог, а не сорок разных, пришедших в одну секунду.
-            context = browser.new_context(
-                locale="ru-RU", timezone_id="Europe/Moscow", user_agent=UA,
-                viewport={"width": 1366, "height": 900})
-            page = context.new_page()
             try:
-                yield from self._walk(page, progress)
+                # Один контекст на весь обход: витрина видит одного посетителя, который
+                # листает каталог, а не сорок разных, пришедших в одну секунду.
+                context = browser.new_context(
+                    locale="ru-RU", timezone_id="Europe/Moscow", user_agent=UA,
+                    viewport={"width": 1366, "height": 900})
+                page = context.new_page()
+                try:
+                    yield from self._walk(page, progress)
+                finally:
+                    browser.close()
             finally:
-                browser.close()
+                try:
+                    browser.close()
+                except Exception:
+                    pass
 
     def _walk(self, page, progress: Progress | None) -> Iterator[ChainProduct]:
         self.incomplete = False

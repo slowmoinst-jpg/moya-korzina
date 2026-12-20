@@ -585,6 +585,15 @@ def finish_run(run_id: int, status: str, *, seen: int = 0, added: int = 0, updat
         conn.commit()
 
 
+def interrupt_runs(chain: str, note: str) -> None:
+    """Закрыть оборванные обходы сети: процесс убит сторожем, finally не сработал."""
+    _ready()
+    with connect() as conn:
+        conn.execute("UPDATE crawl_runs SET finished_at=?, status='failed', note=?"
+                     " WHERE chain=? AND finished_at IS NULL", (now(), note, chain))
+        conn.commit()
+
+
 def known_pairs() -> set[tuple[str, str]]:
     """Все (сеть, артикул), что есть в базе: по ним проверяется, можно ли принять цену.
 

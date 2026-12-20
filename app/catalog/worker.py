@@ -46,6 +46,10 @@ from app import places
 from app.catalog.crawlers import make
 
 log = logging.getLogger("catalog")
+# Запоминаем настоящий run_chain: тесты подменяют worker.refresh.run_chain
+# лёгкой заглушкой и ждут вызова в том же процессе. Боевой путь всегда идёт
+# отдельным процессом (см. _crawl_isolated).
+_RUN_CHAIN_ORIGINAL = refresh.run_chain
 
 
 QUEUE_POLL_SEC = 30.0          # как часто заглядывать в очередь адресов
@@ -291,16 +295,168 @@ def _prepare(code: str) -> tuple[str, object] | None:
         return None
     where = ", ".join(str(p) for p in spots) or "запасная точка из config.yaml"
     log.info("%s: обход начат, точки: %s", code, where)
+    try:
+        crawler._points_codes = [str(getattr(p, "code", p)) for p in spots]
+    except AttributeError:
+        pass
     return code, crawler
 
 
 def _crawl_prepared(code: str, crawler, budget: float) -> dict:
-    """Обойти уже подготовленную сеть. Тут нет импортов — только сеть и база."""
+    """Обойти уже подготовленную сеть. Тут нет импортов — только сеть и база.
+
+    Сам обход идёт в отдельном процессе: зависший вызов Playwright можно убить
+    вместе со всей группой процессов (Node и Chromium), а не ждать его вечно.
+    """
     # Пошаговая отметка: если процесс убьют посреди ночи, `finally` не сработает,
     # и без неё не узнать, на какой сети оборвалось (разбор 20.10.2026).
     store.mark_sweep_step(code)
-    return refresh.run_chain(crawler, budget_min=budget,
-                             progress=lambda m, c=code: log.info("%s: %s", c, m))
+    if refresh.run_chain is not _RUN_CHAIN_ORIGINAL:
+        # Подмена в тестах: проверяем проводку worker без запуска дочернего Python.
+        return refresh.run_chain(crawler, budget_min=budget,
+                                 progress=lambda m, c=code: log.info("%s: %s", c, m))
+    return _crawl_isolated(code, getattr(crawler, "_points_codes", []), budget)
+
+
+def chain_stall_min() -> float:
+    """Сколько минут тишины в обходе считать зависанием (catalog.chain_stall_min)."""
+    try:
+        value = float(config.get("catalog.chain_stall_min") or 15.0)
+    except (TypeError, ValueError):
+        return 15.0
+    return value if value > 0 else 15.0
+
+
+def _kill_process_tree(proc: subprocess.Popen) -> None:
+    """Убить дочерний обход со всеми потомками (Playwright Node и Chromium)."""
+    if proc.poll() is not None:
+        return
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+        else:
+            import signal
+            os.killpg(proc.pid, signal.SIGKILL)
+    except Exception:  # noqa: BLE001 — добить хотя бы сам процесс
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+def _interrupt_runs(chain: str, note: str) -> None:
+    try:
+        store.interrupt_runs(chain, note)
+    except Exception:  # noqa: BLE001 — отметка не должна прятать причину
+        log.warning("%s: не удалось закрыть прерванный обход в базе", chain, exc_info=True)
+
+
+def _crawl_isolated(code: str, points, budget: float | None) -> dict:
+    """Обход сети отдельным процессом с жёстким сторожем по тишине и времени.
+
+    Зависший Chromium живёт в своей сессии процессов. Нет строк прогресса
+    дольше catalog.chain_stall_min минут или превышен бюджет — убиваем группу
+    целиком; следующая ночь продолжит сеть с сохранённого места.
+    """
+    from app import users
+
+    command = [
+        sys.executable, "-u", "-m", "app.catalog.chain_process",
+        "--chain", code,
+        "--points", json.dumps([str(p) for p in (points or [])]),
+        "--budget-min", str(float(budget or 0)),
+        "--catalog-db", os.path.abspath(store.path()),
+        "--users-dir", os.path.abspath(users.USERS_DIR),
+        "--root", os.path.abspath(config.ROOT),
+        "--config", os.path.abspath(config.CONFIG_PATH),
+    ]
+    # Прогресс дочернего процесса виден в журнале, а его отсутствие — признак
+    # зависания. Замок каталога остаётся у родителя: дочерний его не открывает.
+    kwargs: dict = {}
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        kwargs["start_new_session"] = True
+    proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, encoding="utf-8", errors="replace", **kwargs)
+    started = last_activity = time.monotonic()
+    result: dict | None = None
+
+    def read_stdout() -> None:
+        nonlocal result, last_activity
+        try:
+            for line in proc.stdout:  # type: ignore[union-attr]
+                last_activity = time.monotonic()
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    payload = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(payload, dict) and isinstance(payload.get("result"), dict):
+                    result = payload["result"]
+        except Exception:  # noqa: BLE001 — труба закрылась вместе с процессом
+            pass
+
+    def read_stderr() -> None:
+        """Строки журнала дочернего обхода: и в наш журнал, и признак жизни."""
+        nonlocal last_activity
+        try:
+            for line in proc.stderr:  # type: ignore[union-attr]
+                last_activity = time.monotonic()
+                try:
+                    sys.stderr.write(line)
+                    sys.stderr.flush()
+                except Exception:  # noqa: BLE001
+                    pass
+        except Exception:  # noqa: BLE001
+            pass
+
+    reader = threading.Thread(target=read_stdout, name=f"crawl-{code}-out", daemon=True)
+    log_reader = threading.Thread(target=read_stderr, name=f"crawl-{code}-err", daemon=True)
+    reader.start()
+    log_reader.start()
+    stall = chain_stall_min() * 60.0
+    hard = (float(budget) * 60.0 + 120.0) if budget else None
+    reason = ""
+    while proc.poll() is None:
+        time.sleep(0.25)
+        now = time.monotonic()
+        if stall and now - last_activity >= stall:
+            reason = f"нет хода {chain_stall_min():.0f} мин"
+            break
+        if hard is not None and now - started >= hard:
+            reason = f"превышен потолок {float(budget):.0f} мин"
+            break
+    if reason:
+        log.error("%s: обход завис (%s) — убиваю процесс с браузером", code, reason)
+        _kill_process_tree(proc)
+        try:
+            proc.wait(timeout=15)
+        except Exception:  # noqa: BLE001
+            pass
+        reader.join(timeout=2)
+        log_reader.join(timeout=2)
+        note = (f"обход прерван: {reason}; процесс с браузером остановлен — "
+                "следующей ночью сеть продолжит с этого места")
+        _interrupt_runs(code, note)
+        return {"chain": code, "status": "failed", "seen": 0, "added": 0,
+                "updated": 0, "gone": 0, "note": note}
+    reader.join(timeout=5)
+    log_reader.join(timeout=5)
+    try:
+        status = proc.wait(timeout=5)
+    except Exception:  # noqa: BLE001
+        status = -1
+    if status != 0 or not isinstance(result, dict):
+        note = f"дочерний обход завершился с кодом {status}"
+        _interrupt_runs(code, note)
+        log.error("%s: %s", code, note)
+        return {"chain": code, "status": "failed", "seen": 0, "added": 0,
+                "updated": 0, "gone": 0, "note": note}
+    return result
 
 
 def _lane(group: list[tuple[str, object]], budget: float, results: list[dict],

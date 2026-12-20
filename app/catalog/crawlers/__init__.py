@@ -389,11 +389,16 @@ def make(code: str, points: list | None = None) -> Crawler:
     надо каждую. Ленте — одну: перечень товаров она отдаёт общий на страну в
     sitemap, а от хаба зависят только карточки, и второй хаб удвоил бы запросы, не
     добавив каталогу ни строки.
+
+    Принимаем и точки с атрибутом code, и просто строки кодов (так зовёт
+    дочерний процесс обхода app/catalog/chain_process.py).
     """
     cls = registry().get(code)
     if not cls:
         raise KeyError(f"для сети «{code}» сборщика нет")
-    codes = [p.code for p in (points or [])]
+    codes = [str(p) if isinstance(p, str) else str(getattr(p, "code", "")).strip()
+             for p in (points or [])]
+    codes = [c for c in codes if c]
     if not codes:
         return cls()
     if code in ("magnit", "metro", "pyaterochka", "samokat"):
