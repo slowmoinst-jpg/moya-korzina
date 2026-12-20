@@ -835,7 +835,7 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
             type="button"
             className={`ub-variant-trigger${pickerOpen ? ' is-open' : ''}`}
             aria-expanded={pickerOpen}
-            aria-label={`Выбрать вариант заказа: ${selectedOption.title}`}
+            aria-label={`Выбрать вариант заказа: ${selectedOption.shortBarTitle}`}
             onClick={() => {
               setSearchOpen(false);
               setReceiptOpen(false);

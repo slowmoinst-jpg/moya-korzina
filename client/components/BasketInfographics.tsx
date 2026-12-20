@@ -90,6 +90,7 @@ export const VariantPickerDropdown: React.FC<VariantPickerDropdownProps> = ({
       <button
         key={opt.key}
         type="button"
+        aria-pressed={opt.isSelected}
         className={`ub-vrow${opt.isSelected ? ' is-selected' : ''}${recommend ? ' is-best' : ''}${opt.minOrderShortfall > 0 ? ' is-below-min' : ''}`}
         onClick={() => {
           onSelect(opt.index);
@@ -119,7 +120,7 @@ export const VariantPickerDropdown: React.FC<VariantPickerDropdownProps> = ({
                 className={`ub-vrow-diff num${
                   recommend
                     ? ' is-best-lbl'
-                    : opt.minOrderShortfall > 0
+                    : opt.minOrderShortfall > 0 || opt.lack > 0
                       ? ' is-warn'
                       : opt.diffFromBest < 0
                         ? ' is-ok'

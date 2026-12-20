@@ -4007,13 +4007,33 @@ a.cta {
     gap: 6px;
   }
   .ub-variant-trigger {
-    padding: 0 8px 0 8px;
-    gap: 6px;
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto auto;
+    grid-template-areas:
+      "marks title price arrow"
+      "marks meta  meta  arrow";
+    padding: 0 8px;
+    gap: 2px 6px;
+    align-content: center;
+  }
+  .ub-variant-trigger .ub-mark-stack {
+    grid-area: marks;
+  }
+  .ub-vt-mid {
+    display: contents;
+  }
+  .ub-vt-title {
+    grid-area: title;
+  }
+  .ub-vt-meta {
+    grid-area: meta;
   }
   .ub-vt-price {
+    grid-area: price;
     font-size: 13px;
   }
   .ub-vt-chev {
+    grid-area: arrow;
     width: 20px;
     height: 20px;
     border-radius: 6px;
@@ -4037,6 +4057,18 @@ a.cta {
     width: 28px;
     height: 30px;
     border-radius: 8px;
+  }
+}
+
+@media (max-width: 355px) {
+  .ub-variant-trigger {
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    grid-template-areas:
+      "title price arrow"
+      "meta  meta  arrow";
+  }
+  .ub-variant-trigger .ub-mark-stack {
+    display: none;
   }
 }
 
@@ -5143,9 +5175,10 @@ a.cta {
 }
 
 .ub-vrow-top {
-  display: flex;
+  width: 100%;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
-  justify-content: space-between;
   gap: 8px;
 }
 
@@ -5154,7 +5187,6 @@ a.cta {
   align-items: center;
   gap: 8px;
   min-width: 0;
-  flex: 1;
 }
 
 .ub-vrow-name-wrap {
@@ -5169,12 +5201,12 @@ a.cta {
   font-weight: 800;
   line-height: 1.2;
   color: var(--ink);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
 }
 
 .ub-vrow-why {
+  overflow-wrap: anywhere;
   font-size: 11px;
   font-weight: 600;
   line-height: 1.25;
@@ -5255,6 +5287,7 @@ a.cta {
 }
 
 .ub-vrow-kpis {
+  width: 100%;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
