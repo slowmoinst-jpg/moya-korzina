@@ -67,6 +67,25 @@ def test_cart_write_after_many_cart_reads_reaches_android_once(cart_page):
     assert json.loads(cart_page.evaluate(script("CALLS_JS")))["calls"] == []
 
 
+def test_cart_watch_keeps_write_when_reads_fill_the_buffer(cart_page):
+    page = cart_page.context.browser.new_page()
+    try:
+        page.evaluate("() => { window.fetch = async () => ({status: 200, clone: () => ({text: async () => '{}'})}); }")
+        page.evaluate(script("WATCH_JS").replace("%s", '["shop.test"],[]'))
+        page.evaluate("""async () => {
+            const url = 'https://shop.test/webgate/v1/carts/lite';
+            for (let i = 0; i < 60; i++) await fetch(url);
+            await fetch(url, {method: 'PUT'});
+            for (let i = 0; i < 60; i++) await fetch(url);
+        }""")
+        assert page.evaluate("window.__kzCalls.length") == 40
+        events = json.loads(page.evaluate(script("CALLS_JS")))["calls"]
+        assert len(events) == 40
+        assert events.count("PUT /webgate/v1/carts/lite 200") == 1
+    finally:
+        page.close()
+
+
 def test_magnit_login_form_is_detected_without_dialog_or_touching_the_input(cart_page):
     cart_page.set_content('''
         <div>Скидка 35% на первый заказ От 1000₽ по промокоду БЕРИ35</div>

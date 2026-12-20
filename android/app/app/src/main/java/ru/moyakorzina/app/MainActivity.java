@@ -465,7 +465,11 @@ public class MainActivity extends Activity {
       + "  for(var kk in x){if(Object.prototype.hasOwnProperty.call(x,kk)&&x[kk]&&typeof x[kk]==='object')walk(x[kk],d+1);}"
       + " })(o,0);if(n>0)window.__kzCart={at:Date.now(),path:path,items:items,prices:prices,n:n};}catch(e){}}"
       + "function note(m,u,code,t){try{if(!own(u))return;var path=tpl(new URL(u,location.href).pathname);"
-      + " if(!CARTISH.test(path))return;if(window.__kzCalls.length<40)window.__kzCalls.push(m+' '+path+' '+code);"
+      + " if(!CARTISH.test(path))return;var calls=window.__kzCalls;"
+      // При частом опросе корзины сохраняем ответ на изменение вместо одного из чтений.
+      + " if(calls.length===40&&m!=='GET'&&m!=='HEAD'){"
+      + "  var i=calls.findIndex(function(s){return /^(GET|HEAD) /.test(s);});if(i>=0)calls.splice(i,1);}"
+      + " if(calls.length<40)calls.push(m+' '+path+' '+code);"
       + " if(t){keep(path,t);if(code>=200&&code<300&&(window.__kzFull||[]).indexOf(path)>=0)whole(path,t);}}catch(e){}}"
       // Последний удачный запрос ЗАПИСИ в корзину — целиком, но только в памяти страницы
       // (window.__kzLast): по нему сборка повторит запрос сети для остальных позиций.
