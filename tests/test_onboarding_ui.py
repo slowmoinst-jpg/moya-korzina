@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import subprocess
@@ -135,6 +136,28 @@ def test_store_bonuses_do_not_create_a_session(browser, spa_server):
         dialog = page.get_by_role("dialog")
         assert dialog.get_by_label("Бонусы сети, ₽").input_value() == "100"
         assert dialog.get_by_text("Аккаунт подключён", exact=False).count() == 0
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize("demo", [False, True])
+def test_prices_shortcut_matches_available_stores(browser, spa_server, demo):
+    context, page = page_at(browser, spa_server)
+    try:
+        page.route("**/*", block_external)
+        enter_settings(page, spa_server, demo=demo)
+        summary = page.get_by_role("progressbar", name="Подключённые магазины").locator("..")
+        total = re.search(r"из\s+(\d+)", summary.inner_text())
+        assert total and int(total[1]) > 0
+        count = total[1]
+        shortcut = page.get_by_role("button", name="Таблица цен и условия сетей")
+        caption = shortcut.inner_text()
+        for shown in re.findall(r"(\d+)\s+(?:магазин|сет)", caption):
+            assert shown == count, caption
+        shortcut.click()
+        page.get_by_role("tab", name=f"Условия сетей ({count})", exact=True).click()
+        page.get_by_text("Доставка:", exact=False).first.wait_for()
+        assert page.get_by_text("Впрок", exact=True).count() == 0
     finally:
         context.close()
 

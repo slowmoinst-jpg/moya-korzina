@@ -620,7 +620,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               <Icon name="list" />
               <div className="who">
                 <div className="nm">Таблица цен и условия сетей</div>
-                <div className="sub">Сравнение цен по всем 11 магазинам и пороги доставки</div>
+                <div className="sub">Сравните цены и стоимость доставки</div>
               </div>
               <Icon name="next" />
             </button>
