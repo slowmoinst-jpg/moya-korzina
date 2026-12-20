@@ -743,7 +743,7 @@ public class MainActivity extends Activity {
 
     /** Забрать записанные сторожем запросы к корзине и начать запись заново. */
     private static final String CALLS_JS =
-        "(function(){var c=(window.__kzCalls||[]).slice(0,10);window.__kzCalls=[];return JSON.stringify({calls:c});})()";
+        "(function(){var c=(window.__kzCalls||[]).slice(0,40);window.__kzCalls=[];return JSON.stringify({calls:c});})()";
 
     /**
      * Кнопка «−» на карточке своего товара (приложение 1.19): ею снимаем положенное самим
@@ -2731,6 +2731,9 @@ public class MainActivity extends Activity {
         prefetchedPlanAt.clear();
         prefetchInFlight.clear();
         prefetchWaiters.clear();
+        // Ответы прежнего профиля отбрасываются и снять ожидание в sendEnd уже не смогут.
+        endingManual.clear();
+        storeActionPage = -1;
         for (Slot s : slots.values()) {
             if (s.soon != null) handler.removeCallbacks(s.soon);
             if (s.keepAlive != null) handler.removeCallbacks(s.keepAlive);
