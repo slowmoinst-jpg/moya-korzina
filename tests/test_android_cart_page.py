@@ -60,6 +60,43 @@ def seen(page, names, html):
     return result
 
 
+@pytest.mark.parametrize("html, expected", [
+    ("<header><button>Войти</button></header>", "out"),
+    ("<main><button>Войти</button></main>", "out"),
+    ("<main>Мои заказы<button>Войти</button></main>", "out"),
+    ("<main>Каталог<button aria-label='Войти'></button></main>", "out"),
+    ("<div>Авторизация X5ID</div><input type=tel>", "form"),
+    ("<div>Подтвердите вход</div><input autocomplete=one-time-code>", "form"),
+    ("<div>Подтвердите, что вы не робот</div>", "check"),
+    ("<header>Мой профиль</header><button>Выйти</button>", "in"),
+    ("<header>Мой профиль</header><label>Телефон получателя<input type=tel></label>", "in"),
+    ("<header>Мой профиль</header><input placeholder='Промокод'>", "in"),
+    ("<main>Корзина<input placeholder='Промокод'></main>", "in"),
+    ("<main>Доставка<label>Телефон получателя<input type=tel></label></main>", "in"),
+    ("<main>Оформление заказа<input type=tel placeholder='Номер телефона'></main>", "in"),
+    ("<main>Введите номер телефона<input type=tel></main>", "form"),
+    ("<main>Мой профиль<input type=password autocomplete=current-password></main>", "form"),
+    ("<header>Мой профиль</header><button hidden>Войти</button>", "in"),
+    ("<header>Мой профиль</header><div>Авторизация X5 ID</div><input type=tel>", "form"),
+])
+def test_pyat_login_uses_the_visible_shop_page_before_old_account_data(cart_page, html, expected):
+    # Воспроизводим тот же скрипт, который приложение передаёт WebView.
+    source = MAIN.read_text(encoding="utf-8").split("private static String loginStateJs(", 1)[1]
+    expression = source.split("return ", 1)[1].split("JSONObject.quote(chain)", 1)[0]
+    js = "".join(json.loads(m) for m in re.findall(r'"(?:[^"\\]|\\.)*"', expression))
+    js += '"pyaterochka")'
+    cart_page.set_content(html)
+    for saved in [
+        {"server_token": "old"},
+        {"LoyaltyStore.loyaltyData": '{"cardNo":"old"}'},
+        {"cart-store": '{"order":{"user":{"card":"old"}}}'},
+    ]:
+        result = cart_page.evaluate(
+            "saved => {const localStorage = {getItem: k => saved[k] || null}; return " + js + "}", saved,
+        )
+        assert result == expected
+
+
 def test_cart_write_after_many_cart_reads_reaches_android_once(cart_page):
     events = ["GET /webgate/v1/carts/lite 200"] * 11 + ["PUT /webgate/v1/carts/lite 204"]
     cart_page.evaluate("events => { window.__kzCalls = events; }", events)
@@ -219,6 +256,8 @@ def magnit_login_stop_harness() -> str:
     source = MAIN.read_text(encoding="utf-8")
     stop = method(source, "private void pauseForMagnitLogin(")
     pause = method(source, "private void pauseForStoreAction(")
+    run_size = method(source, "private static int runSize(")
+    run_at = method(source, "private static int runAt(")
     metro_state = method(source, "private static String withMetroCartLogin(")
     metro_pause = method(source, "private boolean pauseIfMetroLogin(")
     check = method(source, "private void checkMagnitLoginForm(")
@@ -243,7 +282,7 @@ public class MainActivity {{
     void evaluateJavascript(String js, Consumer<String> done) {{ checks++; done.accept(result); }} }}
   static class Button {{ String text="Стоп"; void setText(String text) {{ this.text=text; }} }}
   static class CartRun {{ Object slot; String code="magnit", cartFrom; int chain; boolean stopped;
-    String how="tap"; int put=1;
+    String how="tap"; int put=1, manualSize, at;
     View view=new View(); JSONArray items=new JSONArray(), lines=new JSONArray(); }}
   CartRun cartRun; int currentChain=0, sent, fallback, storeActionPage=-1, checkoutPage=3; boolean buttons;
   String share="", message="", accessible="", event=""; Sign sign;
@@ -258,6 +297,8 @@ public class MainActivity {{
   void sendEnd(CartRun r, String state, String note) {{ sent++; event=r.code+":"+state; }}
   {stop}
   {pause}
+  {run_size}
+  {run_at}
   {check}
   {metro_state}
   {metro_pause}
@@ -278,6 +319,13 @@ public class MainActivity {{
     ok(a.endingManual.get("magnit")==r && confirmedBeforePause(r).length()==2);
     ok(confirmedBeforePause(r).optString(0,"").equals("Молоко"));
     ok(r.view.checks==1 && a.fallback==0);
+    // Магазин принял 2 позиции, одна осталась для поиска, ещё две пропущены.
+    MainActivity b=new MainActivity(); CartRun tail=new CartRun(); tail.manualSize=5; b.cartRun=tail;
+    tail.lines.values.add(new JSONObject(false));
+    tail.items.values.add(new JSONObject(true)); tail.items.values.add(new JSONObject(true));
+    ok(runSize(tail)==5 && runAt(tail)==2);
+    b.pauseForStoreAction(tail,"login","Войдите","Проверьте корзину");
+    ok("2/5".equals(b.share) && b.accessible.contains("Подтверждено 2 из 5"));
     // Чужая сеть и фоновое окно не затрагиваются, обработка идёт прежним путём.
     CartRun other=new CartRun(); other.code="lenta"; a.cartRun=other;
     a.checkMagnitLoginForm(other, () -> a.fallback++);

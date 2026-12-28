@@ -1305,6 +1305,8 @@ public class MainActivity extends Activity {
     private long touchedAt = 0;
     /** Когда человек вернулся в приложение или из окна сети (часы телефона): памяти корзины старше веры нет. */
     private long homeSince = 0;
+    /** После обычного «Открыть магазин» пользователь тоже мог сменить аккаунт на сайте. */
+    private long pyatStoreVisit = 0;
     /** Запуск или возвращение: касаний ещё не было, а корзину Пятёрочки пора прочитать заранее (peek). */
     private long peekLive = 0;
     private boolean peekByTouch = false;
@@ -1342,6 +1344,8 @@ public class MainActivity extends Activity {
     private boolean loginPageFailed;
     private String failedShopNavigation;
     private boolean loginSaved = false;
+    private boolean loginSaving;
+    private int loginAttempt;
     /** Сколько раз «Войти» на сайте сети нажато за человека в этот вход (не больше LOGIN_TAPS). */
     private int loginTaps = 0;
     private final Runnable loginWatch = this::checkLogin;
@@ -1930,7 +1934,15 @@ public class MainActivity extends Activity {
         saveLoginBtn = new Button(this);
         saveLoginBtn.setText("Вход");
         saveLoginBtn.setTextSize(12f);
-        saveLoginBtn.setOnClickListener(v -> saveLogin());
+        saveLoginBtn.setOnClickListener(v -> {
+            if (currentChain >= 0 && "pyaterochka".equals(CHAINS[currentChain][1])) {
+                // Сохранять гостевые куки или форму X5 ID как вход в магазин нельзя.
+                // Проверяем открытую страницу, не сбрасывая уже введённые данные.
+                watchLoginHere(chainLinesOverride != null);
+            } else {
+                saveLogin();
+            }
+        });
         row.addView(saveLoginBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         toolsBtn = new Button(this);
@@ -2360,6 +2372,10 @@ public class MainActivity extends Activity {
             }
         }
         openChain(idx, null, startUrl);
+        watchLoginHere(fromBasket);
+    }
+
+    private void watchLoginHere(boolean fromBasket) {
         loginMode = true;
         loginFromBasket = fromBasket;
         showLoginPanel(true);
@@ -2421,6 +2437,7 @@ public class MainActivity extends Activity {
             homeSince = System.currentTimeMillis();
             for (Slot s : slots.values()) s.peekStartedAt = 0;
             String code = CHAINS[currentChain][1];
+            if ("pyaterochka".equals(code)) pyatStoreVisit = homeSince;
             JSONObject done = doneOf(code);
             if (done != null && done.optBoolean("needsAddress")) memory().edit().remove("done." + code).apply();
             // Человек только что был в окне Пятёрочки (вошёл/выбрал адрес): кука защиты свежая —
@@ -2480,6 +2497,9 @@ public class MainActivity extends Activity {
         loginBlocked = false;
         loginPageFailed = false;
         loginSaved = false;
+        loginSaving = false;
+        loginAttempt++;
+        if (loginDoneBtn != null) loginDoneBtn.setEnabled(true);
         loginTaps = 0;
         if (loginDoneBtn != null) showLoginPanel(false);
     }
@@ -2568,6 +2588,8 @@ public class MainActivity extends Activity {
         String orderStamp = "";
         JSONObject rules = new JSONObject();
         JSONArray lines = new JSONArray();
+        int manualSize;           // исходный список до перехода от запросов к поиску
+        JSONArray unplanned;     // позиции, для которых магазин не дал карточку и нет поиска
         JSONArray later = new JSONArray(); // фоновая сборка: строки поиска — после первого отчёта
         boolean tail = false;              // идёт поиск незнакомых после первого отчёта
         double ourTotal = 0;
@@ -2896,17 +2918,26 @@ public class MainActivity extends Activity {
     private void status(CartRun r, String text, boolean bad) {
         r.now = text;
         if (r.slot == null) {
-            int total = r.lines.length();
+            int total = runSize(r);
             JSONObject line = r.lines.optJSONObject(r.at);
             String item = line == null ? "" : line.optString("name", "");
             boolean named = text.startsWith(r.name + ": ");
             String why = named ? text.substring(r.name.length() + 2) : text;
             // Нажатие на последний товар ещё не подтверждает, что он в корзине.
-            boolean checking = !bad && total > 0 && r.at >= total;
-            say(bad ? Sign.FAIL : Sign.GOING, !checking && total > 0 ? Math.min(r.at, total) + "/" + total : "",
+            boolean checking = !bad && total > 0 && r.at >= r.lines.length();
+            say(bad ? Sign.FAIL : Sign.GOING, !checking && total > 0 ? runAt(r) + "/" + total : "",
                 bad ? why : checking ? "Проверяю корзину магазина…" : item, named ? text : r.name + ": " + text);
         }
         beat(r, false);
+    }
+
+    // После запросов r.lines может содержать только остаток для поиска по сайту.
+    private static int runSize(CartRun r) {
+        return r.slot == null && r.manualSize > 0 ? r.manualSize : r.lines.length();
+    }
+
+    private static int runAt(CartRun r) {
+        return Math.min(runSize(r), r.slot == null ? Math.max(r.at, r.items.length()) : r.at);
     }
 
     /**
@@ -2920,8 +2951,8 @@ public class MainActivity extends Activity {
         r.beatAt = t;
         JSONObject body = new JSONObject();
         try {
-            body.put("store", r.code).put("planned", r.lines.length())
-                .put("at", Math.min(r.at, r.lines.length())).put("now", r.now);
+            body.put("store", r.code).put("planned", runSize(r))
+                .put("at", runAt(r)).put("now", r.now);
             if (r.basket >= 0) body.put("basket", r.basket);
             if (r.orderAt > 0 && !r.orderStamp.isEmpty()) body.put("basket_stamp", r.orderStamp);
             attachOrderRun(body, r, false);
@@ -3148,16 +3179,15 @@ public class MainActivity extends Activity {
         setChainButtons(false);
         cartBtn.setEnabled(true);
         cartBtn.setText("Стоп");
-        // Человек сам собирает в этой сети — значит, вошёл в неё: фоновая сборка пойдёт сюда тоже.
-        memory().edit().putBoolean("in." + r.code, true).apply();
+        if (!"pyaterochka".equals(r.code)) memory().edit().putBoolean("in." + r.code, true).apply();
         say(Sign.GOING, "", r.name, "Беру у сервера, что положить в " + r.name);
-        Runnable manual = () -> withPyatAddress(r, () -> {
+        Runnable start = () -> withPyatAddress(r, () -> {
             if (r.lines.length() == 0) {
                 offerThisCard(r, r.rules.optString("_note", ""));
                 return;
             }
             loadLedger(r);
-            say(Sign.GOING, "0/" + r.lines.length(), r.name, r.name + ": позиций " + r.lines.length() + ", начинаю");
+            say(Sign.GOING, "0/" + runSize(r), r.name, r.name + ": позиций " + runSize(r) + ", начинаю");
             beat(r, true);
             if ("pyaterochka".equals(r.code) && r.rules.optBoolean("api", false) && cartApiOrigin(r.code) != null) {
                 cartApi(r);
@@ -3165,14 +3195,83 @@ public class MainActivity extends Activity {
             }
             nextLine(r);
         });
+        Runnable manual = () -> {
+            if (r.lines.length() == 0 && runSize(r) > 0) {
+                // Пробная карточка не заменяет ни один товар из списка.
+                finishRun(r, new JSONObject(), "Не удалось подобрать карточки товаров. Найдите товары в магазине по названию.");
+                return;
+            }
+            start.run();
+        };
         if (r.orderAt > 0) beginOrderAfterProgress(r, manual);
         else askPlan(r, manual);
     }
 
-    /** Обычная кнопка в магазине кладёт товары касаниями и не получает адрес из ответа API. */
+    private static boolean pyatShopPage(String url) {
+        String host = hostOf(url);
+        return "5ka.ru".equals(host) || host.endsWith(".5ka.ru");
+    }
+
+    private void requirePyatLogin(CartRun r) {
+        requirePyatLogin(r, false);
+    }
+
+    private void requirePyatLogin(CartRun r, boolean checkCart) {
+        // Пока человек не вошёл заново, фоновая сборка не должна верить старым кукам.
+        memory().edit().putBoolean("in." + r.code, false).apply();
+        String note = checkCart
+                ? "Войдите в «Пятёрочку» и проверьте корзину. Часть товаров уже могла добавиться."
+                : "Войдите в «Пятёрочку», проверьте адрес и нажмите «Собрать» ещё раз.";
+        String prompt = checkCart ? "Войдите и проверьте корзину" : "Нужен вход в «Пятёрочку»";
+        if (r.slot == null) pauseForStoreAction(r, "login", prompt, note);
+        else endBackground(r, "login", note);
+    }
+
+    /** Запрос входа важнее сохранённого адреса и старой карты лояльности. */
     private void withPyatAddress(CartRun r, Runnable proceed) {
+        if (!"pyaterochka".equals(r.code)) {
+            proceed.run();
+            return;
+        }
+        String url = r.view.getUrl();
+        if (!pyatShopPage(url) && isHostOf(r.chain, url)) {
+            requirePyatLogin(r); // переход на X5 ID
+            return;
+        }
+        r.view.evaluateJavascript(loginStateJs(r.code), value -> {
+            if (!alive(r)) return;
+            if (superseded(r)) { supersede(r); return; }
+            String page = r.view.getUrl();
+            if (!pyatShopPage(page) && isHostOf(r.chain, page)) {
+                requirePyatLogin(r);
+                return;
+            }
+            String state = unquote(value);
+            if ("out".equals(state) || "form".equals(state)) {
+                requirePyatLogin(r);
+                return;
+            }
+            if ("check".equals(state)) {
+                String note = "Пройдите проверку на сайте «Пятёрочки» и нажмите «Собрать» ещё раз.";
+                if (r.slot == null) pauseForStoreAction(r, "refused", "Магазин просит пройти проверку", note);
+                else endBackground(r, "refused", note);
+                return;
+            }
+            if (r.slot == null) {
+                long wait = memory().getLong("storeRetryUntil." + r.code, 0) - System.currentTimeMillis();
+                if (wait > 0) {
+                    pauseForStoreAction(r, "refused", "Повторите через " + ((wait + 999) / 1000) + " с",
+                            "«Пятёрочка» попросила подождать перед повторной сборкой.");
+                    return;
+                }
+            }
+            checkPyatAddress(r, proceed);
+        });
+    }
+
+    private void checkPyatAddress(CartRun r, Runnable proceed) {
         JSONObject place = r.rules.optJSONObject("place");
-        if (!"pyaterochka".equals(r.code) || place == null) {
+        if (place == null) {
             proceed.run();
             return;
         }
@@ -3440,6 +3539,10 @@ public class MainActivity extends Activity {
                     .put("pack_g", s.optDouble("pack_g", 0))
                     .put("product_id", s.optInt("product_id", 0)));
             }
+        }
+        if (r.slot == null) {
+            r.unplanned = plan.optJSONArray("unplanned");
+            r.manualSize = r.lines.length() + (r.unplanned == null ? 0 : r.unplanned.length());
         }
         // Товар в корзине есть, а строки с артикулом в наряде у него нет (ищется, искали недавно, сверх
         // предела поиска, сеть его не получит): найденное для него раньше снимать нельзя (searchedAgain).
@@ -5188,8 +5291,8 @@ public class MainActivity extends Activity {
         cartBtn.setText("Собрать");
         setChainButtons(currentChain >= 0);
         boolean unseenCart = "login".equals(state) && "metro".equals(r.code);
-        String detail = unseenCart ? note : "Подтверждено " + confirmed + " из " + r.lines.length() + ". " + note;
-        say(Sign.ACT, unseenCart ? "" : confirmed + "/" + r.lines.length(), prompt, detail);
+        String detail = unseenCart ? note : "Подтверждено " + confirmed + " из " + runSize(r) + ". " + note;
+        say(Sign.ACT, unseenCart ? "" : confirmed + "/" + runSize(r), prompt, detail);
         // Пульс уже мог уйти. Закрываем только ход этой сети, не посылая пустой
         // отчёт, который заменил бы подтверждённый результат этой сети.
         endingManual.put(r.code, r);
@@ -5789,7 +5892,7 @@ public class MainActivity extends Activity {
                             totalRow.put("kind", "total");
                             totalRow.put("label", "Итого");
                             totalRow.put("amount", total);
-                            totalRow.put("row", "Итого " + money(total) + " (ответ сети)");
+                            totalRow.put("row", "Итого " + money(total));
                             totals.put(totalRow);
                             cart.put("totals", totals);
                             JSONObject apiObj = new JSONObject();
@@ -6215,6 +6318,14 @@ public class MainActivity extends Activity {
             }
         }
 
+        // Добавляем пропуски только в результат ручной сборки. Во время сборки
+        // r.items отражает реальные попытки, иначе нарушится подсчёт уже положенного.
+        for (int i = 0; r.unplanned != null && i < r.unplanned.length(); i++) {
+            try {
+                r.items.put(new JSONObject().put("name", r.unplanned.optString(i, "Товар"))
+                    .put("ok", false).put("why", "добавьте в магазине вручную"));
+            } catch (Exception ignored) { }
+        }
         int landed = 0;
         StringBuilder msg = new StringBuilder();
         if (!stoppedWhy.isEmpty()) msg.append(stoppedWhy).append("\n\n");
@@ -6253,14 +6364,14 @@ public class MainActivity extends Activity {
                     : "\nОткройте корзину на сайте магазина и проверьте сумму.\n");
             }
             if (totals != null && totals.length() > 0) {
-                msg.append("\nВ магазине\n");
+                msg.append("\nПо данным магазина\n");
                 for (int i = 0; i < totals.length(); i++) {
                     JSONObject t = totals.optJSONObject(i);
                     if (t != null) msg.append("• ").append(t.optString("row", "")).append('\n');
                 }
             }
         }
-        if (r.ourTotal > 0) msg.append("\nПо нашему расчёту ").append(money(r.ourTotal));
+        if (r.ourTotal > 0) msg.append("\nНаш расчёт без доставки\nПо известным ценам · ").append(money(r.ourTotal));
 
         final long seconds = Math.round((SystemClock.uptimeMillis() - r.startedAt) / 1000.0);
         // От касания до отчёта: по этому числу сервер видит, уложилась ли правка в 5 с (1.29).
@@ -6273,7 +6384,7 @@ public class MainActivity extends Activity {
         // расчёт (r.ourTotal) на панели не показываем, он похож на итог сети (в диалоге он подписан).
         final int planned = r.items.length();
         final boolean stopped = !stoppedWhy.isEmpty();
-        final int outOf = stopped ? r.lines.length() : planned;
+        final int outOf = background ? (stopped ? r.lines.length() : planned) : Math.max(runSize(r), planned);
         final boolean extra = extraItems.length() > 0;
         final Sign verdict = outOf == 0 ? Sign.NONE
             : !stopped && landed == outOf && !extra ? Sign.DONE : Sign.PART;
@@ -6706,6 +6817,7 @@ public class MainActivity extends Activity {
 
     /** Вошёл ли человек в сеть — насколько видно серверу и самому телефону. */
     private boolean entered(int idx, String login, JSONArray cookies) {
+        if ("pyaterochka".equals(CHAINS[idx][1]) && !memory().getBoolean("in.pyaterochka", true)) return false;
         if (login == null || login.isEmpty()) return true;
         if (memory().getBoolean("in." + CHAINS[idx][1], false)) return true;
         if (cookies == null || cookies.length() == 0) return false;
@@ -6791,6 +6903,7 @@ public class MainActivity extends Activity {
 
     /** Прочитать корзину сети заранее, если её память (memoKey в cartapi.js) устарела; byTouch — по касанию. */
     private void peekAt(final Slot s, String memoKey, final boolean byTouch, long now) {
+        if ("pyaterochka".equals(s.code) && !memory().getBoolean("in.pyaterochka", true)) return;
         if (now - s.peekAskedAt < 3000 || now - s.peekStartedAt < PEEK_AGE_MS || s.run != null || s.soon != null) return;
         // Сеть недавно не пускала (стена, отказ узла корзин): сборки её обходят, чтение заранее — тоже.
         JSONObject done = doneOf(s.code);
@@ -6820,6 +6933,7 @@ public class MainActivity extends Activity {
                  .put("drop", false)
                  .put("pause_ms", Math.max(300, rules.optInt("request_pause_ms", 1000)))
                  .put("burst", rules.optInt("api_burst", 3));
+            if ("pyaterochka".equals(s.code)) input.put("storeVisit", pyatStoreVisit);
         } catch (Exception e) {
             return;
         }
@@ -6861,9 +6975,22 @@ public class MainActivity extends Activity {
      */
     private void peekCheck(final Slot s, final int tries) {
         if (s.view == null || s.run != null || s.soon != null || away) return;
+        final long started = s.peekStartedAt;
         s.view.evaluateJavascript("(function(){var a=window.__kzApi&&window.__kzApi.peek;"
+                + "if(a&&a.ok===false&&a.stage==='auth'&&(a.status===401||a.operation==='session'))return 'login';"
                 + "return !a?'?':(a.ok===false&&a.stage==='net'&&a.fast===true?'1':'');})()", val -> {
+            if (started == 0 || started != s.peekStartedAt || slots.get(s.code) != s) return;
             String state = unquote(val);
+            if ("login".equals(state)) {
+                if (away || s.run != null || s.soon != null || currentChain == s.chain || loginMode) return;
+                memory().edit().putBoolean("in." + s.code, false).apply();
+                JSONObject body = new JSONObject();
+                try { body.put("store", s.code); } catch (Exception ignored) { return; }
+                call("/api/device/login-required", body, (status, text) -> {
+                    if (status != 200) Log.i(TAG, "Не удалось сообщить о повторном входе в Пятёрочку");
+                });
+                return;
+            }
             if ("?".equals(state)) {
                 if (tries < 14) handler.postDelayed(() -> peekCheck(s, tries + 1), 500);
                 return;
@@ -7915,6 +8042,10 @@ public class MainActivity extends Activity {
             // A second device can change the shop cart at any time. A cached
             // cart cannot establish which items were already the buyer's.
             input.put("touch", false);
+            if ("pyaterochka".equals(r.code)) {
+                input.put("storeVisit", pyatStoreVisit);
+                if (r.slot == null) input.put("checkLogin", true);
+            }
             input.put("since", Math.max(homeSince, r.slot != null ? r.slot.movedAt : 0));
             // Точка человека из наряда (1.39): адрес для Самоката, магазин и доставка для Магнита.
             input.put("place", r.rules.optJSONObject("place"));
@@ -8062,10 +8193,23 @@ public class MainActivity extends Activity {
         boolean ok = res.optBoolean("ok", false);
         // Запрос прошёл — куки защиты сети живы: подогрев окна (warm) отсчитывается отсюда.
         if (ok) memory().edit().putLong("warm." + r.code, System.currentTimeMillis()).apply();
+        if (ok && r.slot == null && "pyaterochka".equals(r.code)) {
+            memory().edit().putBoolean("in." + r.code, true).apply();
+        }
         if (!ok) {
             String stage = res.optString("stage", "");
             String why = res.optString("why", "");
 
+            if ("pyaterochka".equals(r.code) && beforeCart != null && "auth".equals(stage)) {
+                if (superseded(r)) { supersede(r); return; }
+                requirePyatLogin(r, true);
+                return;
+            }
+            if ("pyaterochka".equals(r.code) && r.slot == null && "session".equals(res.optString("operation"))
+                    && ("service".equals(stage) || "verify".equals(stage))) {
+                pauseForStoreAction(r, "failed", "Не удалось проверить вход", why);
+                return;
+            }
             // Не повторяем запрос касаниями при спорном результате, конфликте версий
             // или потере входа после чтения. Так товар не попадёт в корзину дважды.
             if ("verify".equals(stage) || (beforeCart != null && "auth".equals(stage))) {
@@ -8086,6 +8230,18 @@ public class MainActivity extends Activity {
             // Статус 0 не подтверждает ни отсутствие товара, ни истечение сессии.
             boolean pyatNet = "pyaterochka".equals(r.code) && "net".equals(stage);
             if ("pyaterochka".equals(r.code)) r.pyatPhase = res.optString("operation", stage);
+            if ("pyaterochka".equals(r.code) && "auth".equals(stage)
+                    && ("session".equals(r.pyatPhase) || (res.optInt("status") == 401 && (r.slot != null || r.cartApiRefreshed)))) {
+                if (superseded(r)) { supersede(r); return; }
+                requirePyatLogin(r);
+                return;
+            }
+            if ("pyaterochka".equals(r.code) && r.slot == null && "wall".equals(stage)) {
+                long until = Math.max(res.optLong("retryAt"), System.currentTimeMillis() + ASK_WAIT_MS);
+                memory().edit().putLong("storeRetryUntil." + r.code, until).apply();
+                pauseForStoreAction(r, "refused", "«Пятёрочка» просит подождать", why);
+                return;
+            }
             if ("pyaterochka".equals(r.code) && r.slot != null && !pyatNet) {
                 if (superseded(r)) { supersede(r); return; }
                 String state = "failed";
@@ -8093,8 +8249,6 @@ public class MainActivity extends Activity {
                     long until = Math.max(res.optLong("retryAt"), System.currentTimeMillis() + ASK_WAIT_MS);
                     memory().edit().putLong("storeRetryUntil." + r.code, until).apply();
                     state = "refused";
-                } else if ("auth".equals(stage) && res.optInt("status") == 401) {
-                    state = "login";
                 } else if ("address".equals(stage)) {
                     state = "address";
                 }
@@ -8138,6 +8292,11 @@ public class MainActivity extends Activity {
                     beat(r, true);      // после паузы узла строка сборки не должна сойти за зависшую
                     runCartApiPayload(r, origin, rest, skippedLines, skippedReasons, linesInput, inputLinesBySku);
                 };
+                if ("pyaterochka".equals(r.code) && "auth".equals(stage)) {
+                    go(r, origin + "/");
+                    whenReady(r, "/", null, 4000, () -> withPyatAddress(r, again));
+                    return;
+                }
                 // «Обрыв» Пятёрочки — мгновенный отказ её защиты: протухшую куку главная не заменяет (1.50).
                 if (pyatHeal) {
                     healPyat(r, origin, again);
@@ -8341,7 +8500,7 @@ public class MainActivity extends Activity {
                 totalRow.put("kind", "total");
                 totalRow.put("label", "Итого");
                 totalRow.put("amount", amount);
-                totalRow.put("row", "Итого " + money(amount) + " (ответ сети)");
+                totalRow.put("row", "Итого " + money(amount));
                 totals.put(totalRow);
 
                 JSONObject goodsRow = new JSONObject();
@@ -8349,7 +8508,7 @@ public class MainActivity extends Activity {
                 goodsRow.put("label", "Товары");
                 goodsRow.put("amount", goods);
                 if (base > goods) goodsRow.put("base", base);
-                goodsRow.put("row", "Товары " + money(goods) + " (ответ сети)");
+                goodsRow.put("row", "Товары " + money(goods));
                 totals.put(goodsRow);
 
                 // Всегда передаём доставку, включая 0 ₽ («Бесплатно»), чтобы расчёт не падал на статичный тариф!
@@ -8358,7 +8517,7 @@ public class MainActivity extends Activity {
                     delRow.put("kind", "delivery");
                     delRow.put("label", "Доставка");
                     delRow.put("amount", Math.max(0, delivery));
-                    delRow.put("row", delivery > 0 ? "Доставка " + money(delivery) + " (ответ сети)" : "Доставка бесплатно (ответ сети)");
+                    delRow.put("row", delivery > 0 ? "Доставка " + money(delivery) : "Доставка бесплатно");
                     totals.put(delRow);
                 }
 
@@ -8371,7 +8530,7 @@ public class MainActivity extends Activity {
                     srvRow.put("kind", "service");
                     srvRow.put("label", "Сборка");
                     srvRow.put("amount", srvRounded);
-                    srvRow.put("row", "Сборка " + money(srvRounded) + " (ответ сети)");
+                    srvRow.put("row", "Сборка " + money(srvRounded));
                     totals.put(srvRow);
                 }
 
@@ -8392,7 +8551,7 @@ public class MainActivity extends Activity {
                         minRow.put("kind", "min");
                         minRow.put("label", "Минимальный заказ");
                         minRow.put("amount", mo);
-                        minRow.put("row", "Минимальный заказ " + money(mo) + " (ответ сети)");
+                        minRow.put("row", "Минимальный заказ " + money(mo));
                         totals.put(minRow);
                     }
                     if (metaObj.optDouble("free_delivery_from", 0) > 0) {
@@ -8405,7 +8564,7 @@ public class MainActivity extends Activity {
                         ptsRow.put("kind", "points");
                         ptsRow.put("label", "Баллы");
                         ptsRow.put("amount", pts);
-                        ptsRow.put("row", "Баллы " + money(pts) + " (ответ сети)");
+                        ptsRow.put("row", "Баллы " + money(pts));
                         totals.put(ptsRow);
                     }
                 }
@@ -8424,7 +8583,7 @@ public class MainActivity extends Activity {
                     minRow.put("kind", "min");
                     minRow.put("label", "Минимальный заказ");
                     minRow.put("amount", mo);
-                    minRow.put("row", "Минимальный заказ " + money(mo) + " (ответ сети)");
+                    minRow.put("row", "Минимальный заказ " + money(mo));
                     totals.put(minRow);
                 }
                 cartObj.put("totals", totals);
@@ -8622,7 +8781,7 @@ public class MainActivity extends Activity {
         JSONObject body = new JSONObject();
         try {
             body.put("store", r.code).put("state", state).put("note", note)
-                .put("planned", r.lines.length()).put("at", r.at);
+                .put("planned", runSize(r)).put("at", runAt(r));
             if (endingManual.get(r.code) == r)
                 body.put("confirmed_before_pause", confirmedBeforePause(r));
             if ("pyaterochka".equals(r.code) && !"empty".equals(state)) {
@@ -9386,7 +9545,7 @@ public class MainActivity extends Activity {
     }
 
     private static String money(double value) {
-        return String.format(new Locale("ru"), "%,.2f ₽", value);
+        return String.format(new Locale("ru"), "%,.2f\u00a0₽", value);
     }
 
     interface Reply {
@@ -9491,20 +9650,20 @@ public class MainActivity extends Activity {
     }
 
     // ── Вход в магазин ──
-    /** Сохранить вход открытой сети. Ложь — кук нет, сохранять нечего. */
-    private boolean saveLogin() {
-        if (currentChain < 0) return false;
+    /** Секреты остаются на телефоне. Успех показываем после подтверждения от сервера приложения. */
+    private void saveLogin() {
+        if (currentChain < 0 || loginSaving) return;
+        final int idx = currentChain;
         final String chain = CHAINS[currentChain][1];
         String url = web.getUrl();
         String raw = url == null ? null : CookieManager.getInstance().getCookie(url);
         if (raw == null || raw.trim().isEmpty()) {
-            say(Sign.ACT, "", "Сначала войдите в магазин", "Нет кук — похоже, вы ещё не вошли в магазин.");
-            return false;
+            say(Sign.ACT, "", "Сначала войдите в магазин");
+            return;
         }
         try {
             // Концепция 2.0: сессии и токены шифруются в KeyStore на устройстве (AES-256-GCM)
             vault().importCookies(chain, raw, hostOf(url));
-            memory().edit().putBoolean("in." + chain, true).apply();
 
             // Серверу сообщаем о факте подключения и способностях без передачи секретов
             JSONObject body = new JSONObject()
@@ -9512,17 +9671,40 @@ public class MainActivity extends Activity {
                 .put("connected", true)
                 .put("gives", new JSONArray().put("prices").put("cart"));
 
-            // Человеку из «Настроек» — что делать дальше, а не где лежат ключи.
-            String ok = loginMode ? LOGIN_DONE_TEXT
-                : CHAINS[currentChain][0] + " — вход защищённо сохранён в KeyStore";
-            say(Sign.GOING, "", "вход", "Сохраняю вход в защищённое хранилище");
-            post("/api/device/connected", body, "", CHAINS[currentChain][0], ok);
-            say(Sign.DONE, "", CHAINS[currentChain][0], loginMode ? LOGIN_DONE_TEXT
-                : CHAINS[currentChain][0] + " — вход надёжно сохранён в KeyStore на устройстве");
-            return true;
+            final int attempt = ++loginAttempt;
+            loginSaving = true;
+            handler.removeCallbacks(loginWatch);
+            loginDoneBtn.setEnabled(false);
+            setChainButtons(false);
+            say(Sign.GOING, "", "Сохраняю подключение магазина…");
+            call("/api/device/connected", body, (status, text) -> {
+                if (attempt != loginAttempt || currentChain != idx) return;
+                loginSaving = false;
+                loginDoneBtn.setEnabled(true);
+                setChainButtons(true);
+                boolean connected = false;
+                if (status == 200) {
+                    try {
+                        JSONObject answer = new JSONObject(text);
+                        connected = answer.optBoolean("ok") && answer.optBoolean("connected")
+                                && chain.equals(answer.optString("store"));
+                    } catch (Exception ignored) { }
+                }
+                if (!connected) {
+                    String retry = loginMode ? "Нажмите «Проверить вход»." : "Нажмите «Вход» ещё раз.";
+                    say(Sign.ACT, "", status == 401 ? serverError(status, text)
+                            : "Не удалось сохранить подключение. " + retry);
+                    return;
+                }
+                memory().edit().putBoolean("in." + chain, true).apply();
+                if (loginMode) showLoginSaved();
+                else say(Sign.DONE, "", CHAINS[idx][0] + " — вход сохранён на телефоне");
+            });
         } catch (Exception e) {
-            say(Sign.FAIL, "", "вход не сохранён: " + e.getMessage(), null);
-            return false;
+            loginSaving = false;
+            loginDoneBtn.setEnabled(true);
+            setChainButtons(true);
+            say(Sign.FAIL, "", "Не удалось сохранить вход на телефоне. Попробуйте ещё раз.");
         }
     }
 
@@ -9530,7 +9712,6 @@ public class MainActivity extends Activity {
     private static final long LOGIN_CHECK_MS = 1800;
     private static final long LOGIN_AUTO_RETURN_MS = 900;
     private static final int LOGIN_TAPS = 12;
-    private static final String LOGIN_DONE_TEXT = "✓ Вход выполнен — возвращаемся в приложение";
 
     /**
      * Куки, которые сеть ставит только реально авторизованному пользователю.
@@ -9578,6 +9759,13 @@ public class MainActivity extends Activity {
             "if(q.width<1||q.height<1) continue;" +
             "var m=(x.getAttribute('inputmode')||'')+' '+(x.getAttribute('autocomplete')||'');" +
             "var n=(x.placeholder||'')+' '+(x.name||'')+' '+(x.id||'')+' '+(x.getAttribute('aria-label')||'');" +
+            "if(chain==='pyaterochka'){" +
+            "if(getComputedStyle(x).visibility!=='visible') continue;" +
+            "var phone=x.type==='tel'||/\\btel\\b/.test(m)||/phone|телефон/i.test(n);" +
+            "var contact=/получател|для связи|контактн|оформление заказа|обратн.{1,3} связ/i.test(t+' '+n);" +
+            "if(x.type==='password'||/one-time-code/.test(m)||/смс|sms|otp|код подтверждения/i.test(n)" +
+            "||(phone&&(!contact||/авторизаци|подтвердите вход|вход по номеру/.test(t)))){hasForm=true;break;}" +
+            "continue;}" +
             "if(x.type==='tel'||x.type==='password'||/\\btel\\b|one-time-code/.test(m)||/phone|телефон|смс|sms|код/i.test(n)){hasForm=true;break;}}" +
             "if(chain==='magnit'){" +
             "try{if(localStorage.getItem('au_atid')||localStorage.getItem('au_phnu')) return 'in';}catch(e){}" +
@@ -9597,6 +9785,12 @@ public class MainActivity extends Activity {
             ".catch(function(){window.__kzAuthBusy=0;});}" +
             "return hasForm?'form':'out';}" +
             "if(chain==='pyaterochka'){" +
+            // В корзине есть поля телефона получателя и промокода. За вход их не принимаем.
+            "var loginButton=Array.prototype.some.call(document.querySelectorAll('button,a,[role=button]'),function(b){" +
+            "var s=(b.getAttribute('aria-label')||b.textContent||'').trim();" +
+            "return /^(войти|вход)(\\s|$)/i.test(s)&&b.getClientRects().length>0&&getComputedStyle(b).visibility==='visible';});" +
+            "if(hasForm) return 'form';" +
+            "if(loginButton || (guest && (!inside || /войти|вход в личный/.test(nav)))) return 'out';" +
             "try{if(localStorage.getItem('server_token')) return 'in';" +
             "var ld=JSON.parse(localStorage.getItem('LoyaltyStore.loyaltyData')||'null');" +
             "if(ld&&(ld.cardNo||ld.phone)) return 'in';" +
@@ -9673,19 +9867,29 @@ public class MainActivity extends Activity {
 
     /** Ручная проверка по кнопке «Проверить вход»: подтверждает только реальный вход. */
     private void verifyLoginNow() {
-        if (!loginMode || loginSaved || currentChain < 0) return;
+        if (!loginMode || loginSaved || loginSaving || currentChain < 0) return;
         say(Sign.GOING, "", "Проверяю вход…");
         checkLoginOnce(true);
     }
 
+    /** У «Пятёрочки» старая страница профиля может ещё показывать имя после выхода. */
+    private String checkedLoginJs(String chain, boolean manual) {
+        String pageState = loginStateJs(chain);
+        if (!"pyaterochka".equals(chain) || !pyatShopPage(web.getUrl())) return pageState;
+        return "(function(state){if(location.origin!=='https://5ka.ru')return 'unconfirmed';"
+                + "if(state&&state!=='in'){if(state==='out'||state==='form') delete window.__kz5kaLogin;return state;}"
+                + cartApiScript() + "\nreturn KZ_CARTAPI.pyatLoginState(" + manual + ");})(" + pageState + ")";
+    }
+
     private void checkLoginOnce(boolean manual) {
-        if (!loginMode || loginSaved || currentChain < 0) return;
+        if (!loginMode || loginSaved || loginSaving || currentChain < 0) return;
         final int idx = currentChain;
         final String chain = CHAINS[idx][1];
+        final int page = checkoutPage;
         // Раньше нажатия «Войти»: защита должна стоять до того, как человек отправит номер.
         if (isHostOf(idx, pageUrl)) web.evaluateJavascript(LOGIN_BACK_JS, null);
-        web.evaluateJavascript(loginStateJs(chain), result -> {
-            if (!loginMode || loginSaved || currentChain != idx) return;
+        web.evaluateJavascript(checkedLoginJs(chain, manual), result -> {
+            if (!loginMode || loginSaved || loginSaving || currentChain != idx || page != checkoutPage) return;
             String state = result == null ? "" : result.replace("\"", "").trim();
             // Слова «выйти» на чужом сервисе входа ещё не значат, что сеть нас впустила.
             boolean blocked = loginPageFailed || "vpn".equals(state);
@@ -9695,19 +9899,24 @@ public class MainActivity extends Activity {
             }
             // A cookie can outlive a valid session. Never let it override a
             // challenge, an explicit sign-in form, or a failed page load.
-            if (!blocked && isHostOf(idx, pageUrl) && ("in".equals(state)
-                    || (state.isEmpty() && web.getProgress() == 100 && hasLoginCookie(idx)))) {
+            boolean storePage = isHostOf(idx, pageUrl) && (!"pyaterochka".equals(chain)
+                    || (pyatShopPage(pageUrl) && pyatShopPage(web.getUrl())));
+            if (!blocked && storePage && ("in".equals(state)
+                    || (!"pyaterochka".equals(chain) && state.isEmpty() && web.getProgress() == 100 && hasLoginCookie(idx)))) {
                 loginFound();
                 return;
             }
             if (blocked) say(Sign.ACT, "", "Сайт магазина не открылся. Попробуйте позже.");
             else if ("check".equals(state)) say(Sign.ACT, "", "Пройдите проверку «я не робот»");
+            else if ("pending".equals(state)) say(Sign.GOING, "", "Проверяю вход в «Пятёрочку»…");
+            else if ("limited".equals(state)) say(Sign.ACT, "", "«Пятёрочка» просит подождать. Проверьте вход позже.");
+            else if ("unconfirmed".equals(state)) say(Sign.ACT, "", "Нет подтверждения от магазина. Нажмите «Проверить вход».");
             else if (manual) say(Sign.ACT, "", "Вход не подтверждён — введите номер телефона и код из СМС");
             else if ("form".equals(state)) say(Sign.ACT, "", "Введите номер телефона и код из СМС — вернёмся автоматически");
             else say(Sign.ACT, "", "Войдите по номеру телефона — вернёмся автоматически");
             // Автоматически открываем форму ввода телефона на любой сети (и текстовые, и иконочные кнопки).
-            if (!manual && !blocked && !"loading".equals(state) && !"check".equals(state) && !"form".equals(state)
-                    && loginTaps < LOGIN_TAPS && isHostOf(idx, pageUrl)) {
+            if (!manual && !blocked && ("out".equals(state) || state.isEmpty())
+                    && loginTaps < LOGIN_TAPS && storePage) {
                 web.evaluateJavascript(LOGIN_TAP_JS, r -> {
                     if ("\"form\"".equals(r)) loginTaps = LOGIN_TAPS;
                     else if ("\"tap\"".equals(r)) loginTaps++;
@@ -9727,15 +9936,15 @@ public class MainActivity extends Activity {
         return false;
     }
 
-    /** Реальный вход подтверждён: сохраняем, показываем зелёную галочку и автоматически возвращаемся в приложение. */
+    /** Сайт подтвердил вход. Теперь сохраняем подключение в «Моей корзине». */
     private void loginFound() {
-        if (loginSaved || currentChain < 0) return;
-        loginSaved = true;              // say() красит строку зелёным, пока вход сохранён
+        if (loginSaved || loginSaving || currentChain < 0) return;
         CookieManager.getInstance().flush();
-        if (!saveLogin()) {
-            loginSaved = false;
-            return;
-        }
+        saveLogin();
+    }
+
+    private void showLoginSaved() {
+        loginSaved = true;
         handler.removeCallbacks(loginWatch);
         String chainName = CHAINS[currentChain][0];
         chainPanel.setBackgroundColor(0xFFE8F5EC);  // --green-soft из DESIGN.md

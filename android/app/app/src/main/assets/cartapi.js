@@ -145,6 +145,12 @@ var KZ_CARTAPI = (function () {
    */
   var requestDeadline = 0;
 
+  function retryAfterTime(header) {
+    if (!header) return 0;
+    var at = /^\d+$/.test(header) ? Date.now() + Number(header) * 1000 : Date.parse(header);
+    return Number.isSafeInteger(at) && at > Date.now() ? at : 0;
+  }
+
   function httpReq(method, url, headers, body, withCredentials, boundedWrite) {
     var left = requestDeadline ? requestDeadline - Date.now() : 15000;
     if (left <= 0) return Promise.resolve({ status: 0, ms: 0, json: null, text: '', deadline: true, failure: 'истекло время сборки до отправки запроса' });
@@ -175,13 +181,12 @@ var KZ_CARTAPI = (function () {
         } catch (e) {}
         var retryAt = 0;
         if ((status === 403 || status === 429 || status === 503) && xhr.getResponseHeader) {
-          var header = xhr.getResponseHeader('Retry-After');
-          if (header) retryAt = /^\d+$/.test(header) ? Date.now() + Number(header) * 1000 : Date.parse(header);
+          retryAt = retryAfterTime(xhr.getResponseHeader('Retry-After'));
         }
         resolve({ status: status, ms: ms, json: json, text: text || '', failure: failure,
           url: xhr.responseURL || '',
           deadline: !!deadlineHit,
-          retryAt: Number.isSafeInteger(retryAt) && retryAt > Date.now() ? retryAt : 0 });
+          retryAt: retryAt });
       }
       xhr.onload = function () {
         done(xhr.status, xhr.responseText);
@@ -801,14 +806,22 @@ var KZ_CARTAPI = (function () {
 
   var PYAT_AUTH_TTL_MS = 30 * 60 * 1000;
   var PYAT_AUTH_KEY = 'kz.5ka.auth';
+  var PYAT_RETRY = 'kz.5ka.retryAfter';
+  var PYAT_LOGIN_REV = 'kz.5ka.loginRev';
+
+  // localStorage общий для видимого и фонового окон. Токены между ними не передаём.
+  function pyatLoginRev() {
+    try { return Number(localStorage[PYAT_LOGIN_REV]) || 0; } catch (e) { return 0; }
+  }
 
   function pyatReadCachedAuth() {
     var w = typeof window !== 'undefined' ? window : null;
-    if (w && w.__kz5kaAuth && w.__kz5kaAuth.token) return w.__kz5kaAuth;
+    var rev = pyatLoginRev();
+    if (w && w.__kz5kaAuth && w.__kz5kaAuth.token && w.__kz5kaAuth.rev === rev) return w.__kz5kaAuth;
     try {
       var raw = typeof sessionStorage !== 'undefined' ? sessionStorage[PYAT_AUTH_KEY] : null;
       var parsed = raw ? JSON.parse(raw) : null;
-      if (parsed && parsed.token) {
+      if (parsed && parsed.token && parsed.rev === rev) {
         if (w) w.__kz5kaAuth = parsed;
         return parsed;
       }
@@ -817,36 +830,73 @@ var KZ_CARTAPI = (function () {
   }
 
   function pyatClearCachedAuth() {
+    try { localStorage[PYAT_LOGIN_REV] = String(pyatLoginRev() + 1); } catch (e) { }
     if (typeof window !== 'undefined') delete window.__kz5kaAuth;
     try { if (typeof sessionStorage !== 'undefined') delete sessionStorage[PYAT_AUTH_KEY]; } catch (e) { }
+    // Удаляем только нашу память о заказе, саму корзину магазина не меняем.
+    try { delete localStorage[PYAT_ORDER]; delete localStorage[PYAT_CART]; } catch (e) { }
   }
 
-  async function pyatAuthToken(forceRefresh) {
-    if (typeof fetch !== 'function' || typeof location === 'undefined' || location.origin !== 'https://5ka.ru') {
-      return '';
-    }
-    var cached = pyatReadCachedAuth();
-    if (!forceRefresh && cached && Date.now() - cached.at < PYAT_AUTH_TTL_MS) {
-      return cached.token || '';
-    }
+  async function pyatSession() {
     var ac = typeof AbortController === 'function' ? new AbortController() : null;
     var timer = ac ? setTimeout(function () { try { ac.abort(); } catch (e) { } }, 6000) : null;
     try {
-      var opts = { credentials: 'include' };
+      var opts = { credentials: 'include', cache: 'no-store' };
       if (ac) opts.signal = ac.signal;
       var resp = await fetch('https://5ka.ru/api/authV2/session', opts);
-      if (!resp || !resp.ok) return cached ? cached.token : '';
+      if (!resp.ok) {
+        var retryAt = resp.status === 401 ? 0 : retryAfterTime(resp.headers && resp.headers.get('Retry-After'));
+        if (retryAt) try { localStorage[PYAT_RETRY] = String(retryAt); } catch (e) { }
+        return { status: resp.status, retryAt: retryAt };
+      }
       var json = await resp.json();
-      var tok = (json && json.user && typeof json.user.token === 'string') ? json.user.token.trim() : '';
-      var rec = { token: tok, at: Date.now() };
-      if (typeof window !== 'undefined') window.__kz5kaAuth = rec;
-      try { if (typeof sessionStorage !== 'undefined') sessionStorage[PYAT_AUTH_KEY] = JSON.stringify(rec); } catch (e) { }
-      return tok;
+      var user = json && json.user;
+      if (!user || user.isAnonymous === true || user.userType === 'ANONYMOUS'
+          || typeof user.token !== 'string' || !user.token.trim()) {
+        return { status: 200, guest: true };
+      }
+      return { status: 200, token: user.token.trim() };
     } catch (e) {
-      return cached ? cached.token : '';
+      return { status: 0 };
     } finally {
       if (timer) clearTimeout(timer);
     }
+  }
+
+  // В режиме входа нужна свежая проверка. WebView опрашивает её результат,
+  // а запрос повторяем только по кнопке или после перехода на новую страницу.
+  function pyatLoginState(manual) {
+    if (location.origin !== 'https://5ka.ru') return 'unconfirmed';
+    try { if (Number(localStorage[PYAT_RETRY]) > Date.now()) return 'limited'; } catch (e) { }
+    var last = window.__kz5kaLogin;
+    if (last && (last.state === 'pending' || !manual || Date.now() < last.next)) return last.state;
+    var probe = window.__kz5kaLogin = { state: 'pending', next: Date.now() + 2000 };
+    pyatSession().then(function (s) {
+      if (window.__kz5kaLogin !== probe) return;
+      if (s.token || s.status === 401 || s.guest) {
+        pyatClearCachedAuth();
+        probe.state = s.token ? 'in' : 'out';
+      } else if (s.status === 403 || s.status === 429 || s.retryAt) {
+        probe.state = 'limited';
+        probe.next = s.retryAt || Date.now() + 90000;
+      } else probe.state = 'unconfirmed';
+    });
+    return probe.state;
+  }
+
+  async function pyatAuthToken(checkResponse, visit) {
+    if (typeof fetch !== 'function' || typeof location === 'undefined' || location.origin !== 'https://5ka.ru') return '';
+    var cached = pyatReadCachedAuth();
+    if (cached && Date.now() - cached.at < PYAT_AUTH_TTL_MS) return cached.token;
+    var s = await pyatSession();
+    // При обрыве связи используем только ещё известную этому окну сессию.
+    // Новый вход, явный отказ и ошибки сервиса проверяются до обращения к заказам.
+    if (!s.status && cached && cached.rev === pyatLoginRev()) return cached.token;
+    checkResponse(s);
+    var rec = { token: s.token, at: Date.now(), rev: pyatLoginRev(), visit: visit };
+    if (typeof window !== 'undefined') window.__kz5kaAuth = rec;
+    try { if (typeof sessionStorage !== 'undefined') sessionStorage[PYAT_AUTH_KEY] = JSON.stringify(rec); } catch (e) { }
+    return s.token;
   }
 
   function pyatCartStore() {
@@ -899,7 +949,7 @@ var KZ_CARTAPI = (function () {
   }
 
   async function runPyaterochka(input, linesIn, pauseMs, burst, tStart, makeFail) {
-    var retryKey = 'kz.5ka.retryAfter';
+    var retryKey = PYAT_RETRY;
     try {
       var pendingUntil = Number(localStorage[retryKey]);
       if (pendingUntil > Date.now()) {
@@ -907,6 +957,18 @@ var KZ_CARTAPI = (function () {
           { retryAt: pendingUntil });
       }
     } catch (e) { }
+    // В обычном окне магазина человек может сменить аккаунт без кнопки «Вход».
+    // Первая фоновая операция после возврата тоже требует свежей проверки.
+    var visit = input.storeVisit || 0;
+    if (!input.carry && (input.checkLogin || (visit && (pyatReadCachedAuth() || {}).visit !== visit))) {
+      pyatClearCachedAuth();
+    }
+    var loginRev = pyatLoginRev();
+    function checkLoginRev() {
+      if (loginRev !== pyatLoginRev()) {
+        throw new CartRunFailure(makeFail('verify', 0, 'Вход в Пятёрочку изменился. Проверьте корзину магазина.'));
+      }
+    }
     var cs = pyatCartStore();
     var csState = cs.state && typeof cs.state === 'object' ? cs.state : {};
     var csOrder = cs.order || csState.order;
@@ -930,12 +992,13 @@ var KZ_CARTAPI = (function () {
       return makeFail('read', 0, 'Пятёрочка: сайт ещё не подготовил корзину');
     }
     var atrs = pyatCleanStr(typeof localStorage !== 'undefined' && localStorage.atrs);
-    var authToken = await pyatAuthToken(false);
+    var authToken = await pyatAuthToken(function (s) { checkResponse(s, 'session'); }, visit);
     var tzHours = 0;
     try { tzHours = Math.round(-new Date().getTimezoneOffset() / 60); } catch (e) { }
     var tzStr = (tzHours >= 0 ? '+' : '') + tzHours;
 
     function headers(hasBody) {
+      checkLoginRev();
       var h = {
         'X-PLATFORM': 'webapp',
         'X-APP-VERSION': '0.1.1.dev',
@@ -1026,20 +1089,25 @@ var KZ_CARTAPI = (function () {
         && (typeof navigator === 'undefined' || navigator.onLine !== false);
     }
 
-    function checkResponse(res) {
+    function checkResponse(res, operation) {
+      checkLoginRev();
       var status = res.status;
       var failure;
-      if (status === 401) failure = makeFail('auth', status, 'Пятёрочка просит войти заново');
+      if (status === 401 || res.guest) failure = makeFail('auth', status, 'Пятёрочка просит войти заново');
       if (status === 403 || status === 429) failure = makeFail('wall', status, 'Пятёрочка временно ограничила запросы (' + status + ')');
       if (status >= 500) failure = makeFail('service', status, 'Сервис корзины Пятёрочки временно недоступен (' + status + ')');
+      if (operation === 'session' && !failure && !res.token) {
+        failure = makeFail('verify', status, 'Не удалось проверить вход в Пятёрочку. Повторите, когда появится связь.');
+      }
       if (res.retryAt) {
         try { localStorage[retryKey] = String(res.retryAt); } catch (e) { }
         failure = Object.assign(makeFail('wall', status, 'Пятёрочка попросила подождать перед повтором (' + status + ')'),
           { retryAt: res.retryAt });
       }
       if (failure) {
-        if (status === 401) pyatClearCachedAuth();
-        if (status === 401 || status === 403 || status === 429) forget();
+        if (operation) failure.operation = operation;
+        if (status === 401 || res.guest) pyatClearCachedAuth();
+        else if (status === 403 || status === 429) forget();
         throw new CartRunFailure(failure);
       }
       return res;
@@ -3004,6 +3072,7 @@ var KZ_CARTAPI = (function () {
     ownAt: ownAt,
     run: run,
     pyatLocalPlace: pyatLocalPlace,
+    pyatLoginState: pyatLoginState,
     parse: {
       perekrestok: perekParse,
       pyaterochka: pyatParse,

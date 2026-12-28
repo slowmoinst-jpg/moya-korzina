@@ -203,6 +203,40 @@ def test_demo_order_options_keep_both_store_names_and_price_visible(browser, spa
         context.close()
 
 
+@pytest.mark.parametrize("again", [False, True])
+def test_pyat_saved_login_and_expired_login_have_different_actions(browser, spa_server, again):
+    context, page = page_at(browser, spa_server, bridge=True)
+
+    def profile(route):
+        response = route.fetch()
+        data = response.json()
+        data["snapshot"]["connections"]["pyaterochka"].update(
+            connected=not again, mode="session", again=again,
+        )
+        route.fulfill(response=response, json=data)
+
+    try:
+        page.set_viewport_size({"width": 320, "height": 700})
+        page.route("**/*", block_external)
+        page.route(spa_server + "/api/auth/login", profile)
+        enter_settings(page, spa_server)
+        store = page.get_by_role("button", name="Пятёрочка", exact=False).first
+        if again:
+            assert "Войти снова" in store.inner_text()
+            store.click()
+            assert page.evaluate("window.__bridgeCalls") == ["login:pyaterochka"]
+        else:
+            store.click()
+            dialog = page.get_by_role("dialog", name="Настройки сети Пятёрочка")
+            assert "Вход сохранён на телефоне" in dialog.inner_text()
+            assert dialog.get_by_role("button", name="Открыть магазин").count() == 1
+            assert dialog.evaluate("e => e.scrollWidth <= e.clientWidth")
+            dialog.get_by_role("button", name="Войти заново в «Пятёрочку»").click(timeout=3000)
+            assert page.evaluate("window.__bridgeCalls") == ["login:pyaterochka"]
+    finally:
+        context.close()
+
+
 def test_connected_store_can_be_opened_without_redistributing_baskets(browser, spa_server):
     context, page = page_at(browser, spa_server, bridge=True)
 
@@ -244,6 +278,42 @@ def test_connected_store_can_be_opened_without_redistributing_baskets(browser, s
         action.click()
         dialog.wait_for(state="hidden")
         assert page.evaluate("window.__bridgeCalls") == [["perekrestok"], ["perekrestok"]]
+    finally:
+        context.close()
+
+
+def test_unpriced_good_is_not_described_as_out_of_stock(browser, spa_server):
+    context, page = page_at(browser, spa_server, bridge=True)
+
+    def incomplete_basket(route):
+        response = route.fetch()
+        data = response.json()
+        ws = data["snapshot"]
+        code = "pyaterochka"
+        store = next(row for row in ws["stores"] if row["code"] == code)
+        price = dict(store_code=code, price=99.9, sku="111", raw_name="Молоко", unit="pcs",
+                     in_stock=True, expires_at_ms=int(time.time() * 1000) + 3600000, source="live")
+        ws.update(stores=[store], connections={code: dict(store_code=code, connected=True, mode="session")},
+                  baskets=[dict(id=1, name="Список", source="manual")], lastBasketId=1,
+                  products=[dict(id=i, name=n, title=n, unit="pcs", active=True)
+                            for i, n in [(1, "Молоко"), (2, "Кефир")]],
+                  basketItems={"1": [dict(basket_id=1, product_id=i, qty=1) for i in (1, 2)]},
+                  prices={"1": {code: price}}, storeQuotes={}, basketStamp="partial")
+        route.fulfill(response=response, json=data)
+
+    try:
+        page.set_viewport_size({"width": 320, "height": 700})
+        page.route("**/*", block_external)
+        page.route(spa_server + "/api/auth/login", incomplete_basket)
+        page.goto(spa_server, wait_until="domcontentloaded")
+        page.get_by_label("Номер телефона").fill("+7 999 170-99-92")
+        page.get_by_role("button", name="Войти", exact=True).click()
+        missing = page.locator(".ub-store-missing")
+        assert "Кефир" in missing.inner_text(timeout=6000)
+        assert "не вошло в расчёт" in missing.inner_text().lower()
+        assert "вне расчёта" in page.locator(".ub-store-sub-inline").first.inner_text().lower()
+        assert "Нет в Пятёрочке" not in missing.inner_text()
+        assert page.locator(".ub-store-head").first.evaluate("e => e.scrollWidth <= e.clientWidth")
     finally:
         context.close()
 
