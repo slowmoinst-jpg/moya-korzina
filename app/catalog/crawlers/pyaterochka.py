@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 import re
+from dataclasses import replace
 from typing import Iterator
 
 from app import config, homeexit
@@ -156,6 +157,8 @@ class PyaterochkaCrawler(Crawler):
         # пусто: без причины «закрыта ServicePipe» одинаково и при мёртвом туннеле, и
         # при отказе сети, а разобраться потом нечем (ревью 18.10.2026, T5).
         self.route_note = ""
+        self.incomplete = False
+        self.incomplete_note = ""
 
     def crawl(self, progress: Progress | None = None) -> Iterator[ChainProduct]:
         say = progress or (lambda msg: None)
@@ -187,19 +190,24 @@ class PyaterochkaCrawler(Crawler):
             if product.sku not in seen:
                 seen.add(product.sku)
                 db_count += 1
+                # У локальной цены нет её даты и точки. Не заменяем ею цену сети:
+                # иначе старое значение унаследует дату последнего наблюдения витрины.
+                if product.price_from_base:
+                    product = replace(product, price=None)
                 yield product
 
         say(f"пятёрочка: собрано товаров с витрины {crawled_count}, из базы/чеков {db_count}")
         if not seen:
             raise CrawlBlocked(self._closed_reason())
-        # ВИТРИНА ЗАКРЫТА, А ТОВАРЫ ЕСТЬ — ОБХОД НЕПОЛНЫЙ: строки из базы и чеков не
-        # значат, что сеть обойдена. Полный статус (ok) соврал бы и на экране, и
-        # плановому обходу, который счёл бы сеть свежей и пропустил её 12 часов.
-        if blocked:
+        # Добор из базы не доказывает, что витрину обошли. Маршрут может завершиться
+        # без исключения, если домашний выход недоступен или витрина пуста.
+        if blocked or not crawled_count:
             self.incomplete = True
             why = f" ({self.route_note})" if self.route_note else ""
-            self.incomplete_note = (f"пятёрочка: витрина закрыта{why}, товары взяты из базы "
-                                    f"и чеков ({db_count}) — обход неполный")
+            state = "витрина закрыта" if blocked or self.route_note else "витрина не дала товаров"
+            note = (f"пятёрочка: {state}{why}, товары взяты из базы "
+                    f"и чеков ({db_count}) — обход неполный")
+            self.incomplete_note = f"{note}; {self.incomplete_note}" if self.incomplete_note else note
             log.warning("%s", self.incomplete_note)
 
     def _closed_reason(self) -> str:
@@ -221,6 +229,13 @@ class PyaterochkaCrawler(Crawler):
         if note:
             say(f"пятёрочка: {note}")
         return proxy_url
+
+    def _missing_section(self, section: str, reason: str) -> None:
+        """Непрочитанный раздел не позволяет считать обход полным."""
+        self.incomplete = True
+        note = f"раздел {section}: {reason}"
+        self.incomplete_note = f"{self.incomplete_note}; {note}" if self.incomplete_note else note
+        log.warning("пятёрочка: %s", note)
 
     def _crawl_browser(self, say: Progress) -> Iterator[ChainProduct]:
         """Обход каталога через Playwright Chromium — через домашний выход владельца."""
@@ -258,6 +273,10 @@ class PyaterochkaCrawler(Crawler):
                         res = page.goto(sec_url, timeout=30000, wait_until="domcontentloaded")
                     except Exception as e:
                         log.info("пятёрочка: раздел %s не открылся: %s", section, e)
+                        self._missing_section(section, "не открылся")
+                        continue
+                    if res is None:
+                        self._missing_section(section, "нет ответа")
                         continue
 
                     # Проверка блокировки антиботом. Через дом это проверка на адресе
@@ -277,6 +296,9 @@ class PyaterochkaCrawler(Crawler):
                                                f"«{block}» — пауза для всех, кто ходит через дом")
                         raise CrawlBlocked("пятёрочка: витрина заблокирована ServicePipe"
                                            f" («{block}», проверьте VPN / домашний выход)")
+                    if res.status >= 400:
+                        self._missing_section(section, f"HTTP {res.status}")
+                        continue
 
                     # Извлечение ссылок на товары
                     cards_data = page.evaluate("""() => {
@@ -319,6 +341,8 @@ class PyaterochkaCrawler(Crawler):
                             found_in_sec += 1
                             yield p
                     say(f"пятёрочка: раздел {section} дал {found_in_sec} товаров")
+                    if not found_in_sec:
+                        self._missing_section(section, "не удалось прочитать товары")
 
     def _from_store_products(self) -> Iterator[ChainProduct]:
         """Товары Пятёрочки из баз всех людей и из общей (чеки, прайс, закладка)."""
@@ -343,7 +367,7 @@ class PyaterochkaCrawler(Crawler):
                 barcode=str(r["barcode"]).strip() if r["barcode"] else None,
                 price=float(r["price"]) if r["price"] else None,
                 url=r["url"] or f"{SITE}/product/{r['sku']}/",
-                in_stock=True,
+                in_stock=None,          # запись из нашей базы не подтверждает наличие сейчас
                 price_from_base=True,   # цена из нашей базы: метку свежести не ставим
             )
 
