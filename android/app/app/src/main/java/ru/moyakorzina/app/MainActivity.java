@@ -9713,20 +9713,10 @@ public class MainActivity extends Activity {
     private static final long LOGIN_AUTO_RETURN_MS = 900;
     private static final int LOGIN_TAPS = 12;
 
-    /**
-     * Куки, которые сеть ставит только реально авторизованному пользователю.
-     * Гостевые куки (session Перекрёстка, metro_user_id METRO и т.п.) сюда не входят.
-     */
-    private static final String[][] LOGIN_COOKIES = {
-        {"magnit", "mg_at"},
-        {"pyaterochka", "server_token"}
-    };
-
     /** Сети с прямой страницей входа/кабинета — открываем её сразу вместо главной. */
     private static final String[][] LOGIN_PAGES = {
         {"samokat", "https://samokat.ru/profile"},
-        {"vkusvill", "https://vkusvill.ru/personal/"},
-        {"fixprice", "https://fix-price.com/personal/"}
+        {"vkusvill", "https://vkusvill.ru/personal/"}
     };
 
     /**
@@ -9751,7 +9741,7 @@ public class MainActivity extends Activity {
             "if(/я не робот|подтвердите, что вы|проверка браузера|пройдите проверку|" +
             "разверните картинку|а не с ботом/.test(t)) return 'check';" +
             "var inside=/выйти|выход из аккаунта|выход из учетной|здравствуйте,|мои заказы|мои покупки|мои купоны|" +
-            "мой профиль|мои бонусы|карта магнит плюс/.test(t);" +
+            "мой профиль|мои бонусы/.test(t);" +
             "var guest=/войти|вход в личный|зарегистрироваться|регистрация|вход или регистрация/.test(t);" +
             "var hasForm=false;" +
             "var f=document.querySelectorAll('input');" +
@@ -9759,21 +9749,16 @@ public class MainActivity extends Activity {
             "if(q.width<1||q.height<1) continue;" +
             "var m=(x.getAttribute('inputmode')||'')+' '+(x.getAttribute('autocomplete')||'');" +
             "var n=(x.placeholder||'')+' '+(x.name||'')+' '+(x.id||'')+' '+(x.getAttribute('aria-label')||'');" +
-            "if(chain==='pyaterochka'){" +
+            "if(chain==='pyaterochka'||chain==='magnit'||chain==='perekrestok'){" +
             "if(getComputedStyle(x).visibility!=='visible') continue;" +
+            "if(x.checkVisibility&&!x.checkVisibility({checkOpacity:true})) continue;" +
             "var phone=x.type==='tel'||/\\btel\\b/.test(m)||/phone|телефон/i.test(n);" +
             "var contact=/получател|для связи|контактн|оформление заказа|обратн.{1,3} связ/i.test(t+' '+n);" +
             "if(x.type==='password'||/one-time-code/.test(m)||/смс|sms|otp|код подтверждения/i.test(n)" +
             "||(phone&&(!contact||/авторизаци|подтвердите вход|вход по номеру/.test(t)))){hasForm=true;break;}" +
             "continue;}" +
             "if(x.type==='tel'||x.type==='password'||/\\btel\\b|one-time-code/.test(m)||/phone|телефон|смс|sms|код/i.test(n)){hasForm=true;break;}}" +
-            "if(chain==='magnit'){" +
-            "try{if(localStorage.getItem('au_atid')||localStorage.getItem('au_phnu')) return 'in';}catch(e){}" +
-            "if(window.__kzAuth&&window.__kzAuth.c==='magnit'&&Date.now()-window.__kzAuth.at<4000){" +
-            "if(window.__kzAuth.ok) return 'in';}else if(!window.__kzAuthBusy){" +
-            "window.__kzAuthBusy=1;fetch('/_auth/refresh',{method:'POST',headers:{'x-magnit-bff':'1','content-type':'application/json'},body:'{}',credentials:'include'})" +
-            ".then(function(r){return r.ok?r.json():null;}).then(function(j){window.__kzAuth={c:'magnit',ok:!!(j&&j.authorized),at:Date.now()};window.__kzAuthBusy=0;})" +
-            ".catch(function(){window.__kzAuthBusy=0;});}}" +
+            "if(chain==='magnit') return KZ_CARTAPI.magnitLoginState(manual,hasForm);" +
             "if(chain==='samokat'){" +
             "if(window.__kzAuth&&window.__kzAuth.c==='samokat'&&Date.now()-window.__kzAuth.at<4000){" +
             "return window.__kzAuth.ok?'in':(hasForm?'form':'out');}" +
@@ -9797,9 +9782,11 @@ public class MainActivity extends Activity {
             "var cs=JSON.parse(localStorage.getItem('cart-store')||'null');" +
             "if(cs&&cs.order&&cs.order.user&&(cs.order.user.card||cs.order.user.phone)) return 'in';}catch(e){}}" +
             "if(chain==='perekrestok'){" +
+            "if(hasForm) return 'form';if(guest) return 'out';" +
             "try{var mc=document.cookie.match(/(?:^|;\\s*)session=([^;]+)/);" +
             "if(mc){var sj=JSON.parse(decodeURIComponent(mc[1]));var tk=sj&&sj.accessToken;" +
             "if(tk&&tk.indexOf('.')>0){var pp=JSON.parse(atob(tk.split('.')[1].replace(/-/g,'+').replace(/_/g,'/')));" +
+            "if(pp&&(pp.isAnonymous===true||(pp.exp!=null&&!(Number(pp.exp)*1000>Date.now())))) return 'out';" +
             "if(pp&&(pp.isAnonymous===false||pp.phone||pp.phoneNumber)) return 'in';}}}catch(e){}}" +
             "if(inside&&!guest&&!hasForm) return 'in';" +
             "if(hasForm) return 'form';" +
@@ -9808,7 +9795,7 @@ public class MainActivity extends Activity {
 
     /**
      * Открыть за человека форму входа по телефону на сайте любой сети:
-     * 1) если поле телефона/СМС уже видно — фокусируем его и возвращаем 'form';
+     * 1) если поле телефона/СМС уже видно — оставляем ввод человеку;
      * 2) ищем кнопку по тексту («Войти», «Вход или регистрация» и т.п.);
      * 3) ищем иконки/ссылки входа по aria-label, title, data-testid и href (/login, /auth, /personal, /profile);
      * 4) запасной вариант — «Личный кабинет» / «Профиль» в шапке или нижней панели.
@@ -9816,31 +9803,42 @@ public class MainActivity extends Activity {
     private static final String LOGIN_TAP_JS = "(function(){" +
         "var f=document.querySelectorAll('input');" +
         "for(var j=0;j<f.length;j++){var x=f[j],q=x.getBoundingClientRect();" +
-        "if(q.width<1||q.height<1) continue;" +
+        "if(q.width<1||q.height<1||getComputedStyle(x).visibility!=='visible') continue;" +
+        "if(x.checkVisibility&&!x.checkVisibility({checkOpacity:true})) continue;" +
         "var m=(x.getAttribute('inputmode')||'')+' '+(x.getAttribute('autocomplete')||'');" +
         "var n=(x.placeholder||'')+' '+(x.name||'')+' '+(x.id||'')+' '+(x.getAttribute('aria-label')||'');" +
-        "if(x.type==='tel'||x.type==='password'||/\\btel\\b|one-time-code/.test(m)||/phone|телефон|смс|sms/i.test(n)){" +
-        "try{x.focus();}catch(e){} return 'form';}}" +
+        "if(x.type==='tel'||x.type==='password'||/\\btel\\b|one-time-code/.test(m)||/phone|телефон|смс|sms/i.test(n)) return 'form';}" +
         "var want=/^(войти|вход|войти или зарегистрироваться|войти или создать профиль|войти по номеру телефона|" +
         "войти по телефону|вход или регистрация|вход и регистрация|вход\\s*\\/\\s*регистрация|войти\\s*\\/\\s*регистрация|" +
         "продолжить по телефону|войти в профиль|авторизация)$/;" +
         "var lk=/^(вход в )?(личный кабинет|профиль|кабинет|аккаунт)$/;" +
         "var attrWant=/(войти|вход|авториз|login|sign[\\s-]?in|auth|profile|account|личный кабинет|профиль)/i;" +
-        "var attrBad=/(выход|выйти|logout|sign[\\s-]?out|корзин|cart|поиск|search|каталог|catalog)/i;" +
+        "var attrBad=/(выход|выйти|logout|sign[\\s-]?out|корзин|cart|поиск|search|каталог|catalog|заказ|оплат|соглас|услови|подтверд|смс|получить код|consent|submit|checkout|cookie|otp|sms)/i;" +
         "var hrefWant=/(\\/login|\\/auth|\\/signin|\\/personal|\\/profile|\\/cabinet|id\\.x5\\.ru|id\\.magnit|passport)/i;" +
-        "var all=document.querySelectorAll('a,button,[role=button],div,span'),hit=null,byAttr=null,alt=null;" +
+        "var all=document.querySelectorAll('a,button,[role=button],div,span'),hit=null,byAttr=null,alt=null,x5=null;" +
         "var vh=window.innerHeight||800;" +
-        "for(var i=0;i<all.length;i++){var e=all[i];" +
-        "var r=e.getBoundingClientRect(); if(r.width<1||r.height<1) continue;" +
-        "var s=(e.innerText||'').trim().replace(/\\s+/g,' ').toLowerCase().replace(/ё/g,'е');" +
-        "if(s.length<=40&&want.test(s)){hit=e;continue;}" +
-        "if(s.length<=40&&lk.test(s)){if(r.top<180||r.top>vh*0.7) alt=e;continue;}" +
-        "var tag=e.tagName; if(tag!=='A'&&tag!=='BUTTON'&&e.getAttribute('role')!=='button') continue;" +
-        "var a=(e.getAttribute('aria-label')||'')+' '+(e.getAttribute('title')||'')+' '+(e.getAttribute('data-testid')||'');" +
-        "var hr=e.getAttribute('href')||'';" +
-        "if((attrWant.test(a)||hrefWant.test(hr))&&!attrBad.test(a+' '+hr+' '+s)){" +
-        "if(r.top<180||r.top>vh*0.7) byAttr=e;}}" +
-        "hit=hit||byAttr||alt; if(!hit) return 'none';" +
+        "for(var i=0;i<all.length;i++){var ctrl=all[i];" +
+        // Берём полную подпись кнопки. «Войти» в конце «Согласиться и войти» не отдельная кнопка.
+        "var parent=ctrl.closest('a,button,[role=button],[onclick],label,[role=checkbox]');" +
+        "if(parent&&(parent!==ctrl||parent.matches('label,[role=checkbox]'))) continue;" +
+        "var r=ctrl.getBoundingClientRect(); if(r.width<1||r.height<1||r.bottom<0||r.top>vh) continue;" +
+        "var s=(ctrl.innerText||'').trim().replace(/\\s+/g,' ').toLowerCase().replace(/ё/g,'е');" +
+        "var x5Login=/^войти или создать x5\\s*id$/.test(s)&&/(^|\\.)perekrestok\\.ru$/.test(location.hostname);" +
+        "if(s.length>40||(s&&!want.test(s)&&!lk.test(s)&&!x5Login)) continue;" +
+        "if(!s&&!parent) continue;" +
+        "if(ctrl.disabled||ctrl.getAttribute('aria-disabled')==='true'||(ctrl.form&&ctrl.type==='submit')) continue;" +
+        "var a=(ctrl.getAttribute('aria-label')||'')+' '+(ctrl.getAttribute('title')||'')+' '+(ctrl.getAttribute('data-testid')||'');" +
+        "var hr=ctrl.getAttribute('href')||'';if(attrBad.test(a+' '+hr+' '+s)) continue;" +
+        "var style=getComputedStyle(ctrl);if(style.visibility!=='visible'||style.opacity==='0') continue;" +
+        "var front=document.elementFromPoint(r.left+r.width/2,r.top+r.height/2);" +
+        "if(!front||!ctrl.contains(front)) continue;" +
+        // На странице кабинета Перекрёстка вкладка «Войти» остаётся и под кнопкой X5ID.
+        "if(x5Login){x5=ctrl;continue;}" +
+        "if(want.test(s)){hit=ctrl;continue;}" +
+        "if(lk.test(s)){if(r.top<180||r.top>vh*0.7) alt=ctrl;continue;}" +
+        "if((attrWant.test(a)||hrefWant.test(hr))&&(r.top<180||r.top>vh*0.7)) byAttr=ctrl;}" +
+        "hit=x5||hit||byAttr||alt; if(!hit) return 'none';" +
+        "if(x5){if(window.__kzX5Opened===x5) return 'none';window.__kzX5Opened=x5;}" +
         "hit.click(); return 'tap';})()";
 
     /**
@@ -9875,6 +9873,9 @@ public class MainActivity extends Activity {
     /** У «Пятёрочки» старая страница профиля может ещё показывать имя после выхода. */
     private String checkedLoginJs(String chain, boolean manual) {
         String pageState = loginStateJs(chain);
+        if ("magnit".equals(chain)) {
+            return "(function(manual){" + cartApiScript() + "\nreturn " + pageState + ";})(" + manual + ")";
+        }
         if (!"pyaterochka".equals(chain) || !pyatShopPage(web.getUrl())) return pageState;
         return "(function(state){if(location.origin!=='https://5ka.ru')return 'unconfirmed';"
                 + "if(state&&state!=='in'){if(state==='out'||state==='form') delete window.__kz5kaLogin;return state;}"
@@ -9901,15 +9902,15 @@ public class MainActivity extends Activity {
             // challenge, an explicit sign-in form, or a failed page load.
             boolean storePage = isHostOf(idx, pageUrl) && (!"pyaterochka".equals(chain)
                     || (pyatShopPage(pageUrl) && pyatShopPage(web.getUrl())));
-            if (!blocked && storePage && ("in".equals(state)
-                    || (!"pyaterochka".equals(chain) && state.isEmpty() && web.getProgress() == 100 && hasLoginCookie(idx)))) {
+            if (!blocked && storePage && "in".equals(state)) {
                 loginFound();
                 return;
             }
             if (blocked) say(Sign.ACT, "", "Сайт магазина не открылся. Попробуйте позже.");
             else if ("check".equals(state)) say(Sign.ACT, "", "Пройдите проверку «я не робот»");
+            else if ("loading".equals(state)) say(Sign.GOING, "", "Проверяю вход…");
             else if ("pending".equals(state)) say(Sign.GOING, "", "Проверяю вход в «Пятёрочку»…");
-            else if ("limited".equals(state)) say(Sign.ACT, "", "«Пятёрочка» просит подождать. Проверьте вход позже.");
+            else if ("limited".equals(state)) say(Sign.ACT, "", "«" + CHAINS[idx][0] + "» просит подождать. Проверьте вход позже.");
             else if ("unconfirmed".equals(state)) say(Sign.ACT, "", "Нет подтверждения от магазина. Нажмите «Проверить вход».");
             else if (manual) say(Sign.ACT, "", "Вход не подтверждён — введите номер телефона и код из СМС");
             else if ("form".equals(state)) say(Sign.ACT, "", "Введите номер телефона и код из СМС — вернёмся автоматически");
@@ -9925,15 +9926,6 @@ public class MainActivity extends Activity {
             handler.removeCallbacks(loginWatch);
             handler.postDelayed(loginWatch, LOGIN_CHECK_MS);
         });
-    }
-
-    private boolean hasLoginCookie(int idx) {
-        for (String[] c : LOGIN_COOKIES) {
-            if (!c[0].equals(CHAINS[idx][1])) continue;
-            String jar = CookieManager.getInstance().getCookie(CHAINS[idx][2]);
-            if (jar != null && (";" + jar.replace(" ", "")).contains(";" + c[1] + "=")) return true;
-        }
-        return false;
     }
 
     /** Сайт подтвердил вход. Теперь сохраняем подключение в «Моей корзине». */
