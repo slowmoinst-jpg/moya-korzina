@@ -245,15 +245,39 @@ def save(row: Row, *, expected_basket_stamp: str | None = None, order_run: dict 
         if order_run is not None and not _checkout_current_locked(row.basket_id, row.code, order_run):
             raise StaleBasket("Выбор магазинов изменился")
         data = _all()
+        previous = Row.of(data.get(row.code))
         # The server may have produced a cart link while the phone's result
         # was being parsed. Merge under the writer lock, including heartbeats.
         if row.by == DEVICE and row.stamp and not row.link:
-            previous = Row.of(data.get(row.code))
             if previous and previous.basket_id == row.basket_id and previous.stamp == row.stamp:
                 row.link = previous.link
+        # Строка старой версии могла попросить вход ещё до появления отдельного
+        # признака. Не теряем этот факт, когда новая ошибка заменяет строку.
+        if any(candidate and candidate.by == DEVICE and candidate.state == LOGIN
+               and candidate.login == "again" for candidate in (previous, row)):
+            from app import store_accounts
+
+            store_accounts._require_device_login_locked(row.code)
         data[row.code] = row.as_dict()
         repo.set_setting(KEY, json.dumps(data, ensure_ascii=False))
     return row
+
+
+def _clear_device_login_locked(code: str) -> None:
+    """После входа снять просьбу телефона, сохранив след частичной сборки; _WRITE занят."""
+    from app import repo
+
+    data = _all()
+    row = Row.of(data.get(code))
+    if row and row.by == DEVICE and row.state == LOGIN and row.login == "again":
+        if row.landed or row.link:
+            data[code] = {
+                **data[code], "state": FAILED, "login": "", "now": "", "lost": False,
+                "note": "Вход подтверждён. Сборка прервана — проверьте корзину магазина перед продолжением.",
+            }
+        else:
+            del data[code]
+        repo.set_setting(KEY, json.dumps(data, ensure_ascii=False))
 
 
 def get(code: str) -> Row | None:

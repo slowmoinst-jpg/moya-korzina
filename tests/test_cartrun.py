@@ -665,3 +665,270 @@ def test_pyat_phone_failures_finish_the_run_with_the_store_action(home, event, s
     row = cartrun.progress({"store": "pyaterochka", "state": event, "stamp": "f0a123"})
     assert (row.state, row.login, row.stamp) == (state, login, "f0a123")
     assert row.finished_at and not row.landed
+
+
+def test_phone_login_request_supersedes_a_saved_session_until_the_next_login(home, monkeypatch):
+    from app.web.spa_api import _serialize_connections, _serialize_quotes
+
+    code = "pyaterochka"
+    stores = [repo.get_store(code)]
+    monkeypatch.setattr(store_accounts, "_now", lambda: "2026-12-20T20:45:00")
+    store_accounts.mark_connected(code, device=True)
+    monkeypatch.setattr(cartrun, "_now", lambda: "2026-12-28T14:07:05")
+    cartrun.progress({"store": code, "state": "login", "stamp": "f0a123"})
+    assert _serialize_quotes(stores, None)[code]["reason"] == "login"
+    state = _serialize_connections(stores)[code]
+    assert state["again"] and not state["connected"]
+    # Не удаляем подключение и сохранённые настройки при отказе магазина.
+    assert store_accounts.connection(code).device
+
+    # Обновление баллов или работа серверного сборщика не означают, что человек
+    # заново вошёл в магазин на телефоне.
+    monkeypatch.setattr(store_accounts, "_now", lambda: "2026-12-28T14:09:10")
+    store_accounts.mark_connected(code, points=17)
+    assert _serialize_connections(stores)[code]["again"]
+    assert _serialize_quotes(stores, None)[code]["reason"] == "login"
+
+    monkeypatch.setattr(store_accounts, "_now", lambda: "2026-12-28T14:12:06")
+    store_accounts.mark_connected(code, device=True)
+    state = _serialize_connections(stores)[code]
+    assert state["connected"] and not state["again"]
+    assert code not in _serialize_quotes(stores, None)
+
+
+@pytest.mark.parametrize("event, by", [
+    ("address", cartrun.DEVICE), ("refused", cartrun.DEVICE),
+    ("failed", cartrun.DEVICE), ("login", cartrun.SERVER),
+])
+def test_other_failures_do_not_cancel_a_phone_login(home, monkeypatch, event, by):
+    from app.web.spa_api import _serialize_connections
+
+    code = "pyaterochka"
+    monkeypatch.setattr(store_accounts, "_now", lambda: "2026-12-20T20:45:00")
+    store_accounts.mark_connected(code, device=True)
+    monkeypatch.setattr(cartrun, "_now", lambda: "2026-12-28T14:07:05")
+    cartrun.progress({"store": code, "state": event, "stamp": "f0a123"}, by=by)
+    state = _serialize_connections([repo.get_store(code)])[code]
+    assert state["connected"] and not state["again"]
+
+
+@pytest.mark.parametrize("method", ["progress", "accept"])
+def test_phone_login_and_new_refusal_in_the_same_second_follow_event_order(home, monkeypatch, method):
+    from app.web.spa_api import _serialize_connections, _serialize_quotes
+
+    code = "pyaterochka"
+    stores = [repo.get_store(code)]
+    stamp = "2026-12-28T15:00:00"
+    monkeypatch.setattr(store_accounts, "_now", lambda: stamp)
+    monkeypatch.setattr(cartrun, "_now", lambda: stamp)
+    store_accounts.mark_connected(code, device=True)
+
+    def refuse():
+        return getattr(cartrun, method)({"store": code, "state": "login", "stamp": "f0a123"})
+
+    refuse()
+    assert _serialize_connections(stores)[code]["again"]
+    store_accounts.mark_connected(code, device=True)
+    connection = _serialize_connections(stores)[code]
+    assert connection["connected"] and not connection["again"]
+    assert code not in _serialize_quotes(stores, None)
+
+    # В ту же секунду новый отказ следует за входом и должен остаться видимым.
+    refuse()
+    connection = _serialize_connections(stores)[code]
+    assert connection["again"] and not connection["connected"]
+    assert _serialize_quotes(stores, None)[code]["reason"] == "login"
+
+
+@pytest.mark.parametrize("event, reason", [("address", "address"), ("refused", "refused"),
+                                           ("failed", "failed")])
+def test_later_error_keeps_phone_login_required_and_its_own_quote(home, monkeypatch, event, reason):
+    from app.web.spa_api import _serialize_connections, _serialize_quotes
+
+    code = "pyaterochka"
+    stores = [repo.get_store(code)]
+    monkeypatch.setattr(store_accounts, "_now", lambda: "2026-12-28T15:00:00")
+    monkeypatch.setattr(cartrun, "_now", lambda: "2026-12-28T15:00:00")
+    store_accounts.mark_connected(code, device=True)
+    cartrun.progress({"store": code, "state": "login", "stamp": "f0a123"})
+    cartrun.progress({"store": code, "state": event, "stamp": "f0a123"})
+
+    assert _serialize_connections(stores)[code]["again"]
+    assert not _serialize_connections(stores)[code]["connected"]
+    assert _serialize_quotes(stores, None)[code]["reason"] == reason
+    store_accounts.mark_connected(code, points=17)
+    assert _serialize_connections(stores)[code]["again"]
+    store_accounts.mark_connected(code, device=True)
+    assert _serialize_connections(stores)[code]["connected"]
+    assert not _serialize_connections(stores)[code]["again"]
+    assert _serialize_quotes(stores, None)[code]["reason"] == reason
+
+
+def test_confirming_phone_login_keeps_new_run_and_other_stores(home, monkeypatch):
+    from app.web.spa_api import _serialize_connections
+
+    monkeypatch.setattr(store_accounts, "_now", lambda: "2026-12-28T15:00:00")
+    monkeypatch.setattr(cartrun, "_now", lambda: "2026-12-28T15:00:00")
+    for code in ("pyaterochka", "magnit"):
+        store_accounts.mark_connected(code, device=True)
+        cartrun.progress({"store": code, "state": "login", "stamp": "f0a123"})
+    active = cartrun.progress({"store": "pyaterochka", "state": "going", "stamp": "b0b123"})
+    before = _serialize_connections([repo.get_store("pyaterochka")])["pyaterochka"]
+    assert before["again"] and not before["connected"]
+
+    store_accounts.mark_connected("pyaterochka", device=True)
+
+    assert cartrun.get("pyaterochka").as_dict() == active.as_dict()
+    assert cartrun.get("magnit").state == cartrun.LOGIN
+    states = _serialize_connections([repo.get_store("pyaterochka"), repo.get_store("magnit")])
+    assert states["pyaterochka"]["connected"]
+    assert states["magnit"]["again"] and not states["magnit"]["connected"]
+
+
+@pytest.mark.parametrize("landed, link", [
+    (["Молоко"], None),
+    ([], "https://5ka.ru/cart/saved"),
+    (["Молоко"], "https://5ka.ru/cart/saved"),
+])
+def test_phone_login_preserves_a_partly_collected_cart(home, landed, link):
+    from app.web.spa_api import _serialize_connections, _serialize_quotes
+
+    code = "pyaterochka"
+    store_accounts.mark_connected(code, device=True)
+    if link:
+        cartrun.save(cartrun.Row(code=code, by=cartrun.DEVICE, state=cartrun.DONE,
+                                 basket_id=home, stamp="f0a123", link=link))
+    paused = cartrun.progress({"store": code, "basket": home, "state": "login",
+                               "stamp": "f0a123", "planned": 2, "at": len(landed),
+                               "confirmed_before_pause": landed})
+    assert paused.state == cartrun.LOGIN and paused.landed == landed and paused.link == link
+    stored = cartrun._all()
+    stored[code]["future_metadata"] = {"preserve": True}
+    repo.set_setting(cartrun.KEY, json.dumps(stored, ensure_ascii=False))
+
+    store_accounts.mark_connected(code, device=True)
+
+    after = cartrun.get(code)
+    assert after is not None and after.state == cartrun.FAILED and after.login == ""
+    assert after.landed == landed and after.link == link and after.stamp == paused.stamp
+    assert cartrun._all()[code]["future_metadata"] == {"preserve": True}
+    assert "проверьте корзину" in after.note.lower()
+    stores = [repo.get_store(code)]
+    connection = _serialize_connections(stores)[code]
+    quote = _serialize_quotes(stores, None)[code]
+    assert connection["connected"] and not connection["again"]
+    assert quote["status"] == "error" and quote["reason"] == "failed"
+    assert quote["available_count"] == len(landed) and quote["cart_link"] == link
+    assert "проверьте корзину" in quote["note"].lower()
+    assert not quote["totals_usable"]
+
+
+def test_spa_snapshot_cannot_confirm_a_phone_login(home, monkeypatch):
+    from app.web.spa_api import _apply_sync, _serialize_connections
+
+    code = "pyaterochka"
+    monkeypatch.setattr(store_accounts, "_now", lambda: "2026-12-28T15:00:00")
+    monkeypatch.setattr(cartrun, "_now", lambda: "2026-12-28T15:00:00")
+    store_accounts.mark_connected(code, device=True)
+    cartrun.progress({"store": code, "state": "login", "stamp": "f0a123"})
+    store_accounts.forget(code)
+
+    _apply_sync({"connections": {code: {"connected": True, "mode": "session"}}})
+
+    state = _serialize_connections([repo.get_store(code)])[code]
+    assert state["again"] and not state["connected"]
+    assert cartrun.get(code).state == cartrun.LOGIN
+
+
+def test_legacy_phone_login_request_is_kept_until_device_confirmation(home):
+    from app.web.spa_api import _serialize_connections, _serialize_quotes
+
+    code = "pyaterochka"
+    store_accounts.mark_connected(code, device=True)
+    old_row = cartrun.Row(code=code, state=cartrun.LOGIN, by=cartrun.DEVICE,
+                          login="again", finished_at="2026-12-28T15:00:00")
+    # Сохранённое старым приложением состояние ещё не имеет отдельного признака.
+    repo.set_setting(cartrun.KEY, json.dumps({code: old_row.as_dict()}, ensure_ascii=False))
+    assert repo.get_setting(store_accounts.DEVICE_LOGIN_REQUIRED + code) is None
+    stores = [repo.get_store(code)]
+    assert _serialize_connections(stores)[code]["again"]
+    assert _serialize_quotes(stores, None)[code]["reason"] == "login"
+
+    store_accounts.mark_connected(code, device=True)
+
+    assert _serialize_connections(stores)[code]["connected"]
+    assert not _serialize_connections(stores)[code]["again"]
+    assert code not in _serialize_quotes(stores, None)
+
+
+@pytest.mark.parametrize("event, reason", [("address", "address"), ("refused", "refused"),
+                                           ("failed", "failed")])
+def test_legacy_phone_login_request_survives_a_later_cart_error(home, event, reason):
+    from app.web.spa_api import _serialize_connections, _serialize_quotes
+
+    code = "pyaterochka"
+    store_accounts.mark_connected(code, device=True)
+    old_row = cartrun.Row(code=code, state=cartrun.LOGIN, by=cartrun.DEVICE,
+                          login="again", finished_at="2026-12-28T15:00:00")
+    repo.set_setting(cartrun.KEY, json.dumps({code: old_row.as_dict()}, ensure_ascii=False))
+    assert repo.get_setting(store_accounts.DEVICE_LOGIN_REQUIRED + code) is None
+
+    cartrun.progress({"store": code, "state": event, "stamp": "b0b123"})
+
+    stores = [repo.get_store(code)]
+    assert _serialize_connections(stores)[code]["again"]
+    assert _serialize_quotes(stores, None)[code]["reason"] == reason
+
+
+def test_phone_confirmation_and_refusal_are_serialized(home, monkeypatch):
+    from app.web.spa_api import _serialize_connections
+
+    code = "pyaterochka"
+    monkeypatch.setattr(store_accounts, "_now", lambda: "2026-12-28T15:00:00")
+    monkeypatch.setattr(cartrun, "_now", lambda: "2026-12-28T15:00:00")
+    store_accounts.mark_connected(code, device=True)
+    started, release = threading.Event(), threading.Event()
+    refusal_started, refusal_done = threading.Event(), threading.Event()
+    real_save = store_accounts._save
+    errors = []
+
+    def held_save(data):
+        if threading.current_thread().name == "phone-confirm":
+            started.set()
+            if not release.wait(10):
+                raise TimeoutError("подтверждение входа не было освобождено тестом")
+        real_save(data)
+
+    def run(action):
+        users.activate(PHONE)
+        try:
+            action()
+        except Exception as exc:  # noqa: BLE001 — ошибка потока должна быть видна тесту
+            errors.append(exc)
+        finally:
+            users.deactivate()
+
+    monkeypatch.setattr(store_accounts, "_save", held_save)
+    def report_refusal():
+        refusal_started.set()
+        cartrun.progress({"store": code, "state": "login"})
+        refusal_done.set()
+
+    confirm = threading.Thread(name="phone-confirm", target=run,
+                               args=(lambda: store_accounts.mark_connected(code, device=True),))
+    refuse = threading.Thread(name="phone-refusal", target=run, args=(report_refusal,))
+    confirm.start()
+    try:
+        assert started.wait(10)
+        refuse.start()
+        assert refusal_started.wait(10)
+        assert not refusal_done.wait(0.1), "отказ записался, пока подтверждение держит замок"
+    finally:
+        release.set()
+        confirm.join(10)
+        if refuse.ident is not None:
+            refuse.join(10)
+
+    assert not confirm.is_alive() and not refuse.is_alive() and not errors
+    state = _serialize_connections([repo.get_store(code)])[code]
+    assert state["again"] and not state["connected"]

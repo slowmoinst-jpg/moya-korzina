@@ -184,6 +184,7 @@ ABILITIES: dict[str, Ability] = {
 
 # Ключ в настройках рабочего места: подключения хранятся в базе человека, не в общей.
 KEY = "store_accounts"
+DEVICE_LOGIN_REQUIRED = "store_accounts.device_login_required."
 
 
 @dataclass
@@ -199,6 +200,7 @@ class Connection:
     points: float | None = None            # баллы программы лояльности
     note: str = ""
     device: bool = False                   # вход живёт в приложении на телефоне, не у сервера
+    device_login_required: bool = False    # телефон сообщил, что этот вход больше не действует
 
     def as_dict(self) -> dict:
         return {"store_code": self.store_code, "connected": self.connected,
@@ -241,6 +243,8 @@ def connection(store_code: str) -> Connection:
         points=raw.get("points"),
         note=str(raw.get("note") or ""),
         device=bool(raw.get("device")),
+        device_login_required=bool(raw.get("connected") and raw.get("device")
+                                   and repo.get_setting(DEVICE_LOGIN_REQUIRED + store_code) == "1"),
     )
 
 
@@ -260,7 +264,8 @@ def connections() -> list[Connection]:
 def mark_connected(store_code: str, *, account: str | None = None,
                    gives: tuple[str, ...] | list[str] | None = None,
                    points: float | None = None,
-                   note: str = "", device: bool = False) -> Connection:
+                   note: str = "", device: bool = False,
+                   confirmed_on_device: bool = True) -> Connection:
     """Записать, что сборщик увидел человека вошедшим в этой сети.
 
     Вызывается не кнопкой «подключить», а отчётом сборщика: подключение — это не
@@ -269,22 +274,53 @@ def mark_connected(store_code: str, *, account: str | None = None,
     """
     if store_code not in ABILITIES:
         raise ValueError(f"для сети «{store_code}» вход ничего не даёт")
-    data = _load()
-    was = data.get(store_code) or {}
-    now = _now()
-    data[store_code] = {
-        "connected": True,
-        "connected_at": was.get("connected_at") or now,
-        "last_seen_at": now,
-        "account": account or was.get("account"),
-        "gives": list(gives if gives is not None else ABILITIES[store_code].gives),
-        "points": points if points is not None else was.get("points"),
-        "note": note or was.get("note") or "",
-        "device": device or bool(was.get("device")),
-    }
-    _save(data)
+    from app import cartrun
+
+    # Общий замок со строками корзин определяет порядок подтверждения входа и
+    # следующего отказа даже при одинаковых отметках времени.
+    with cartrun._WRITE:
+        data = _load()
+        was = data.get(store_code) or {}
+        now = _now()
+        confirmed = device and confirmed_on_device
+        data[store_code] = {
+            "connected": True,
+            "connected_at": was.get("connected_at") or now,
+            "last_seen_at": now,
+            "account": account or was.get("account"),
+            "gives": list(gives if gives is not None else ABILITIES[store_code].gives),
+            "points": points if points is not None else was.get("points"),
+            "note": note or was.get("note") or "",
+            "device": device or bool(was.get("device")),
+        }
+        _save(data)
+        if confirmed:
+            repo.set_setting(DEVICE_LOGIN_REQUIRED + store_code, None)
+            cartrun._clear_device_login_locked(store_code)
     log.info("%s: подключение подтверждено сборщиком", store_code)
     return connection(store_code)
+
+
+def _require_device_login_locked(store_code: str) -> bool:
+    """Зафиксировать отказ для подключённого телефона; cartrun._WRITE уже занят."""
+    from app import chains
+
+    if store_code not in ABILITIES or not chains.is_active(store_code) or repo.get_store(store_code) is None:
+        return False
+    raw = _load().get(store_code) or {}
+    if not raw.get("connected") or not raw.get("device"):
+        return False
+    repo.set_setting(DEVICE_LOGIN_REQUIRED + store_code, "1")
+    return True
+
+
+def require_device_login(store_code: str) -> None:
+    """Телефон подтвердил отказ авторизации, не изменяя строку корзины."""
+    from app import cartrun
+
+    with cartrun._WRITE:
+        if not _require_device_login_locked(store_code):
+            raise ValueError("У сети нет действующего подключения на телефоне")
 
 
 def forget(store_code: str) -> None:
@@ -294,10 +330,13 @@ def forget(store_code: str) -> None:
     к своему аккаунту, человек выходит из него в самом магазине. Здесь мы лишь
     перестаём считать, что он вошёл.
     """
-    data = _load()
-    if data.pop(store_code, None) is not None:
-        _save(data)
-        log.info("%s: подключение забыто", store_code)
+    from app import cartrun
+
+    with cartrun._WRITE:
+        data = _load()
+        if data.pop(store_code, None) is not None:
+            _save(data)
+            log.info("%s: подключение забыто", store_code)
 
 
 def gives(store_code: str) -> tuple[str, ...]:
