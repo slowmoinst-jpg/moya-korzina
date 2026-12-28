@@ -18,7 +18,7 @@ def script(name: str) -> str:
     source = MAIN.read_text(encoding="utf-8").split(f"private static final String {name} =", 1)[1]
     result = []
     for line in source.splitlines():
-        part = re.fullmatch(r'\s*\+?\s*(".*")(;?)\s*', line)
+        part = re.fullmatch(r'\s*\+?\s*(".*")(;?)\s*\+?\s*', line)
         if part:
             result.append(json.loads(part[1]))
             if part[2]:
@@ -60,6 +60,17 @@ def seen(page, names, html):
     return result
 
 
+def login_script(chain: str, manual: bool = False) -> str:
+    source = MAIN.read_text(encoding="utf-8").split("private static String loginStateJs(", 1)[1]
+    expression = source.split("return ", 1)[1].split("JSONObject.quote(chain)", 1)[0]
+    js = "".join(json.loads(m) for m in re.findall(r'"(?:[^"\\]|\\.)*"', expression))
+    state = js + json.dumps(chain) + ")"
+    if chain == "magnit":
+        asset = (MAIN.parents[4] / "assets/cartapi.js").read_text(encoding="utf-8")
+        return "(function(manual){" + asset + "\nreturn " + state + ";})(" + json.dumps(manual) + ")"
+    return state
+
+
 @pytest.mark.parametrize("html, expected", [
     ("<header><button>Войти</button></header>", "out"),
     ("<main><button>Войти</button></main>", "out"),
@@ -81,10 +92,7 @@ def seen(page, names, html):
 ])
 def test_pyat_login_uses_the_visible_shop_page_before_old_account_data(cart_page, html, expected):
     # Воспроизводим тот же скрипт, который приложение передаёт WebView.
-    source = MAIN.read_text(encoding="utf-8").split("private static String loginStateJs(", 1)[1]
-    expression = source.split("return ", 1)[1].split("JSONObject.quote(chain)", 1)[0]
-    js = "".join(json.loads(m) for m in re.findall(r'"(?:[^"\\]|\\.)*"', expression))
-    js += '"pyaterochka")'
+    js = login_script("pyaterochka")
     cart_page.set_content(html)
     for saved in [
         {"server_token": "old"},
@@ -95,6 +103,215 @@ def test_pyat_login_uses_the_visible_shop_page_before_old_account_data(cart_page
             "saved => {const localStorage = {getItem: k => saved[k] || null}; return " + js + "}", saved,
         )
         assert result == expected
+
+
+@pytest.mark.parametrize("authorized, expected", [
+    (True, "in"), (False, "out"), ("false", "out"), (None, "out"),
+])
+def test_magnit_login_waits_for_the_store_not_the_public_loyalty_banner(cart_page, authorized, expected):
+    # На гостевой главной сначала рисуется маркетинговая надпись и лишь потом «Войти».
+    cart_page.set_content("<header>Карта Магнит Плюс</header><main>Мои заказы</main>")
+    result = cart_page.evaluate("""async authorized => {
+        const location={origin:"https://magnit.ru", hostname:"magnit.ru"};
+        const window={}, localStorage={getItem: () => 'old'};
+        const calls=[];
+        let release;
+        const fetch=(path,o) => {
+            calls.push([path,o.method]);
+            return new Promise(resolve => { release=()=>resolve({ok:true,json:async()=>({authorized})}); });
+        };
+        const run=()=>""" + login_script("magnit") + """;
+        const a=run(), b=run();
+        if (release) release();
+        await new Promise(resolve=>setTimeout(resolve,0));
+        return [a,b,run(),calls];
+    }""", authorized)
+    assert result[:2] == ["loading", "loading"]
+    assert result[2:] == [expected, [["/_auth/refresh", "POST"]]]
+
+
+@pytest.mark.parametrize("origin, html, expected", [
+    ("https://magnit.ru", "<input type=tel><button>Войти</button>", "form"),
+    ("https://id.magnit.ru", "<h1>Вход в личный кабинет</h1>", "unconfirmed"),
+])
+def test_magnit_login_will_not_reuse_the_last_success_on_a_form_or_another_host(
+        cart_page, origin, html, expected):
+    cart_page.set_content(html)
+    result = cart_page.evaluate("""origin => {
+        const location=new URL(origin), localStorage={getItem: ()=>'old'};
+        const window={__kzMagnitLogin:{until:Date.now()+4000,state:'in'}};
+        const fetch=()=>{throw Error('Unexpected refresh')};
+        return """ + login_script("magnit") + "}", origin)
+    assert result == expected
+
+
+@pytest.mark.parametrize("status,expected", [
+    (401, "out"), (403, "limited"), (429, "limited"), (503, "unconfirmed"), (0, "unconfirmed"),
+])
+def test_magnit_login_errors_do_not_start_a_request_at_every_tick(cart_page, status, expected):
+    cart_page.set_content("<main>Мои заказы</main>")
+    checks = cart_page.evaluate("""async status => {
+        const location=new URL('https://magnit.ru/'),window={};
+        const localStorage={getItem:()=>null};
+        let calls=0;
+        const fetch=async()=>{calls++;if(!status)throw Error('offline');return {ok:false,status};};
+        const run=()=>""" + login_script("magnit") + """;
+        const first=run();
+        await new Promise(resolve=>setTimeout(resolve,0));
+        return [first,run(),run(),calls];
+    }""", status)
+    assert checks == ["loading", expected, expected, 1]
+
+
+@pytest.mark.parametrize("field", [
+    '<input placeholder="Промокод">',
+    '<label>Телефон получателя<input type="tel"></label>',
+    '<input type="tel" style="visibility:hidden">',
+    '<div style="opacity:0"><input type="tel"></div>',
+])
+def test_magnit_checks_the_session_despite_non_login_fields(cart_page, field):
+    cart_page.set_content("<main>Мой профиль</main>" + field)
+    state = cart_page.evaluate("""async () => {
+        const location=new URL('https://magnit.ru/'),window={},localStorage={};
+        const fetch=async()=>({ok:true,json:async()=>({authorized:true})});
+        const run=()=>""" + login_script("magnit") + """;
+        const first=run();
+        await new Promise(resolve=>setTimeout(resolve,0));
+        return [first,run()];
+    }""")
+    assert state == ["loading", "in"]
+
+
+@pytest.mark.parametrize("header", ["600", "Tue, 01 Jan 2030 00:10:00 GMT"])
+def test_magnit_login_honors_the_store_pause_even_on_a_new_page(cart_page, header):
+    cart_page.set_content("<header>Войти</header>")
+    checks = cart_page.evaluate("""async retryAfter => {
+        const location=new URL('https://magnit.ru/'),localStorage={};
+        let window={}, now=Date.parse('Tue, 01 Jan 2030 00:00:00 GMT'), calls=0;
+        const fetch=async()=>{calls++;return {ok:false,status:429,headers:{get:()=>retryAfter}};};
+        const run=()=>""" + login_script("magnit") + """;
+        const clock=Date.now;
+        Date.now=()=>now;
+        try {
+            run();
+            await new Promise(resolve=>setTimeout(resolve,0));
+            const first=run();
+            window={}; now+=599000;
+            const second=run();
+            now+=2000;
+            return [first,second,run(),calls];
+        } finally {Date.now=clock;}
+    }""", header)
+    assert checks == ["limited", "limited", "loading", 2]
+
+
+def test_magnit_login_discards_a_late_success_after_showing_the_phone_form(cart_page):
+    cart_page.set_content("<main>Войти</main>")
+    checks = cart_page.evaluate("""async () => {
+        const location=new URL('https://magnit.ru/'),window={};
+        const localStorage={getItem:()=>null};
+        let finish;
+        const fetch=()=>new Promise(resolve=>{finish=()=>resolve({ok:true,json:async()=>({authorized:true})});});
+        const run=()=>""" + login_script("magnit") + """;
+        const first=run();
+        document.body.innerHTML='<input inputmode="tel"><button>Войти</button>';
+        const second=run();
+        finish();
+        await new Promise(resolve=>setTimeout(resolve,0));
+        document.body.innerHTML='<main>Карта Магнит Плюс</main>';
+        return [first,second,run()];
+    }""")
+    assert checks == ["loading", "form", "loading"]
+
+
+def test_magnit_manual_login_refreshes_the_guest_result_without_duplicate_posts(cart_page):
+    cart_page.set_content("<main>Магнит</main>")
+    checks = cart_page.evaluate("""async () => {
+        const location=new URL('https://magnit.ru/'),window={},localStorage={};
+        let calls=0;
+        const fetch=async()=>{calls++;return {ok:true,json:async()=>({authorized:calls===2})};};
+        const run=()=>""" + login_script("magnit") + """;
+        const manual=()=>""" + login_script("magnit", manual=True) + """;
+        run();
+        await new Promise(resolve=>setTimeout(resolve,0));
+        const a=run(), b=manual(), c=manual();
+        await new Promise(resolve=>setTimeout(resolve,0));
+        return [a,b,c,run(),calls];
+    }""")
+    assert checks == ["out", "loading", "loading", "in", 2]
+
+
+@pytest.mark.parametrize("markup, seconds, expected", [
+    ("<main>Профиль</main>", 3600, "in"),
+    ("<main>Мой профиль</main>", -60, "out"),
+    ("<button>Войти или создать X5ID</button>", 3600, "out"),
+    ("<input type=tel><button>Войти</button>", 3600, "form"),
+])
+def test_perekrestok_login_rejects_expired_or_contradicted_session(cart_page, markup, seconds, expected):
+    cart_page.set_content(markup)
+    state = cart_page.evaluate("""delta => {
+        const exp=Math.floor(Date.now()/1000)+delta;
+        const claim=btoa(JSON.stringify({isAnonymous:false,exp}));
+        const fake=encodeURIComponent(JSON.stringify({accessToken:'part.'+claim+'.part'}));
+        const doc=new Proxy(document,{get(d,key) {
+            if(key==='cookie')return 'session='+fake;
+            const v=d[key];return typeof v==='function' ? v.bind(d) : v;
+        }});
+        return (function(document){return """ + login_script("perekrestok") + "})(doc)}", seconds)
+    assert state == expected
+
+
+def tap_login(page, markup: str, host: str = "www.perekrestok.ru"):
+    page.set_content(markup)
+    return page.evaluate("""host => {
+        const location={hostname:host};
+        const clicks=[];
+        document.addEventListener('click',e=>{
+            e.preventDefault();clicks.push(e.target.closest('[id]').id);
+        });
+        const state=""" + script("LOGIN_TAP_JS") + """;
+        return [state,clicks];
+    }""", host)
+
+
+def test_perekrestok_login_opens_x5_instead_of_clicking_the_bottom_navigation(cart_page):
+    markup = """
+        <main>Вход в личный кабинет
+          <button id="x5"><span>Войти или создать X5ID</span></button>
+        </main>
+        <nav><button id="tab">Войти</button></nav>
+    """
+    assert tap_login(cart_page, markup) == ["tap", ["x5"]]
+    assert tap_login(cart_page, markup, "example.org") == ["tap", ["tab"]]
+
+
+@pytest.mark.parametrize("markup, state", [
+    ("<button id='consent' data-testid='login-consent'>Принимаю условия</button>", "none"),
+    ("<button id='send' data-testid='auth-submit'>Получить код</button>", "none"),
+    ("<button id='order' data-testid='account'>Оформить заказ</button>", "none"),
+    ("<button id='checkout' data-testid='account'><span style='display:inline-block;width:20px;height:20px'></span>Оплатить заказ</button>", "none"),
+    ("<form><button id='send'>Войти</button></form>", "none"),
+    ("<button id='tab'>Войти</button><div style='position:fixed;inset:0'>Принимаю условия</div>", "none"),
+    ("<button id='consent'>Согласиться и <span>Войти</span></button>", "none"),
+    ("<div id='consent' onclick='void 0'>Согласиться и <span>Войти</span></div>", "none"),
+    ("<label id='consent'><input type=checkbox>Принять условия и <span>Войти</span></label>", "none"),
+    ("<input type=tel><button id='send'>Войти</button>", "form"),
+    ("<input autocomplete=one-time-code><button id='send'>Войти</button>", "form"),
+    ("<button id='x5' disabled>Войти или создать X5ID</button>", "none"),
+    ("<button id='x5' style='visibility:hidden'>Войти или создать X5ID</button>", "none"),
+])
+def test_login_tap_avoids_order_consent_and_code_submission(cart_page, markup, state):
+    assert tap_login(cart_page, markup) == [state, []]
+
+
+def test_login_pages_use_the_fixprice_storefront_and_require_a_positive_login_check():
+    source = MAIN.read_text(encoding="utf-8")
+    assert '"https://fix-price.com/"' in source
+    assert 'https://fix-price.com/personal/' not in source
+    check = source.split("private void checkLoginOnce(", 1)[1].split("private void loginFound()", 1)[0]
+    assert 'hasLoginCookie(' not in check
+    assert '"in".equals(state)' in check
+    assert check.index('"loading".equals(state)') < check.index('else if (manual)')
 
 
 def test_cart_write_after_many_cart_reads_reaches_android_once(cart_page):

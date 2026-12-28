@@ -2197,6 +2197,54 @@ var KZ_CARTAPI = (function () {
   var MAGNIT_PREVIEW = '/webgate/v1/checkout/preview';
   var MAGNIT_OUT = /unavailable|out_?of_?stock|not_?available|sold_?out/i;
 
+  // Гостевая главная показывает «Карта Магнит Плюс» ещё до появления кнопки входа.
+  // Единственное подтверждение здесь — положительный ответ самого магазина.
+  function magnitLoginState(manual, hasForm) {
+    if (hasForm) {
+      delete window.__kzMagnitLogin;
+      return 'form';
+    }
+    if (location.origin !== 'https://magnit.ru') return 'unconfirmed';
+    var pauseKey = 'kz.magnit.loginRetryAfter';
+    try { if (Number(localStorage[pauseKey]) > Date.now()) return 'limited'; } catch (e) { }
+    var previous = window.__kzMagnitLogin;
+    if (previous && Date.now() < previous.until) {
+      if (!manual || previous.state === 'loading' || previous.state === 'limited') return previous.state;
+    }
+
+    // Поздний ответ после появления формы изменяет только прежний объект проверки.
+    var check = window.__kzMagnitLogin = { state: 'loading', until: Date.now() + 10000 };
+    var controller = typeof AbortController === 'function' ? new AbortController() : null;
+    var timer = controller && setTimeout(function () { controller.abort(); }, 8000);
+    function finish(state, ms) {
+      if (timer) clearTimeout(timer);
+      check.state = state;
+      check.until = Date.now() + ms;
+    }
+    var options = {
+      method: 'POST', credentials: 'include', body: '{}',
+      headers: { 'x-magnit-bff': '1', 'content-type': 'application/json' }
+    };
+    if (controller) options.signal = controller.signal;
+    fetch('/_auth/refresh', options).then(function (response) {
+      if (response.status === 401) return finish('out', 30000);
+      if (!response.ok) {
+        var retryAt = retryAfterTime(response.headers && response.headers.get('Retry-After'));
+        if (response.status === 403 || response.status === 429 || retryAt) {
+          var until = retryAt || Date.now() + 90000;
+          try { localStorage[pauseKey] = String(Math.max(until, Number(localStorage[pauseKey]) || 0)); } catch (e) { }
+          return finish('limited', until - Date.now());
+        }
+        return finish('unconfirmed', 30000);
+      }
+      return response.json().then(function (info) {
+        if (info && info.authorized === true) finish('in', 4000);
+        else finish('out', 30000);
+      });
+    }).catch(function () { finish('unconfirmed', 30000); });
+    return 'loading';
+  }
+
   /**
    * Корзина Магнита из ответа carts/lite (чтение и запись отдают её целиком). Весовой товар
    * лежит долями (0,4 кг) — такие артикулы в frac: упаковками их не поставить.
@@ -3073,6 +3121,7 @@ var KZ_CARTAPI = (function () {
     run: run,
     pyatLocalPlace: pyatLocalPlace,
     pyatLoginState: pyatLoginState,
+    magnitLoginState: magnitLoginState,
     parse: {
       perekrestok: perekParse,
       pyaterochka: pyatParse,
