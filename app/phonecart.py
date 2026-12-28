@@ -768,6 +768,12 @@ def _plan(body: dict, shared: dict | None = None) -> dict:
            # ли корзина с прошлой сборки в этой сети, и без перемен её не повторяет.
            "basket": basket_id,
            "stamp": _stamp(basket_id, custom_lines=picked.get("lines"))}
+    if not background:
+        # unknown включает и то, что телефон ещё попробует найти. При ручной
+        # сборке отдельно показываем позиции, для которых не будет даже попытки.
+        # Сравниваем по коду товара: название из чека и подпись могут отличаться.
+        res["unplanned"] = [line.title or line.name for line in lines
+                            if not line.product_id or line.product_id not in told] + skipped_names
     if store == "dixy":
         cached_nids = _dixy_nids()
         if cached_nids:

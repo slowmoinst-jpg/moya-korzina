@@ -328,7 +328,11 @@ def _serialize_connections(stores: list) -> dict[str, dict]:
             if row
             else (c.last_seen_at if c else None)
         )
-        again = bool(row and row.state == cartrun.LOGIN and row.login != "store" and not (c and c.device))
+        # У сервера своя сессия. Только явный отказ на телефоне отменяет
+        # сохранённый там вход. Ошибка адреса или связи оставляет его в силе.
+        again = bool(getattr(c, "device_login_required", False)
+                     or (row and row.state == cartrun.LOGIN and row.login != "store"
+                         and (not (c and c.device) or (row.by == cartrun.DEVICE and row.login == "again"))))
         out[st.code] = {
             "store_code": st.code,
             "connected": bool(c and c.connected and not again),
@@ -947,6 +951,7 @@ def _apply_sync(body: dict) -> bool:
                 store_accounts.mark_connected(
                     code,
                     device=(st.get("mode") == "session"),
+                    confirmed_on_device=False,
                 )
             elif not want and cur.connected and (not cur.device or (
                 st.get("disconnectSeen") and st["disconnectSeen"] == cur.connected_at

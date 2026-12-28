@@ -52,7 +52,6 @@ import {
   getStoreThresholdInfo,
   getStoreTopupSuggestions,
   pluralGoods,
-  pluralGoodsGenitive,
   pluralOrders,
   productLineName,
   type TopupSuggestion,
@@ -556,16 +555,14 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
     setCollapsedStores((prev) => ({ ...prev, [code]: !prev[code] }));
   };
 
-  const renderMissingSection = (storeCode: string | null, storeName: string | null) => {
+  const renderMissingSection = (storeCode?: string) => {
     if (!missingItems.length) return null;
-    const whereStore =
-      storeCode && storeName ? where(storeCode, storeName) : 'в этих магазинах';
 
     return (
       <div className="ub-store-missing">
         <div className="ub-store-missing-cap">
           <MissingIcon />
-          <span>Нет {whereStore}</span>
+          <span>Что не вошло в расчёт</span>
         </div>
 
         {missingItems.map((item) => {
@@ -1213,7 +1210,7 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
                             {storeMissingCount > 0 ? (
                               <span className="ub-status-pill is-warn-txt">
                                 <MissingIcon />
-                                <span>нет {pluralGoodsGenitive(storeMissingCount)}</span>
+                                <span>вне расчёта · {storeMissingCount}</span>
                               </span>
                             ) : (
                               <span className="ub-status-pill">
@@ -1292,7 +1289,7 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
                     <div className="ub-store-body">
                       {isSingleStore &&
                         missingItems.length > 0 &&
-                        renderMissingSection(sb.store_code, sb.store_name)}
+                        renderMissingSection(sb.store_code)}
 
                       {renderStoreItems(storeItems, sb.store_code)}
 
@@ -1321,7 +1318,7 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
             {/* Multi-store missing items card (only when items are unavailable across all chosen stores) */}
             {chosen.stores.length > 1 && missingItems.length > 0 && (
               <section className="ub-store-block ub-missing-card">
-                {renderMissingSection(null, null)}
+                {renderMissingSection()}
               </section>
             )}
           </div>

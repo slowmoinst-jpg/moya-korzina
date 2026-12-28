@@ -143,7 +143,34 @@ def test_sku_limit_applies_after_merging_and_line_overflow_is_visible(web, monke
     assert first["product_ids"] == [1, 62] and first["qty"] == 34
     assert first["clicks"] == cart.QTY_LIMIT and "30" in first["rounding"]
     assert data["unknown"] == ["Товар 61"] and "60" in data["note"]
+    assert data["unplanned"] == ["Товар 61"]
     assert data["total"] == 950  # 34 + 59 + 2, стоимость всего списка до ограничений телефона
+
+
+def test_manual_plan_lists_only_goods_the_phone_will_not_attempt(web):
+    client = logged_in(web)
+    milk = next(row for row in client.post("/api/device/cartplan", json={"store": "magnit"}).get_json()["lines"]
+                if row["sku"] == "m-1")
+    response = client.post("/api/device/cartplan", json={
+        "store": "magnit", "lines": [
+            {"product_id": milk["product_id"], "name": "Молоко"},
+            {"name": "Кефир 1%, 930 мл"},
+            {"name": "Аренда транспортного средства"},
+        ]})
+    plan = response.get_json()
+    assert [row["sku"] for row in plan["lines"]] == ["m-1"]
+    assert plan["unplanned"] == ["Кефир 1%, 930 мл"]
+
+
+def test_manual_search_limit_does_not_hide_unattempted_goods(web, monkeypatch):
+    monkeypatch.setattr(phonecart, "SEARCH_LIMIT", 1)
+    monkeypatch.setattr(phonecart, "_search_off", lambda _: False)
+    client = logged_in(web)
+    for key in ("search", "search_recent"):
+        plan = client.post("/api/device/cartplan", json={"store": "pyaterochka"}).get_json()
+        assert len(plan["unknown"]) == 2
+        assert len(plan[key]) == len(plan["unplanned"]) == 1
+        assert sorted([plan[key][0]["name"], *plan["unplanned"]]) == sorted(plan["unknown"])
 
 
 def test_the_buttons_rules_are_the_servers_own(web):
@@ -1434,6 +1461,7 @@ def test_second_plan_gives_search_recent(web, monkeypatch):
     assert second_res.get("search", []) == []
     assert len(second_res.get("search_recent", [])) == 1
     assert second_res["search_recent"][0]["name"] == "ЧАЙ ЧЁРН.ЛИСТ.100Г"
+    assert first_res["unplanned"] == second_res["unplanned"] == []
 
 
 def test_rules_api_total_verified():

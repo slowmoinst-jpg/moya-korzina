@@ -595,6 +595,168 @@ function edit(q, more) {
 
 
 @pytest.mark.skipif(NODE is None, reason="node не установлен")
+@pytest.mark.parametrize("reply,expected", [
+    ("{user:{token:'new'}}", "in"), ("{}", "out"), ("{user:null}", "out"), ("{user:{}}", "out"),
+    ("{user:{token:'guest',isAnonymous:true}}", "out"), ("401", "out"),
+    ("429", "limited"), ("503", "unconfirmed"),
+])
+def test_pyat_login_requires_a_live_session_once_per_page(reply, expected):
+    out = _run_node_script(PYAT_SHOP + """
+global.location = {origin: 'https://5ka.ru'};
+window.__kz5kaAuth = {token:'previous',at:Date.now(),rev:0};
+let checked = 0;
+const reply = REPLY;
+global.fetch = async () => {
+    checked++;
+    return typeof reply === 'number' ? {ok:false,status:reply} : {ok:true,status:200,json:async()=>reply};
+};
+(async () => {
+    const first = api.pyatLoginState(false);
+    const second = api.pyatLoginState(false);
+    await new Promise(resolve => setImmediate(resolve));
+    const result = api.pyatLoginState(false);
+    console.log(JSON.stringify([first,second,result,api.pyatLoginState(false),checked,calls()]));
+})();
+""".replace("REPLY", reply))
+    assert out == ["pending", "pending", expected, expected, 1, []]
+
+
+@pytest.mark.skipif(NODE is None, reason="node не установлен")
+def test_pyat_confirmed_login_invalidates_the_other_windows_recent_session():
+    out = _run_node_script(PYAT_SHOP + """
+global.location = {origin:'https://5ka.ru'};
+localStorage['cart-store'] = JSON.stringify({orderId:'live'});
+let login = 'one';
+global.fetch = async () => ({ok:true, json:async()=>({user:{token:login}})});
+(async () => {
+    const background = window;
+    global.sessionStorage = {};
+    const previous = sessionStorage;
+    await api.run(edit(2, {touch:false}));
+    global.window = {};
+    global.sessionStorage = {};
+    login = 'two';
+    api.pyatLoginState(false);
+    await new Promise(resolve => setImmediate(resolve));
+    global.window = background;
+    global.sessionStorage = previous;
+    const res = await api.run(edit(3, {touch:false}));
+    console.log(JSON.stringify([res.ok, sent.map(s => s.h['X-AUTHORIZATION'])]));
+})();
+""")
+    assert out == [True, ["one", "two", "two"]]
+
+
+@pytest.mark.skipif(NODE is None, reason="node не установлен")
+@pytest.mark.parametrize("peek", [False, True])
+def test_pyat_return_from_store_rechecks_a_login_even_without_app_login_flow(peek):
+    out = _run_node_script(PYAT_SHOP + """
+global.location = {origin:'https://5ka.ru'};
+localStorage['cart-store'] = JSON.stringify({orderId:'live'});
+let login = 'one', probes = 0;
+global.fetch = async () => { ++probes; return {ok:true,json:async()=>({user:{token:login}})}; };
+(async () => {
+    await api.run(edit(2, {touch:false, storeVisit:1}));
+    login = 'two'; // Смена входа на сайте без нажатия «Вход» в приложении.
+    if (PEEK) await api.run(edit(2, {peek:true, touch:false, storeVisit:2, lines:[]}));
+    const result = await api.run(edit(3, {touch:false, storeVisit:2}));
+    await api.run(edit(3, {touch:false, storeVisit:2}));
+    console.log(JSON.stringify([result.ok, probes, sent.map(s => s.h['X-AUTHORIZATION'])]));
+})();
+""".replace("PEEK", json.dumps(peek)))
+    assert out == [True, 2, ["one", *(["two"] * (4 if peek else 3))]]
+
+
+@pytest.mark.skipif(NODE is None, reason="node не установлен")
+def test_pyat_return_after_logout_cannot_write_with_previous_token():
+    out = _run_node_script(PYAT_SHOP + """
+global.location = {origin:'https://5ka.ru'};
+window.__kz5kaAuth = {token:'previous', at:Date.now(), rev:0, visit:10};
+global.fetch = async () => { throw new Error('offline'); };
+api.run(edit(3, {touch:false, storeVisit:11})).then(r =>
+    console.log(JSON.stringify([r.ok, r.stage, calls(), cart[123]])));
+""")
+    assert out == [False, "verify", [], 2]
+
+
+@pytest.mark.skipif(NODE is None, reason="node не установлен")
+def test_pyat_login_change_during_read_prevents_a_write_to_the_old_order():
+    out = _run_node_script(PYAT_SHOP + """
+global.location = {origin:'https://5ka.ru'};
+let login = 'one';
+global.fetch = async () => ({ok:true, json:async()=>({user:{token:login}})});
+const Shop = global.XMLHttpRequest;
+global.XMLHttpRequest = function () {
+    const x = new Shop();
+    const send = x.send;
+    x.send = b => { send(b); if (x.m==='GET') {login='two'; api.pyatLoginState(false);} };
+    return x;
+};
+api.run(edit(3, {touch:false})).then(r =>
+    console.log(JSON.stringify([r.ok, r.stage, calls(), cart[123]])));
+""")
+    assert out == [False, "verify", ["GET v10/orders/live/"], 2]
+
+
+@pytest.mark.skipif(NODE is None, reason="node не установлен")
+@pytest.mark.parametrize("reply,stage", [("401", "auth"), ("503", "service"), ("0", "verify")])
+def test_pyat_manual_collection_checks_even_a_recent_token_before_any_order(reply, stage):
+    out = _run_node_script(PYAT_SHOP + """
+global.location = {origin: 'https://5ka.ru'};
+window.__kz5kaAuth = {token:'previous',at:Date.now(),rev:0};
+global.fetch = async () => { if (!REPLY) throw new Error('offline'); return {ok:false,status:REPLY}; };
+api.run(edit(3, {touch:false, checkLogin:true})).then(r =>
+    console.log(JSON.stringify([r.ok,r.stage,r.operation,calls(),cart[123]])));
+""".replace("REPLY", reply))
+    assert out == [False, stage, "session", [], 2]
+
+
+@pytest.mark.skipif(NODE is None, reason="node не установлен")
+def test_pyat_refusal_during_a_write_does_not_repeat_the_item():
+    out = _run_node_script(PYAT_SHOP + """
+shop.putStatus = 401;
+api.run(edit(3, {touch:false})).then(r =>
+    console.log(JSON.stringify([r.ok,r.stage,r.status,r.before,calls(),cart[123]])));
+""")
+    assert out == [False, "auth", 401, {"123": 2, "456": 1},
+                   ["GET v10/orders/live/", "PUT v8/orders/live/item/123/"], 2]
+
+
+@pytest.mark.skipif(NODE is None, reason="node не установлен")
+def test_pyat_guest_session_with_http_200_stops_before_orders():
+    out = _run_node_script(PYAT_SHOP + """
+global.location = {origin: 'https://5ka.ru'};
+global.fetch = async () => ({ok:true,status:200,json:async()=>({user:null})});
+api.run(edit(3, {touch:false})).then(r =>
+    console.log(JSON.stringify([r.ok, r.stage, r.operation, calls(), cart[123]])));
+""")
+    assert out == [False, "auth", "session", [], 2]
+
+
+@pytest.mark.skipif(NODE is None, reason="node не установлен")
+@pytest.mark.parametrize("status,stage", [(401, "auth"), (403, "wall"), (429, "wall")])
+def test_pyat_session_refusal_never_uses_an_old_login_or_writes_a_guest_cart(status, stage):
+    out = _run_node_script(PYAT_SHOP + """
+global.location = {origin: 'https://5ka.ru'};
+global.sessionStorage = {'kz.5ka.auth': JSON.stringify({token: 'stale', at: 1})};
+localStorage['kz.5ka.cart'] = 'old';
+global.fetch = async () => ({ok:false, status: STATUS,
+    headers: {get: name => name === 'Retry-After' && STATUS === 429 ? '60' : null}});
+api.run(edit(3, {touch:false})).then(r => console.log(JSON.stringify({
+    result: [r.ok, r.stage, r.status, r.operation], calls: calls(), qty: cart[123],
+    stale: !!sessionStorage['kz.5ka.auth'] || !!window.__kz5kaAuth,
+    memo: !!localStorage['kz.5ka.cart'], order: !!localStorage['kz.5ka.order'],
+    waiting: r.retryAt > Date.now() && Number(localStorage['kz.5ka.retryAfter']) === r.retryAt
+})));
+""".replace("STATUS", str(status)))
+    assert out["result"] == [False, stage, status, "session"]
+    assert out["calls"] == [] and out["qty"] == 2 and not out["memo"]
+    if status == 401:
+        assert not out["stale"] and not out["order"]
+    assert out["waiting"] is (status == 429)
+
+
+@pytest.mark.skipif(NODE is None, reason="node не установлен")
 def test_pyaterochka_touch_edit_is_one_write_by_the_remembered_cart():
     """Корзину видели меньше минуты назад: правка по касанию её не перечитывает, сверка — по ответу записи."""
     out = _run_node_script(PYAT_SHOP + """

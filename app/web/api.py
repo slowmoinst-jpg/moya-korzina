@@ -402,6 +402,20 @@ def device_connected():
     return _device_call("connected", _mark_device_connected)
 
 
+def _device_login_required(payload: dict) -> dict:
+    """Зафиксировать подтверждённый телефоном отказ входа без изменения корзины."""
+    from app import store_accounts
+
+    store = str(payload.get("store") or "").strip().lower()
+    store_accounts.require_device_login(store)
+    return {"ok": True, "store": store, "login_required": True}
+
+
+@bp.route("/device/login-required", methods=["POST"])
+def device_login_required():
+    return _device_call("login-required", _device_login_required)
+
+
 def _number(value) -> float | None:
     """Число из тела запроса. None — не прислали, пусто или мусор."""
     if value is None or value == "":

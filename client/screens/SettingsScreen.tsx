@@ -258,6 +258,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
 
   const authStore = authStoreCode ? storeByCode.get(authStoreCode) : null;
   const storeConnected = !!authStoreCode && connected(ws.connections[authStoreCode]);
+  const loginDestination = authStoreCode === 'pyaterochka' ? '«Пятёрочку»' : authStore?.name || authStoreCode;
   const authStoreLoginUrl = authStoreCode ? STORE_LOGIN_URLS[authStoreCode] || 'https://vkusvill.ru/' : '';
 
   return (
@@ -411,7 +412,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                       <div className="nm">{st?.name || code}</div>
                       <div className="sub">
                         {ws.isDemo ? 'Скидки и бонусы' : isAndroidApp
-                          ? 'Войти в приложении'
+                          ? (ws.connections[code]?.again ? 'Войти снова' : 'Войти в приложении')
                           : bonusVal > 0
                             ? `Бонусы ${Math.round(bonusVal)} ₽`
                             : 'Войти / бонусы'}
@@ -642,7 +643,8 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                   <h3>{authStore?.name || authStoreCode}</h3>
                   <small>
                     {ws.isDemo ? 'Демо · скидки и бонусы'
-                      : storeConnected ? 'Аккаунт подключён'
+                      : storeConnected ? 'Вход сохранён на телефоне'
+                      : ws.connections[authStoreCode]?.again ? 'Войдите снова'
                       : ws.connections[authStoreCode]?.connected ? 'Вход пока не подтверждён'
                         : 'Вход, скидки и бонусы'}
                   </small>
@@ -669,7 +671,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                 <div className="spa-store-auth-box">
                   <p className="spa-modal-desc">
                     {storeConnected
-                      ? 'Проверьте адрес, товары и сумму в корзине магазина. Для этого не нужно заново распределять покупки.'
+                      ? 'Если магазин попросит, войдите снова. Проверьте адрес, товары и сумму в корзине магазина.'
                       : 'Вход сохраняется на телефоне. Когда вы меняете список, приложение проверяет цены и наличие по вашему адресу и собирает корзину.'}
                   </p>
                   {storeFailure && (
@@ -701,9 +703,9 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                     }}
                   >
                     <span>
-                      {ws.connections[authStoreCode]?.connected
-                        ? `Войти заново в ${authStore?.name || authStoreCode}`
-                        : `Войти в ${authStore?.name || authStoreCode}`}
+                      {ws.connections[authStoreCode]?.connected || ws.connections[authStoreCode]?.again
+                        ? `Войти заново в ${loginDestination}`
+                        : `Войти в ${loginDestination}`}
                     </span>
                     <Icon name="out" />
                   </button>
