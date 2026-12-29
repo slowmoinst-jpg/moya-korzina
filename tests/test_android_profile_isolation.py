@@ -51,14 +51,26 @@ def test_owned_quantities_keep_the_buyers_original_and_conservative_external_edi
     native = NATIVE.read_text(encoding="utf-8")
     owned = method(main, "private static int ownedAt(")
     after = method(main, "private static int ownedAfter(")
+    confirmed = method(main, "private static int confirmedApiPut(")
     success = method(main, "private static boolean shouldRememberSuccess(")
     quantity_note = method(main, "private static String apiQuantityNote(")
     receipt = method(main, "private void handleCartApiResult(")
+    assert 'confirmedApiPut(r.code, resultLine)' in receipt
     assert 'apiQuantityNote(target, resCart == null ? -1 : resCart.optInt(s, 0))' in receipt
     native_owned = method(native, "private static int ownedAt(")
     run_java(tmp_path, f"""public class MainActivity {{
 {owned}
 {after}
+static class JSONObject {{
+    boolean success;
+    String how = "request";
+    Object confirmed;
+    Object opt(String key) {{ return "confirmedPut".equals(key) ? confirmed : null; }}
+    boolean optBoolean(String key, boolean def) {{ return "ok".equals(key) ? success : def; }}
+    String optString(String key, String def) {{ return "how".equals(key) ? how : def; }}
+    int optInt(String key, int def) {{ return "put".equals(key) ? 2 : def; }}
+}}
+{confirmed}
 {success}
 {quantity_note}
 static class Native {{ {native_owned} }}
@@ -67,6 +79,21 @@ public static void main(String[] args) {{
     check(ownedAfter(0, -1, 5, 5, 1, 0) == 0);
     check(ownedAfter(0, -1, 1, 4, 4, 3) == 3);
     check(ownedAfter(3, 4, 4, 1, 0, 0) == 0);
+    JSONObject partial = new JSONObject();
+    partial.confirmed = 1;
+    int credited = confirmedApiPut("dixy", partial);
+    check(credited == 1 && confirmedApiPut("pyaterochka", partial) == 0);
+    int mine = ownedAfter(0, -1, 0, 1, 2, credited);
+    check(mine == 1 && ownedAt(mine, 1, 2) == 1); // later buyer addition stays
+    check(ownedAfter(mine, 1, 2, 1, 0, 0) == 0);
+    check(ownedAfter(0, -1, 1, 1, 2, credited) == 0);
+    partial.success = true;
+    check(confirmedApiPut("pyaterochka", partial) == 2);
+    partial.how = "kept";
+    check(confirmedApiPut("dixy", partial) == 0);
+    partial.how = "request";
+    for (Object bad : new Object[] {{null, false, "1", -1, 0, 1.5, Double.NaN, Double.POSITIVE_INFINITY}})
+        {{ partial.confirmed = bad; check(confirmedApiPut("dixy", partial) == 0); }}
     check(ownedAt(3, 4, 3) == 2);
     // Buyer already had three. Our fourth pack was dropped by the shop.
     check(ownedAt(1, 4, 3) == 0);
@@ -189,6 +216,7 @@ public static void main(String[] args) {{
   MainActivity a = new MainActivity();
   a.prefs.values.put("auth.bearer", "old"); a.prefs.values.put("order.current", "old");
   a.prefs.values.put("done.magnit", "old"); a.prefs.values.put("plan.magnit", "old");
+  a.prefs.values.put("checkout.review.magnit", "old");
   a.prefs.values.put("planAt.magnit", "old"); a.prefs.values.put("failed.magnit", "old");
   a.prefs.values.put("apifail.magnit", "old"); a.prefs.values.put("in.magnit", "keep");
   a.prefs.values.put("ledger.magnit", "ledger"); JSONObject.item = new JSONObject("");
@@ -203,6 +231,7 @@ public static void main(String[] args) {{
   a.handler.jobs.get(0).run(); // late A token must not restore itself
   check("B".equals(a.prefs.values.get("auth.bearer")) && "B".equals(apiBearerToken));
   check(!a.prefs.values.containsKey("order.current") && !a.prefs.values.containsKey("done.magnit"));
+  check(!a.prefs.values.containsKey("checkout.review.magnit"));
   check(!a.prefs.values.containsKey("plan.magnit") && !a.prefs.values.containsKey("planAt.magnit"));
   check(!a.prefs.values.containsKey("failed.magnit") && !a.prefs.values.containsKey("apifail.magnit"));
   check("keep".equals(a.prefs.values.get("in.magnit")) && !JSONObject.item.productId);
@@ -231,6 +260,115 @@ def test_request_captures_one_profile_identity_and_filters_late_replies():
     assert 'requestAppWithAuth(session, "", path, body, reply)' in receipt
 
 
+def test_unrequested_skus_never_become_owned_and_late_matches_are_not_extra(tmp_path):
+    source = MAIN.read_text(encoding="utf-8")
+    receipt = method(source, "private void handleCartApiResult(")
+    finish = method(source, "private void finishRun(")
+    assert "if (resCart != null && !reckoned)" in receipt
+    assert 'if (res.optBoolean("ok", false)) observeShopItems(r, resCart);' in receipt
+    assert "hasUnmatchedItems(r)" in finish and 'put("unmatched", true)' in finish
+    assert 'remember(r, !extra && shouldRememberSuccess(' in finish
+    observe = method(source, "private static void observeShopItems(")
+    unmatched = method(source, "private static boolean hasUnmatchedItems(")
+    run_java(tmp_path, """import java.util.*;
+public class MainActivity {
+    static class JSONObject extends HashMap<String,Object> {
+        Iterator<String> keys(){ return keySet().iterator(); }
+        double optDouble(String k,double d){ return containsKey(k)?((Number)get(k)).doubleValue():d; }
+        int optInt(String k,int d){ return (int)optDouble(k,d); }
+        String optString(String k,String d){ return (String)getOrDefault(k,d); }
+    }
+    static class JSONArray extends ArrayList<JSONObject> {
+        int length(){return size();}
+        JSONObject optJSONObject(int i){return get(i);}
+    }
+    static class CartRun {
+        final Set<String> unmatched = new HashSet<>();
+        JSONObject want=new JSONObject(), cart=new JSONObject(), names=new JSONObject();
+        JSONArray items=new JSONArray();
+    }
+    """ + observe + unmatched + """
+    static void check(boolean ok){if(!ok)throw new AssertionError();}
+    public static void main(String[] args) {
+        CartRun r = new CartRun();
+        r.want.put("a",1);
+        r.items.add(new JSONObject());
+        JSONObject live = new JSONObject();
+        live.put("a",1); live.put("other",0);
+        observeShopItems(r, live);
+        check(!hasUnmatchedItems(r));
+        live.put("other",0.5);
+        observeShopItems(r, live);
+        check(hasUnmatchedItems(r));
+        check(r.cart.isEmpty() && r.names.isEmpty() && r.want.size()==1);
+        JSONObject found = new JSONObject();
+        found.put("sku","other"); r.items.add(found);
+        check(!hasUnmatchedItems(r));
+        r.items.remove(found);
+        live.remove("other"); observeShopItems(r, live);
+        check(!hasUnmatchedItems(r));
+    }
+}""")
+
+
+def test_shop_sums_distinguish_subtotal_and_payable_and_keep_unknown_fees_absent(tmp_path):
+    source = MAIN.read_text(encoding="utf-8")
+    rows = method(source, "private static JSONObject shopSums(")
+    assert "shopSums(totalObj, metaObj, totals)" in method(source, "private void handleCartApiResult(")
+    run_java(tmp_path, """import java.util.*;
+public class MainActivity {
+    static class JSONObject {
+        Map<String,Object> fields=new HashMap<>();
+        JSONObject put(String k,Object v){fields.put(k,v);return this;}
+        double optDouble(String k,double d){Object n=fields.get(k);return n instanceof Number?((Number)n).doubleValue():d;}
+        boolean has(String k){return fields.containsKey(k);}
+    }
+    static class JSONArray {
+        Map<String,JSONObject> byKind=new LinkedHashMap<>();
+        void put(JSONObject value){String key=(String)value.fields.get("kind");
+            if(byKind.put(key,value)!=null)throw new AssertionError(key);}
+        String text(String key){return (String)byKind.get(key).fields.get("row");}
+    }
+    static String money(double n){return String.valueOf(n);}
+    """ + rows + """
+    static void check(boolean ok){if(!ok)throw new AssertionError();}
+    public static void main(String[] args) throws Exception {
+        JSONObject total=new JSONObject().put("amount",297.99).put("goods",169.99)
+            .put("base",189.99).put("delivery",99).put("discount",20);
+        JSONObject meta=new JSONObject().put("cart_subtotal",198.99).put("service",29).put("shortfall",830.01);
+        JSONArray shown=new JSONArray();
+        JSONObject api=shopSums(total,meta,shown);
+        check(shown.text("total").contains("с доставкой") && shown.text("total").contains("297.99"));
+        check(shown.text("subtotal").contains("без доставки") && shown.text("subtotal").contains("198.99"));
+        check(shown.text("service").contains("29.0") && shown.text("shortfall").contains("830.01"));
+        check(api.optDouble("service",-1)==29 && api.optDouble("amount",-1)==297.99);
+        shown=new JSONArray();
+        api=shopSums(new JSONObject().put("amount",198.99).put("goods",169.99),null,shown);
+        check(!shown.byKind.containsKey("delivery") && !shown.byKind.containsKey("service"));
+        check(!api.has("delivery") && !api.has("service"));
+        shown=new JSONArray();
+        api=shopSums(new JSONObject().put("amount",198.99).put("delivery",0),null,shown);
+        check(!api.has("goods") && !api.has("service") && !shown.byKind.containsKey("goods"));
+        check(shown.text("delivery").contains("бесплатно") && api.optDouble("delivery",-1)==0);
+        shown=new JSONArray();
+        api=shopSums(new JSONObject().put("amount",198.99).put("delivery",-1).put("goods",169.99),null,shown);
+        check(!api.has("delivery") && !api.has("service"));
+    }
+}""")
+
+
+def test_manual_dixy_uses_the_current_cart_before_adding_or_offering_a_retry():
+    source = MAIN.read_text(encoding="utf-8")
+    manual = source[source.index("Runnable start = () -> withPyatAddress"):][:1400]
+    assert '"dixy".equals(r.code)' in manual and 'cartApi(r);' in manual
+    payload = method(source, "private void runCartApiPayload(")
+    assert 'input.put("checkStore", true)' in payload
+    receipt = method(source, "private void handleCartApiResult(")
+    assert 'pauseDixy(r, stage, why)' in receipt
+    assert 'pauseDixy(' in method(source, "private void apiGaveUp(")
+    assert "Открыть корзину" in method(source, "private void finishRun(")
+
+
 def test_failed_results_are_remembered_as_failures_and_retries_are_delayed():
     source = MAIN.read_text(encoding="utf-8")
     finish = method(source, "private void finishRun(")
@@ -238,9 +376,24 @@ def test_failed_results_are_remembered_as_failures_and_retries_are_delayed():
     decide = method(source, "private JSONObject decide(")
     assert '!done.optBoolean("ok") && System.currentTimeMillis() - doneAt < RETRY_MS' in decide
 
+def test_cart_visit_requires_review_after_touch_but_does_not_restart_the_writer():
+    source = MAIN.read_text(encoding="utf-8")
+    dispatch = method(source, 'public boolean dispatchTouchEvent(')
+    assert 'web.getGlobalVisibleRect' in dispatch and 'requireCartReview()' in dispatch
+    change = method(source, 'private void requireCartReview(')
+    assert 'chainBasketOverride' in change and 'checkout.review.' in change
+    assert 'remove("done.' not in change and 'startRun' not in change
+    assert 'requiresReview(code, basket, stamp)' in method(source, 'private String orderReport(')
+    assert 'requiresReview(' in method(source, 'public String cartReviews(')
+    assert 'remove("checkout.review."' in method(source, 'private void remember(')
+
+
 def test_only_the_latest_attempt_can_confirm_an_entire_selected_part(tmp_path):
     source = MAIN.read_text(encoding="utf-8")
     verified = method(source, "private static boolean verifiedOrderDone(")
+    shared = method(source, "private static boolean verifiedOrderReport(")
+    assert 'return orderReport(json, true)' in method(source, 'public String orderWarnings(')
+    assert 'return orderReport(json, false)' in method(source, 'public String orderResults(')
     run_java(tmp_path, f"""import java.util.*;
 public class MainActivity {{
     static final long FRESH_MS = 60;
@@ -251,6 +404,7 @@ public class MainActivity {{
         String optString(String k, String fallback) {{ return String.valueOf(getOrDefault(k, fallback)); }}
     }}
     {verified}
+    {shared}
     static void check(boolean ok) {{ if (!ok) throw new AssertionError(); }}
     public static void main(String[] args) {{
         JSONObject d = new JSONObject();
@@ -264,6 +418,17 @@ public class MainActivity {{
         check(!verifiedOrderDone(d, 7, "aa", 8, 6, 2, 101)); // later attempt
         check(!verifiedOrderDone(d, 7, "aa", 8, 5, 3, 101)); // partial
         check(!verifiedOrderDone(d, 7, "aa", 8, 5, 2, 160)); // expired
+        check(!verifiedOrderReport(d, 7, "aa", 8, 5, 2, 101, true));
+        d.put("ok", false); d.put("checkedWithExtra", 2);
+        check(!verifiedOrderDone(d, 7, "aa", 8, 5, 2, 101));
+        check(verifiedOrderReport(d, 7, "aa", 8, 5, 2, 101, true));
+        check(!verifiedOrderReport(d, 7, "bb", 8, 5, 2, 101, true));
+        check(!verifiedOrderReport(d, 6, "aa", 8, 5, 2, 101, true));
+        check(!verifiedOrderReport(d, 7, "aa", 9, 5, 2, 101, true));
+        check(!verifiedOrderReport(d, 7, "aa", 8, 6, 2, 101, true));
+        check(!verifiedOrderReport(d, 7, "aa", 8, 5, 1, 101, true));
+        check(!verifiedOrderReport(d, 7, "aa", 8, 5, 2, 160, true));
+        d.remove("checkedWithExtra"); d.put("ok", true);
         for (String flag : Arrays.asList("wall", "needsAddress", "ok")) {{
             d.put(flag, !flag.equals("ok"));
             check(!verifiedOrderDone(d, 7, "aa", 8, 5, 2, 101));

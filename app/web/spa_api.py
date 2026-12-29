@@ -413,6 +413,20 @@ def _serialize_quotes(stores: list, address: str | None) -> dict[str, dict]:
             and not row.missing and not row.unknown and not row.extra
             and freshness.is_fresh(items_at) and items_after_move
         )
+        # `unmatched` сообщает именно о прочитанном составе сети; обычное extra
+        # может происходить из журнала телефона и не доказывает чтение при сбое.
+        failed_with_read_extra = bool(
+            row.state == cartrun.FAILED and row.by == cartrun.DEVICE and not row.lost
+            and row.finished_at and row.planned > 0 and missing_names and not row.landed
+            and isinstance(row.extra, list)
+            and any(isinstance(item, dict) and item.get("unmatched") is True for item in row.extra)
+        )
+        has_extra_items = bool(
+            (status == "ready" or failed_with_read_extra) and not row.lost
+            and row.finished_at and total_cnt > 0 and (row.landed or missing_names) and row.stamp
+            and isinstance(row.extra, list) and row.extra
+            and freshness.is_fresh(items_at) and items_after_move
+        )
         # Один срок безопасен и для состава, и для денежного итога: когда они
         # сняты в разное время, доверие к котировке заканчивается по раннему.
         expiries = [freshness.expires_at_ms(items_at)]
@@ -423,6 +437,7 @@ def _serialize_quotes(stores: list, address: str | None) -> dict[str, dict]:
             "store_code": st.code,
             "status": status,
             "reason": _quote_reason(row),
+            "basket_id": row.basket_id,
             "stamp": row.stamp or None,
             "updated_at": row.finished_at or row.started_at or None,
             "expires_at_ms": quote_expires,
@@ -433,6 +448,7 @@ def _serialize_quotes(stores: list, address: str | None) -> dict[str, dict]:
             "goods_total": float(tot.goods) if (tot and tot.goods is not None) else None,
             "delivery_fee": float(tot.delivery) if (tot and tot.delivery is not None) else None,
             "service_fee": float(tot.service) if (tot and tot.service is not None) else 0.0,
+            "cart_subtotal": tot.cart_subtotal if totals_usable else None,
             "min_order": float(tot.minimal) if (tot and tot.minimal is not None) else None,
             "free_delivery_from": (
                 float(tot.free_delivery_from)
@@ -446,6 +462,7 @@ def _serialize_quotes(stores: list, address: str | None) -> dict[str, dict]:
             "store_total": float(tot.sum) if (tot and tot.source == cartrun.NETWORK) else None,
             "totals_usable": totals_usable,
             "items_confirmed": items_confirmed,
+            "has_extra_items": has_extra_items,
             "source": tot.source if tot else None,
             "note": row.note or None,
             "cart_link": cart_link,
@@ -1460,8 +1477,16 @@ def _auto_start_server_carts(phone: str, basket_id: int | None, stamp: str) -> l
     if not phone or phone == users.DEMO or basket_id is None or not stamp:
         return []
     started: list[str] = []
+    # road("metro") загружает пакет коннекторов. Завершаем инициализацию
+    # до запуска потока Ленты, который импортирует модуль из того же пакета.
+    routes = {}
     for code in cartrun.networks():
-        if cartrun.road(code) != cartrun.LINK:
+        try:
+            routes[code] = cartrun.road(code)
+        except ImportError as exc:
+            log.warning("Не удалось загрузить коннектор %s при синхронизации: %s", code, exc)
+    for code, road in routes.items():
+        if road != cartrun.LINK:
             if code == "lenta":
                 try:
                     if cartrun.attach_link_bg(phone, code, int(basket_id), stamp):

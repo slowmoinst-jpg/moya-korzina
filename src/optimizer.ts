@@ -655,6 +655,7 @@ function buildVariant(
       address_checked: quote?.address ?? null,
       live_verified: networkTotal !== null,
       network_total: networkTotal,
+      cart_subtotal: networkTotal !== null ? quote?.cart_subtotal ?? null : null,
       delivery_known: networkTotal === null || quote?.delivery_fee != null,
     });
   }

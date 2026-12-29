@@ -48,6 +48,8 @@ SAFE = {
     "change": "return;",
     "busy": 'return "{}";',
     "orderResults": 'return "[]";',
+    "orderWarnings": 'return "[]";',
+    "cartReviews": 'return "[]";',
     "ordered": "return false;",
 }
 

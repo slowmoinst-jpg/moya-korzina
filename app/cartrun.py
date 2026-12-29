@@ -1234,6 +1234,9 @@ def accept(report: dict, *, by: str = DEVICE) -> Row:
     raw_extra = report.get("extra")
     for item in (raw_extra if isinstance(raw_extra, list) else [])[:LIST_LIMIT]:
         if isinstance(item, dict):
+            if item.get("unmatched") is True:
+                extra.append({"unmatched": True, "name": "Другие товары в корзине магазина"})
+                continue
             name = " ".join(str(item.get("name") or "").split())[:NAME_LIMIT]
             if name:
                 extra.append({"name": name, "more": _int(item.get("more"), 1) or 1})

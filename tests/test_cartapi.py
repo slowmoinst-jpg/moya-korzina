@@ -195,6 +195,106 @@ def test_parse_pyaterochka():
 
 
 @pytest.mark.skipif(NODE is None, reason="node не установлен")
+def test_pyat_delivery_is_present_only_when_the_shop_supplies_a_valid_cost():
+    out = _run_node_script("""
+const cases = [
+  ['absent'], ['null', null], ['empty', ''], ['spaces', '  '], ['text', '100 руб.'],
+  ['negative', -1], ['negative_string', '-0.50'], ['nan', 'Infinity'], ['boolean', false],
+  ['zero_number', 0], ['zero_string', '0.00'], ['paid_number', 49.9], ['paid_string', '149.50']
+];
+const totals = {};
+cases.forEach(function (c) {
+  const basket = {items: [{product_plu: '2001', quantity: 1, total: '100.00', uom: 'шт'}],
+                  items_count: 1, total_sum: '100.00', total_discount: '0.00', final_sum: '149.50'};
+  if (c.length > 1) basket.delivery_cost = c[1];
+  totals[c[0]] = api.parse.pyaterochka({basket}).total;
+});
+console.log(JSON.stringify(totals));
+""")
+    for key in ("absent", "null", "empty", "spaces", "text", "negative", "negative_string", "nan", "boolean"):
+        assert "delivery" not in out[key], key
+        assert out[key]["amount"] == 149.5
+    assert out["zero_number"]["delivery"] == out["zero_string"]["delivery"] == 0
+    assert out["paid_number"]["delivery"] == 49.9
+    assert out["paid_string"]["delivery"] == 149.5
+
+
+@pytest.mark.skipif(NODE is None, reason="node не установлен")
+@pytest.mark.parametrize("field", ["final_sum", "total_sum"])
+def test_pyat_rejects_non_numeric_or_negative_order_totals(field):
+    out = _run_node_script("""
+const field = %s;
+const cases = [['absent'], ['null', null], ['empty', ''], ['spaces', '  '], ['text', '100 руб.'],
+               ['negative', -1], ['negative_string', '-0.5'], ['infinite', 'Infinity'], ['boolean', false],
+               ['zero_number', 0], ['zero_string', '0.00'], ['amount_number', 149.5], ['amount_string', '149.50']];
+const totals = {};
+cases.forEach(function (c) {
+  const basket = {items: [{product_plu: '2001', quantity: 1, total: '100', uom: 'шт'}], items_count: 1,
+                  total_sum: '100', total_discount: '0', final_sum: '149.5', delivery_cost: '0'};
+  if (c.length > 1) basket[field] = c[1]; else delete basket[field];
+  totals[c[0]] = api.parse.pyaterochka({basket}).total;
+});
+console.log(JSON.stringify(totals));
+""" % json.dumps(field))
+    for key in ("absent", "null", "empty", "spaces", "text", "negative", "negative_string", "infinite", "boolean"):
+        assert out[key] is None, (field, key)
+    expected_field = "amount" if field == "final_sum" else "base"
+    assert out["zero_number"][expected_field] == out["zero_string"][expected_field] == 0
+    assert out["amount_number"][expected_field] == out["amount_string"][expected_field] == 149.5
+
+
+@pytest.mark.skipif(NODE is None, reason="node не установлен")
+def test_dixy_observed_totals_only_expose_consistent_parts():
+    out = _run_node_script("""
+const sample = {template_data: {
+  items: [{xml_id: '2000571331', id: 221766, quantity: '1', ratio: 1,
+           priceSimple: '169.99', canBuy: true}], count: 1,
+  canBuyFrom: 1000, toCanBuy: 830.01, packages: {price: 29}, bskSumm: '198.99',
+  bskSummWithPackages: 198.99, baseBskSumm: '189.99', toPay: '297.99', deliveryPrice: '99',
+  minOrderSum: 1500
+}};
+function parse(change) {
+  const data = JSON.parse(JSON.stringify(sample));
+  if (change) change(data.template_data);
+  return api.parse.dixy(data);
+}
+const rows = {
+  observed: parse(),
+  wrongService: parse(t => { t.packages.price = 30; }),
+  unknownPrice: parse(t => { delete t.items[0].priceSimple; }),
+  noPackages: parse(t => { delete t.packages; }),
+  negativePackages: parse(t => { t.packages.price = -1; }),
+  zeroPackages: parse(t => { t.packages.price = 0; t.bskSumm = '169.99'; t.toPay = '268.99'; }),
+  wrongSubtotal: parse(t => { t.bskSumm = '199.99'; }),
+  badSubtotal: parse(t => { t.bskSumm = '198.99 руб'; }),
+  noDelivery: parse(t => { delete t.deliveryPrice; }),
+  zeroDelivery: parse(t => { t.deliveryPrice = 0; t.toPay = '198.99'; }),
+  noToPay: parse(t => { delete t.toPay; }),
+  wrongShortfall: parse(t => { t.toCanBuy = 100; }),
+  negativeShortfall: parse(t => { t.toCanBuy = -1; }),
+  excessiveShortfall: parse(t => { t.toCanBuy = 1001; }),
+  noMinimum: parse(t => { delete t.canBuyFrom; delete t.minOrderSum; }),
+  fallbackMinimum: parse(t => { delete t.canBuyFrom; t.minOrderSum = 1000; })
+};
+console.log(JSON.stringify(rows));
+""")
+    observed = out["observed"]
+    assert observed["cart"] == {"2000571331": 1}
+    assert (observed["total"]["amount"], observed["total"]["goods"], observed["total"]["delivery"]) == (297.99, 169.99, 99)
+    assert observed["meta"] == {"min_order": 1000, "service": 29, "cart_subtotal": 198.99, "shortfall": 830.01}
+    for key in ("wrongService", "unknownPrice", "noPackages", "negativePackages", "wrongSubtotal", "badSubtotal"):
+        assert "service" not in out[key]["meta"], key
+    for key in ("wrongSubtotal", "badSubtotal", "noDelivery", "noToPay"):
+        assert "cart_subtotal" not in out[key]["meta"], key
+    assert out["zeroDelivery"]["meta"]["cart_subtotal"] == 198.99
+    assert out["zeroPackages"]["meta"]["service"] == 0
+    assert out["noToPay"]["total"] is None
+    for key in ("wrongShortfall", "negativeShortfall", "excessiveShortfall", "noMinimum"):
+        assert "shortfall" not in out[key]["meta"], key
+    assert out["fallbackMinimum"]["meta"]["shortfall"] == 830.01
+
+
+@pytest.mark.skipif(NODE is None, reason="node не установлен")
 def test_parse_dixy():
     """Разбор ответа Дикси: q, goods, amount, base."""
     fixture = {
@@ -1343,6 +1443,95 @@ function edit(q, more) {
 
 
 @pytest.mark.skipif(NODE is None, reason="node не установлен")
+def test_dixy_manual_check_rechecks_store_and_keeps_existing_item():
+    out = _run_node_script(FAKE_XHR + """
+const sku = '2000571331', id = 221766;
+let state = 'defined';
+global.localStorage = {'kz.dixy.store': String(Date.now()),
+                       'kz.dixy.ids': JSON.stringify({[sku]: {id, ratio: 1, verified: 'detail-v1'}})};
+fakeXhr(function (u, b) {
+  if (b.get('action') === 'isStoreDefined') {
+    return state === 'defined' ? {storeDefined: true} : state === 'map' ? {action: 'showMap'} : {storeDefined: false};
+  }
+  if (b.get('action') !== 'calculateDiscounts') throw Error('Нельзя повторно положить товар покупателя');
+  return {template_data: {items: [{xml_id: sku, id, quantity: '1', ratio: 1, priceSimple: '169.99', canBuy: true}],
+                          count: 1, toPay: '297.99', deliveryPrice: '99'}};
+});
+(async function () {
+  const input = {chain: 'dixy', lines: [{sku, target: 1}], mine: {}, want: {[sku]: 1},
+                 drop: false, checkStore: true, pause_ms: 300, burst: 10};
+  const kept = await api.run(input), first = seen.splice(0);
+  state = 'undefined';
+  const missing = await api.run(input), second = seen.splice(0);
+  localStorage['kz.dixy.store'] = String(Date.now()); state = 'map';
+  const map = await api.run(input), third = seen.splice(0);
+  console.log(JSON.stringify({line: kept.lines && kept.lines[sku], cart: kept.cart, first,
+    missing: [missing.ok, missing.stage], second, map: [map.ok, map.stage], third,
+    cached: 'kz.dixy.store' in localStorage}));
+})();
+""")
+    assert (out["line"]["ok"], out["line"]["how"], out["line"]["q"], out["line"]["put"]) == (True, "kept", 1, 0)
+    assert out["cart"] == {"2000571331": 1}
+    assert out["first"] == ["POST /ajax/ajax.php isStoreDefined", "POST /ajax/ajax.php calculateDiscounts"]
+    assert out["missing"] == out["map"] == [False, "address"]
+    assert out["second"] == out["third"] == ["POST /ajax/ajax.php isStoreDefined"]
+    assert out["cached"] is False
+
+
+@pytest.mark.skipif(NODE is None, reason="node не установлен")
+@pytest.mark.parametrize("mode", ["add", "add_400", "add_then_update", "update", "reckoned_update", "drop_update", "remove", "final"])
+def test_dixy_stops_when_a_write_requests_store_selection(mode):
+    out = _run_node_script(FAKE_XHR + """
+const mode = %s, sku = '3001', id = 11;
+let quantity = mode === 'add' || mode === 'add_400' || mode === 'add_then_update' ? 0 : mode === 'drop_update' ? 2 : 1;
+let reads = 0;
+global.localStorage = {'kz.dixy.store': String(Date.now()),
+                       'kz.dixy.ids': JSON.stringify({[sku]: {id, ratio: 1, verified: 'detail-v1'}})};
+if (mode === 'reckoned_update') localStorage['kz.dixy.cart'] = JSON.stringify({at: Date.now(), parsed: {
+  cart: {[sku]: 1}, items: {[sku]: {id, q: 1, ratio: 1, price: 100, gone: false}}, total: null, reckoned: true
+}});
+fakeXhr(function (u, b) {
+  const action = b.get('action');
+  if (action === 'calculateDiscounts') {
+    if (mode === 'final' && ++reads > 1) return {action: 'showMap'};
+    const items = quantity ? [{xml_id: sku, id, quantity, ratio: 1, priceSimple: 100, canBuy: true}] : [];
+    return {template_data: {items, count: items.length, toPay: String(quantity * 100)}};
+  }
+  if (mode === 'add_then_update' && action === 'add') {
+    quantity = 1; return {changedProducts: [{quantity: 1, amount: 10}]};
+  }
+  if (mode === 'final' && action === 'update') {
+    quantity = 2; return {changedProducts: [{quantity: 2, amount: 10}]};
+  }
+  if (mode === 'add_400') return {__status: 400, action: 'showMap'};
+  return {action: 'showMap'};
+});
+(async function () {
+  const dropping = mode === 'drop_update' || mode === 'remove';
+  const target = mode === 'add' || mode === 'add_400' ? 1 : mode === 'drop_update' ? 1 : 2;
+  const result = await api.run({chain: 'dixy', lines: mode === 'remove' ? [] : [{sku, target}],
+    mine: dropping ? {[sku]: 1} : {}, seen: dropping ? {[sku]: quantity} : {},
+    want: mode === 'remove' ? {} : {[sku]: target}, drop: dropping, touch: mode === 'reckoned_update',
+    pause_ms: 300, burst: 10});
+  console.log(JSON.stringify({ok: result.ok, stage: result.stage, seen,
+                              cached: 'kz.dixy.store' in localStorage}));
+})();
+""" % json.dumps(mode))
+    assert (out["ok"], out["stage"], out["cached"]) == (False, "address", False)
+    expected = {
+        "add": ["calculateDiscounts", "add"],
+        "add_400": ["calculateDiscounts", "add"],
+        "add_then_update": ["calculateDiscounts", "add", "update"],
+        "update": ["calculateDiscounts", "update"],
+        "reckoned_update": ["update"],
+        "drop_update": ["calculateDiscounts", "update"],
+        "remove": ["calculateDiscounts", "remove"],
+        "final": ["calculateDiscounts", "update", "calculateDiscounts"],
+    }[mode]
+    assert out["seen"] == [f"POST /ajax/ajax.php {action}" for action in expected]
+
+
+@pytest.mark.skipif(NODE is None, reason="node не установлен")
 def test_dixy_card_identity_is_checked_before_any_write_or_cache_update():
     """Ошибочная страница и старая неподтверждённая пара не могут отправить чужой id в корзину."""
     out = _run_node_script(FAKE_XHR + """
@@ -1476,6 +1665,322 @@ def test_dixy_card_parser_scopes_the_real_markup_to_the_main_product():
 
 
 @pytest.mark.skipif(NODE is None, reason="node не установлен")
+@pytest.mark.parametrize("scenario,expected_ok,expected_quantity,expected_put", [
+    ("partial_confirmed", False, 1, 1),
+    ("partial_no_id", False, 1, 0),
+    ("partial_bad_id", False, 1, 0),
+    ("partial_bad_sku", False, 1, 0),
+    ("partial_multiple", False, 1, 0),
+    ("partial_wrong_quantity", False, 1, 0),
+    ("partial_ack_error", False, 1, 0),
+    ("partial_ack_zero", False, 1, 0),
+    ("partial_ack_message", False, 1, 0),
+    ("partial_ack_status", False, 1, 0),
+    ("partial_ack_status_number", False, 1, 0),
+    ("partial_ack_status_unknown", False, 1, 0),
+    ("partial_row_limit_string", False, 1, 0),
+    ("partial_row_unavailable_string", False, 1, 0),
+    ("partial_row_sku_conflict", False, 1, 0),
+    ("partial_error_conflicting_id", False, 1, 0),
+    ("partial_error_conflicting_quantity", False, 1, 0),
+    ("partial_final_more", False, 2, 0),
+    ("partial_final_gone", False, 1, 0),
+    ("partial_final_wrong_id", False, 1, 0),
+    ("partial_final_wrong_sku", False, 0, 0),
+    ("partial_no_final", None, None, 0),
+    ("full_add", True, 1, 1),
+    ("full_add_id_only", True, 1, 1),
+    ("full_add_sku_only", True, 1, 1),
+    ("full_add_no_id", True, 1, 0),
+    ("full_two", True, 2, 2),
+    ("full_two_unproven_first", True, 2, 0),
+    ("full_two_unproven_update", True, 2, 0),
+    ("full_update", True, 2, 1),
+    ("failed_update_applied", False, 2, 0),
+    ("failed_add_applied", False, 1, 0),
+    ("stale_update", True, 2, 0),
+    ("already_kept", True, 1, 0),
+])
+def test_dixy_confirmed_put_requires_write_receipt_and_final_cart(scenario, expected_ok, expected_quantity, expected_put):
+    """Владение подтверждают ответ записи по товару и финальная корзина, включая частичную сборку."""
+    out = _run_node_script(FAKE_XHR + """
+const scenario = %s, sku = '3001', id = 11;
+const existing = ['full_update', 'failed_update_applied', 'stale_update', 'already_kept'].includes(scenario);
+const one = scenario.startsWith('full_add') || scenario === 'failed_add_applied' || scenario === 'already_kept';
+let quantity = existing ? 1 : 0, reads = 0;
+global.localStorage = {'kz.dixy.store': String(Date.now()),
+  'kz.dixy.ids': JSON.stringify({[sku]: {id, ratio: 1, verified: 'detail-v1'}})};
+if (scenario === 'stale_update') localStorage['kz.dixy.cart'] = JSON.stringify({at: Date.now(), parsed: {
+  cart: {[sku]: 1}, items: {[sku]: {id, q: 1, ratio: 1, price: 100, gone: false}}, total: null
+}});
+function reply(action) {
+  const item = {id, xml_id: sku, quantity, amount: 10};
+  if ((action === 'add' && ['partial_no_id', 'full_add_no_id', 'full_two_unproven_first'].includes(scenario)) ||
+      (action === 'update' && scenario === 'full_two_unproven_update')) { delete item.id; delete item.xml_id; }
+  if (scenario === 'full_add_id_only') delete item.xml_id;
+  if (scenario === 'full_add_sku_only') delete item.id;
+  if (scenario === 'partial_bad_id') item.id = 99;
+  if (scenario === 'partial_bad_sku') item.xml_id = '3002';
+  if (scenario === 'partial_row_sku_conflict') item.sku = '3002';
+  if (scenario === 'partial_row_limit_string') item['bs-limit'] = 'true';
+  if (scenario === 'partial_row_unavailable_string') item.canBuy = 'false';
+  if (scenario === 'partial_wrong_quantity') item.quantity = 2;
+  if (scenario === 'partial_multiple') return {changedProducts: [item, {id: 99, xml_id: '3002', quantity: 1}]};
+  if (scenario === 'partial_ack_error') return {success: false, changedProducts: [item]};
+  if (scenario === 'partial_ack_zero') return {success: 0, changedProducts: [item]};
+  if (scenario === 'partial_ack_message') return {error: 'ошибка', changedProducts: [item]};
+  if (scenario === 'partial_ack_status') return {status: 'error', changedProducts: [item]};
+  if (scenario === 'partial_ack_status_number') return {status: '500', changedProducts: [item]};
+  if (scenario === 'partial_ack_status_unknown') return {status: 'unknown', changedProducts: [item]};
+  return {changedProducts: [item]};
+}
+fakeXhr(function (u, b) {
+  const action = b.get('action');
+  if (action === 'add') {
+    quantity = 1;
+    if (scenario === 'failed_add_applied') return {__status: 500};
+    return reply(action);
+  }
+  if (action === 'update') {
+    if (scenario.startsWith('partial_') || scenario === 'failed_update_applied') {
+      if (scenario === 'partial_final_more' || scenario === 'failed_update_applied') quantity = 2;
+      if (scenario === 'partial_error_conflicting_id')
+        return {__status: 500, changedProducts: [{id: 99, xml_id: '3002', quantity: 1}]};
+      if (scenario === 'partial_error_conflicting_quantity')
+        return {__status: 500, changedProducts: [{id, xml_id: sku, quantity: 2}]};
+      return {__status: 500};
+    }
+    quantity = Number(b.get('quantity'));
+    return reply(action);
+  }
+  reads++;
+  if (scenario === 'partial_no_final' && reads > 1) return {__status: 500};
+  let finalSku = sku, finalId = id;
+  if (reads > 1 && scenario === 'partial_final_wrong_id') finalId = 99;
+  if (reads > 1 && scenario === 'partial_final_wrong_sku') { finalSku = '3002'; finalId = 12; }
+  const items = quantity ? [{xml_id: finalSku, id: finalId, quantity, ratio: 1, priceSimple: 100,
+                            canBuy: !(reads > 1 && scenario === 'partial_final_gone')}] : [];
+  return {template_data: {items, toPay: String(quantity * 100), count: items.length}};
+});
+(async function () {
+  const result = await api.run({chain: 'dixy', lines: [{sku, target: one ? 1 : 2}], mine: {},
+    want: {[sku]: one ? 1 : 2}, drop: false, touch: scenario === 'stale_update', pause_ms: 300, burst: 10});
+  const line = result.lines && result.lines[sku];
+  console.log(JSON.stringify({ok: line ? line.ok : null, q: line ? line.q : null,
+    confirmedPut: line ? (line.confirmedPut || 0) : 0, cart: result.cart,
+    before: result.before, stage: result.stage, seen}));
+})();
+""" % json.dumps(scenario))
+    assert (out["ok"], out["q"], out["confirmedPut"]) == (expected_ok, expected_quantity, expected_put)
+    if scenario == "partial_no_final":
+        assert out["stage"] == "verify"
+    elif scenario == "partial_confirmed":
+        assert out["before"] == {} and out["cart"] == {"3001": 1}
+    calls = out["seen"]
+    assert calls.count("POST /ajax/ajax.php add") <= 1
+    assert calls.count("POST /ajax/ajax.php update") <= 1
+
+
+@pytest.mark.skipif(NODE is None, reason="node не установлен")
+@pytest.mark.parametrize("write_before_reread", [False, True])
+def test_dixy_confirmed_put_uses_a_fresh_baseline_for_the_whole_run(write_before_reread):
+    out = _run_node_script(FAKE_XHR + """
+const writeFirst = %s, ids = {'3001': 11, '3002': 12};
+const cart = writeFirst ? {'3001': 1} : {};
+const old = writeFirst ? {'3001': 1, '3002': 1} : {};
+const oldItems = {};
+Object.keys(old).forEach(s => { oldItems[s] = {id: ids[s], q: old[s], ratio: 1, price: 100, gone: false}; });
+global.localStorage = {'kz.dixy.store': String(Date.now()),
+  'kz.dixy.ids': JSON.stringify({'3001': {id: 11, ratio: 1, verified: 'detail-v1'},
+                                '3002': {id: 12, ratio: 1, verified: 'detail-v1'}}),
+  'kz.dixy.cart': JSON.stringify({at: Date.now(), parsed: {cart: old, items: oldItems, total: null}})};
+fakeXhr(function (u, b) {
+  const action = b.get('action');
+  const sku = Object.keys(ids).find(s => String(ids[s]) === b.get('id'));
+  if (action === 'add' || action === 'update') {
+    cart[sku] = action === 'add' ? (cart[sku] || 0) + 1 : Number(b.get('quantity'));
+    return {changedProducts: [{id: ids[sku], xml_id: sku, quantity: cart[sku]}]};
+  }
+  const items = Object.keys(cart).map(s => ({xml_id: s, id: ids[s], quantity: cart[s],
+                                             ratio: 1, priceSimple: 100, canBuy: true}));
+  return {template_data: {items, count: items.length, toPay: String(items.length * 100)}};
+});
+(async function () {
+  const lines = writeFirst ? [{sku: '3001', target: 2}, {sku: '3002', target: 1}] : [{sku: '3002', target: 1}];
+  const want = writeFirst ? {'3001': 2, '3002': 1} : {'3002': 1};
+  const result = await api.run({chain: 'dixy', lines, mine: {}, want, drop: false, touch: true,
+                                pause_ms: 300, burst: 10});
+  console.log(JSON.stringify({line: result.lines['3002'], cart: result.cart, seen}));
+})();
+""" % json.dumps(write_before_reread))
+    assert out["line"]["ok"] is True
+    assert out["line"]["confirmedPut"] == (0 if write_before_reread else 1)
+    assert out["seen"].count("POST /ajax/ajax.php add") == 1
+    assert out["seen"].count("POST /ajax/ajax.php update") == (1 if write_before_reread else 0)
+
+
+@pytest.mark.skipif(NODE is None, reason="node не установлен")
+@pytest.mark.parametrize("operation", ["add", "update"])
+@pytest.mark.parametrize("write_reply", [
+    {},
+    {"changedProducts": []},
+    {"changedProducts": [{"amount": 10}]},
+    {"changedProducts": [{"quantity": 0, "amount": 0, "bs-limit": True}]},
+])
+def test_dixy_confirms_incomplete_write_reply_from_final_cart(operation, write_reply):
+    """Принятая запись подтверждается составом корзины, а не формой ответа на запись."""
+    out = _run_node_script(FAKE_XHR + """
+const operation = %s, writeReply = %s;
+const sku = '3001', id = 11, target = operation === 'add' ? 1 : 2;
+let quantity = operation === 'add' ? 0 : 1;
+global.localStorage = {'kz.dixy.store': String(Date.now()),
+                       'kz.dixy.ids': JSON.stringify({[sku]: {id, ratio: 1, verified: 'detail-v1'}})};
+fakeXhr(function (u, b) {
+  const action = b.get('action');
+  if (action === 'add') { quantity++; return writeReply; }
+  if (action === 'update') { quantity = Number(b.get('quantity')); return writeReply; }
+  const items = quantity ? [{xml_id: sku, id, quantity, ratio: 1, priceSimple: 100, canBuy: true}] : [];
+  return {template_data: {items, toPay: String(quantity * 100), count: items.length}};
+});
+(async function () {
+  const result = await api.run({chain: 'dixy', lines: [{sku, target}], mine: {},
+                                want: {[sku]: target}, drop: false, pause_ms: 300, burst: 10});
+  console.log(JSON.stringify({ok: result.ok, line: result.lines && result.lines[sku],
+                              cart: result.cart, total: result.total, seen}));
+})();
+""" % (json.dumps(operation), json.dumps(write_reply)))
+    target = 1 if operation == "add" else 2
+    assert out["ok"] is True
+    assert (out["line"]["ok"], out["line"]["q"], out["line"]["put"]) == (True, target, 1)
+    assert out["cart"] == {"3001": target}
+    assert out["total"]["amount"] == 100 * target
+    assert out["seen"] == ["POST /ajax/ajax.php calculateDiscounts", f"POST /ajax/ajax.php {operation}",
+                           "POST /ajax/ajax.php calculateDiscounts"]
+
+
+@pytest.mark.skipif(NODE is None, reason="node не установлен")
+@pytest.mark.parametrize("case", ["wrong_sku", "wrong_id", "partial", "extra", "unavailable",
+                                  "missing_items", "missing_quantity", "bad_ratio", "missing_availability", "read_error"])
+def test_dixy_does_not_confirm_wrong_or_incomplete_final_cart(case):
+    out = _run_node_script(FAKE_XHR + """
+const scenario = %s, sku = '3001', id = 11;
+let reads = 0;
+global.localStorage = {'kz.dixy.store': String(Date.now()),
+                       'kz.dixy.ids': JSON.stringify({[sku]: {id, ratio: 1, verified: 'detail-v1'}})};
+fakeXhr(function (u, b) {
+  if (b.get('action') === 'update') return {changedProducts: [{quantity: 2, amount: 0}]};
+  reads++;
+  if (reads > 1 && scenario === 'read_error') return {__status: 500};
+  const item = {xml_id: sku, id, quantity: reads === 1 ? 1 : 2, ratio: 1, priceSimple: 100, canBuy: true};
+  if (reads > 1) {
+    if (scenario === 'wrong_sku') { item.xml_id = '3002'; item.id = 12; }
+    if (scenario === 'wrong_id') item.id = 99;
+    if (scenario === 'partial') item.quantity = 1;
+    if (scenario === 'extra') item.quantity = 3;
+    if (scenario === 'unavailable') item.canBuy = false;
+    if (scenario === 'missing_quantity') delete item.quantity;
+    if (scenario === 'bad_ratio') item.ratio = 0;
+    if (scenario === 'missing_availability') delete item.canBuy;
+    if (scenario === 'missing_items') return {template_data: {count: 1, toPay: '200'}};
+  }
+  return {template_data: {items: [item], count: 1, toPay: '200'}};
+});
+(async function () {
+  const result = await api.run({chain: 'dixy', lines: [{sku, target: 2}], mine: {},
+                                want: {[sku]: 2}, drop: false, pause_ms: 300, burst: 10});
+  console.log(JSON.stringify({ok: result.ok, stage: result.stage, line: result.lines && result.lines[sku], seen,
+                              cached: 'kz.dixy.cart' in localStorage}));
+})();
+""" % json.dumps(case))
+    if case in {"missing_items", "missing_quantity", "bad_ratio", "missing_availability", "read_error"}:
+        assert (out["ok"], out["stage"]) == (False, "verify")
+    else:
+        assert out["line"]["ok"] is False
+        if case in {"partial", "extra"}:
+            assert out["line"]["q"] == (1 if case == "partial" else 3)
+        if case == "wrong_id":
+            assert out["line"]["put"] == 0 and out["cached"] is False
+    assert out["seen"].count("POST /ajax/ajax.php update") == 1
+
+
+@pytest.mark.skipif(NODE is None, reason="node не установлен")
+def test_dixy_reads_before_add_when_a_cached_cart_may_be_stale():
+    """Товар покупателя мог появиться после кэша: не добавляем его повторно."""
+    out = _run_node_script(FAKE_XHR + """
+const sku = '3001', id = 11;
+let quantity = 1;
+global.localStorage = {'kz.dixy.store': String(Date.now()),
+  'kz.dixy.ids': JSON.stringify({[sku]: {id, ratio: 1, verified: 'detail-v1'}}),
+  'kz.dixy.cart': JSON.stringify({at: Date.now(), parsed: {cart: {}, items: {}, total: null}})};
+fakeXhr(function (u, b) {
+  if (b.get('action') === 'add') { quantity++; return {}; }
+  return {template_data: {items: [{xml_id: sku, id, quantity, ratio: 1, priceSimple: 100, canBuy: true}],
+                          count: 1, toPay: String(quantity * 100)}};
+});
+(async function () {
+  const result = await api.run({chain: 'dixy', lines: [{sku, target: 1}], mine: {},
+                                want: {[sku]: 1}, drop: false, touch: true, pause_ms: 300, burst: 10});
+  console.log(JSON.stringify({ok: result.lines[sku].ok, q: result.lines[sku].q,
+                              put: result.lines[sku].put, quantity, seen}));
+})();
+""")
+    assert out == {"ok": True, "q": 1, "put": 0, "quantity": 1,
+                   "seen": ["POST /ajax/ajax.php calculateDiscounts"]}
+
+
+@pytest.mark.skipif(NODE is None, reason="node не установлен")
+def test_dixy_overtaken_write_with_incomplete_reply_still_reads_final_cart():
+    out = _run_node_script(FAKE_XHR + """
+const sku = '3001', id = 11;
+let quantity = 1;
+window.__kzNewer = 'current';
+global.localStorage = {'kz.dixy.store': String(Date.now()),
+                       'kz.dixy.ids': JSON.stringify({[sku]: {id, ratio: 1, verified: 'detail-v1'}})};
+fakeXhr(function (u, b) {
+  if (b.get('action') === 'update') { quantity = Number(b.get('quantity')); return {}; }
+  return {template_data: {items: [{xml_id: sku, id, quantity, ratio: 1, priceSimple: 100, canBuy: true}],
+                          count: 1, toPay: String(quantity * 100)}};
+});
+(async function () {
+  const result = await api.run({key: 'current', chain: 'dixy', lines: [{sku, target: 2}], mine: {},
+                                want: {[sku]: 2}, drop: false, pause_ms: 300, burst: 10});
+  console.log(JSON.stringify({stale: !!result.stale, ok: result.lines[sku].ok,
+                              quantity: result.cart[sku], seen}));
+})();
+""")
+    assert out == {"stale": False, "ok": True, "quantity": 2,
+                   "seen": ["POST /ajax/ajax.php calculateDiscounts", "POST /ajax/ajax.php update",
+                            "POST /ajax/ajax.php calculateDiscounts"]}
+
+
+@pytest.mark.skipif(NODE is None, reason="node не установлен")
+def test_dixy_total_keeps_unknown_fees_and_prices_unknown():
+    fixture = {"template_data": {"items": [{"xml_id": "3001", "id": 11, "quantity": 1,
+                                                "ratio": 1, "priceSimple": "100.50", "canBuy": True}],
+                                 "count": 1, "toPay": "129.50"}}
+    out = _run_node_script("""
+const fixture = %s;
+const unknownDelivery = api.parse.dixy(fixture).total;
+fixture.template_data.deliveryPrice = '0';
+const freeDelivery = api.parse.dixy(fixture).total;
+fixture.template_data.deliveryPrice = '49.90';
+const paidDelivery = api.parse.dixy(fixture).total;
+fixture.template_data.deliveryPrice = 'неизвестно';
+delete fixture.template_data.items[0].priceSimple;
+const unknownGoods = api.parse.dixy(fixture).total;
+delete fixture.template_data.toPay;
+const unknownTotal = api.parse.dixy(fixture).total;
+console.log(JSON.stringify({unknownDelivery, freeDelivery, paidDelivery, unknownGoods, unknownTotal}));
+""" % json.dumps(fixture))
+    assert out["unknownDelivery"]["amount"] == 129.5
+    assert "delivery" not in out["unknownDelivery"]
+    assert out["freeDelivery"]["delivery"] == 0
+    assert out["paidDelivery"]["delivery"] == 49.9
+    assert "delivery" not in out["unknownGoods"] and "goods" not in out["unknownGoods"]
+    assert out["unknownTotal"] is None
+
+
+@pytest.mark.skipif(NODE is None, reason="node не установлен")
 def test_dixy_refuses_to_claim_success_without_an_exact_final_cart():
     shop = DIXY_SHOP.replace("cart[sku] = Number(b.get('quantity'));",
                              "if (shop.disconnect) shop.failReads++;")
@@ -1565,9 +2070,7 @@ def test_dixy_does_not_trust_an_old_memo_and_rereads_when_the_cart_differs():
 
 @pytest.mark.skipif(NODE is None, reason="node не установлен")
 def test_dixy_add_by_an_old_memo_does_not_double_the_item():
-    """Запрос add у Дикси кладёт сверх лежащего. Память отстала (товар за эту минуту положили с другого
-    устройства): после add сеть показывает больше, чем просили, и число ставится целиком. Память верна —
-    лишней записи нет."""
+    """Перед add читаем корзину: товар мог появиться с другого устройства после сохранения памяти."""
     out = _run_node_script(DIXY_SHOP + """
 (async function () {
   ids['3003'] = 13;
@@ -1585,14 +2088,14 @@ def test_dixy_add_by_an_old_memo_does_not_double_the_item():
   const r = await api.run(plus('3003'));
   const stale = calls(n);
   n = seen.length;
-  await api.run(plus('3004'));                             // память верна: add и чтение
+  await api.run(plus('3004'));                             // товар отсутствует: чтение, add, сверка
   console.log(JSON.stringify({stale: stale, q: cart['3003'], line: [r.lines['3003'].ok, r.lines['3003'].q],
                               cart: r.cart, right: calls(n), q4: cart['3004']}));
 })();
 """)
-    assert out["stale"] == ["add", "update", "calculateDiscounts"]
+    assert out["stale"] == ["calculateDiscounts"]
     assert out["q"] == 1 and out["line"] == [True, 1] and out["cart"] == {"3001": 2, "3002": 1, "3003": 1}
-    assert out["right"] == ["add", "calculateDiscounts"] and out["q4"] == 1
+    assert out["right"] == ["calculateDiscounts", "add", "calculateDiscounts"] and out["q4"] == 1
 
 
 @pytest.mark.skipif(NODE is None, reason="node не установлен")
@@ -1714,7 +2217,7 @@ def test_dixy_series_of_overtaken_runs_reckons_a_new_item_and_ends_with_a_read()
                               carts: [first.cart, second.cart, last.cart], shop: cart, total: last.total.amount}));
 })();
 """)
-    assert out["first"] == ["add", "update"] and out["item"] == [13, 3, True]
+    assert out["first"] == ["calculateDiscounts", "add", "update"] and out["item"] == [13, 3, True]
     assert out["second"] == ["remove"], "по расчёту первой — одно снятие, без чтения"
     assert out["last"] == ["calculateDiscounts"], "писать нечего — серия кончается чтением сети"
     assert out["stale"] == [True, True, False]

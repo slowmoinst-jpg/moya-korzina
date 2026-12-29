@@ -67,6 +67,17 @@ test('купон, ограничение бонусов и лимит кэшбэ
   assert.equal(withoutBonus.bonus_applied, 0);
 });
 
+test('промежуточный итог магазина передаётся только вместе с проверенной суммой', () => {
+  const q = { ...quote, store_total: 1029, delivery_fee: 99, cart_subtotal: 930 };
+  const part = (report: StoreCartQuote) => optimize({ lines: [line(1, {a: 600}), line(2, {a: 400})],
+    stores: [stores[0]], offers: new Map(), cards: [], baseline: 0, handover: {},
+    storeQuotes: {a: report}, basketStamp: 'current' })[0].stores[0];
+  assert.equal(part(q).cart_subtotal, 930);
+  assert.equal(part({ ...q, stamp: 'old' }).cart_subtotal, null);
+  assert.equal(part({ ...q, totals_usable: false }).cart_subtotal, null);
+  assert.equal(part({ ...q, cart_subtotal: undefined }).cart_subtotal, null);
+});
+
 test('проверенный итог сети не реконструируется и отделён от будущего кэшбэка', () => {
   const q = {...quote, goods_total: null, delivery_fee: null, service_fee: 0, promo_discount: 0,
     store_total: 900, bonus_balance: 100};

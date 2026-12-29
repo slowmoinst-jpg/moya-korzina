@@ -9,6 +9,40 @@ from app import cartplan, cartrun, handover, repo, users
 from app.carttotal import Total
 
 
+def test_sync_resolves_connectors_before_starting_any_background_link(monkeypatch):
+    from app.web import spa_api
+
+    calls = []
+
+    def road(code):
+        calls.append(("road", code))
+        return cartrun.PHONE
+
+    def attach(phone, code, basket, stamp):
+        calls.append(("start", code))
+        return True
+
+    monkeypatch.setattr(cartrun, "networks", lambda: ["lenta", "metro"])
+    monkeypatch.setattr(cartrun, "road", road)
+    monkeypatch.setattr(cartrun, "attach_link_bg", attach)
+    assert spa_api._auto_start_server_carts("test", 1, "current") == ["lenta"]
+    assert calls == [("road", "lenta"), ("road", "metro"), ("start", "lenta")]
+
+
+def test_sync_keeps_other_stores_if_a_connector_could_not_load(monkeypatch):
+    from app.web import spa_api
+
+    def road(code):
+        if code == "metro":
+            raise ImportError("partially initialized module")
+        return cartrun.PHONE
+
+    monkeypatch.setattr(cartrun, "networks", lambda: ["metro", "lenta"])
+    monkeypatch.setattr(cartrun, "road", road)
+    monkeypatch.setattr(cartrun, "attach_link_bg", lambda *args: True)
+    assert spa_api._auto_start_server_carts("test", 1, "current") == ["lenta"]
+
+
 @pytest.fixture
 def harness(monkeypatch):
     state = {"rows": {}, "active": 1, "stamps": {1: "new", 2: "other"}, "workers": [],
