@@ -323,7 +323,7 @@ export const AddressPicker: React.FC<AddressPickerProps> = ({
           <Icon name="pin" />
           <span>{showMap ? 'Скрыть карту' : 'Указать на карте'}</span>
         </button>
-        {savedNotice && <span className="spa-saved">Адрес сохранён</span>}
+        {savedNotice && <span className="spa-saved" role="status">{value.trim() ? 'Адрес сохранён' : 'Адрес очищен'}</span>}
       </div>
 
       {showMap && (

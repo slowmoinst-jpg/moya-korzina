@@ -15,6 +15,80 @@ NATIVE = ROOT / "android/app/app/src/main/java/ru/moyakorzina/app/NativeCartEngi
 SCRIPT = ROOT / "android/app/app/src/main/assets/cartapi.js"
 
 
+def test_connection_retry_is_bounded_and_stays_with_current_login(tmp_path):
+    main = MAIN.read_text(encoding="utf-8")
+    retry = method(main, "private static boolean canRetryConnection(")
+    persist = method(main, "private void saveConnection(")
+    login = method(main, "private void saveLogin(")
+    assert "saveConnection(idx, attempt, body," in login
+    assert 'remove("done.pyaterochka")' in login
+    assert 'putString("checkout.review.pyaterochka", "*")' in login
+    run_java(tmp_path, f"""import java.util.concurrent.atomic.AtomicLong;
+public class MainActivity {{
+  enum Sign {{ GOING }}
+  static class JSONObject {{}}
+  interface Reply {{ void got(int code, String body); }}
+  static class Handler {{
+    Runnable pending;
+    void postDelayed(Runnable job, long delay) {{
+      check(delay > 0 && pending == null);
+      pending = job;
+    }}
+  }}
+  AtomicLong PROFILE_EPOCH = new AtomicLong();
+  int currentChain = 2, loginAttempt = 4, calls, replies, status;
+  boolean loginSaving = true, destroyed;
+  Handler handler = new Handler();
+  JSONObject body = new JSONObject();
+  boolean isFinishing() {{ return false; }}
+  boolean isDestroyed() {{ return destroyed; }}
+  void say(Sign sign, String key, String msg) {{}}
+  void call(String path, JSONObject data, Reply reply) {{
+    check("/api/device/connected".equals(path) && data == body);
+    calls++;
+    reply.got(status, "");
+  }}
+  void begin(int code) {{
+    status = code;
+    saveConnection(2, 4, body, (s,t) -> {{ check(s == status); replies++; }});
+  }}
+  void fire() {{
+    Runnable job = handler.pending;
+    handler.pending = null;
+    job.run();
+  }}
+  static void check(boolean ok) {{ if (!ok) throw new AssertionError(); }}
+  {retry}
+  {persist}
+  public static void main(String[] args) {{
+    for (int code : new int[] {{200, 302, 401, 403, 429, 500}}) {{
+      MainActivity a = new MainActivity();
+      a.begin(code);
+      check(a.calls == 1 && a.replies == 1 && a.handler.pending == null);
+    }}
+    for (int code : new int[] {{0, 502, 503, 504}}) {{
+      MainActivity a = new MainActivity();
+      a.begin(code);
+      check(a.calls == 1 && a.replies == 0);
+      if (code == 0) a.status = 200;
+      a.fire();
+      check(a.calls == 2 && a.replies == 1 && a.handler.pending == null);
+    }}
+    for (int change = 0; change < 5; change++) {{
+      MainActivity a = new MainActivity();
+      a.begin(0);
+      if (change == 0) a.PROFILE_EPOCH.incrementAndGet();
+      if (change == 1) a.loginAttempt++;
+      if (change == 2) a.currentChain = 3;
+      if (change == 3) a.loginSaving = false;
+      if (change == 4) a.destroyed = true;
+      a.fire();
+      check(a.calls == 1 && a.replies == 0);
+    }}
+  }}
+}}""")
+
+
 def method(source: str, signature: str) -> str:
     start = source.index(signature)
     opening = source.index("{", start)
@@ -51,16 +125,20 @@ def test_owned_quantities_keep_the_buyers_original_and_conservative_external_edi
     native = NATIVE.read_text(encoding="utf-8")
     owned = method(main, "private static int ownedAt(")
     after = method(main, "private static int ownedAfter(")
+    snapshots = method(main, "private static int afterCartSnapshots(")
     confirmed = method(main, "private static int confirmedApiPut(")
     success = method(main, "private static boolean shouldRememberSuccess(")
     quantity_note = method(main, "private static String apiQuantityNote(")
     receipt = method(main, "private void handleCartApiResult(")
     assert 'confirmedApiPut(r.code, resultLine)' in receipt
+    assert 'res.optJSONObject("ownedRetained")' in receipt
+    assert 'afterCartSnapshots(r.cart.optInt' in receipt
     assert 'apiQuantityNote(target, resCart == null ? -1 : resCart.optInt(s, 0))' in receipt
     native_owned = method(native, "private static int ownedAt(")
     run_java(tmp_path, f"""public class MainActivity {{
 {owned}
 {after}
+{snapshots}
 static class JSONObject {{
     boolean success;
     String how = "request";
@@ -79,6 +157,11 @@ public static void main(String[] args) {{
     check(ownedAfter(0, -1, 5, 5, 1, 0) == 0);
     check(ownedAfter(0, -1, 1, 4, 4, 3) == 3);
     check(ownedAfter(3, 4, 4, 1, 0, 0) == 0);
+    check(afterCartSnapshots(1, 1, 1, 1, 0, 0, 0) == 0); // removed, then added by the shopper
+    check(afterCartSnapshots(1, 1, 1, 2, 2, 1, 0) == 1); // only our new confirmed unit
+    check(afterCartSnapshots(1, 1, 1, 2, 2, 1, 1) == 2);
+    check(afterCartSnapshots(2, 2, 2, 5, 2, 0, 1) == 1);
+    check(afterCartSnapshots(2, 2, 2, 5, 2, 0, -1) == 2);
     JSONObject partial = new JSONObject();
     partial.confirmed = 1;
     int credited = confirmedApiPut("dixy", partial);
@@ -220,6 +303,7 @@ public static void main(String[] args) {{
   a.prefs.values.put("planAt.magnit", "old"); a.prefs.values.put("failed.magnit", "old");
   a.prefs.values.put("apifail.magnit", "old"); a.prefs.values.put("in.magnit", "keep");
   a.prefs.values.put("ledger.magnit", "ledger"); JSONObject.item = new JSONObject("");
+  a.prefs.values.put("ledger.pyaterochka", "ledger"); a.prefs.values.put("pyat.draft", "A");
   Slot slot = new Slot(); CartRun old = new CartRun(); old.slot=slot; old.apiAt=1; slot.run=old;
   a.slots.put("magnit",slot); a.prefetchedPlans.put("old", new Object());
   a.endingManual.put("dixy", new CartRun()); // callback of the old profile will be discarded
@@ -235,6 +319,7 @@ public static void main(String[] args) {{
   check(!a.prefs.values.containsKey("plan.magnit") && !a.prefs.values.containsKey("planAt.magnit"));
   check(!a.prefs.values.containsKey("failed.magnit") && !a.prefs.values.containsKey("apifail.magnit"));
   check("keep".equals(a.prefs.values.get("in.magnit")) && !JSONObject.item.productId);
+  check(!a.prefs.values.containsKey("ledger.pyaterochka") && !a.prefs.values.containsKey("pyat.draft"));
   check(a.lastCollect == null && a.prefetchedPlans.isEmpty() && slot.run == old && old.retiredProfileWrite);
   check(a.endingManual.isEmpty() && a.storeActionPage == -1);
   check(a.nativeEngine.marked && !a.alive(old));
@@ -367,6 +452,121 @@ def test_manual_dixy_uses_the_current_cart_before_adding_or_offering_a_retry():
     assert 'pauseDixy(r, stage, why)' in receipt
     assert 'pauseDixy(' in method(source, "private void apiGaveUp(")
     assert "Открыть корзину" in method(source, "private void finishRun(")
+
+
+def test_shop_login_error_can_be_viewed_and_clears_after_navigation(tmp_path):
+    source = MAIN.read_text(encoding="utf-8")
+    toggle = method(source, "private void setLoginBlocked(")
+    assert 'setLoginBlocked(true)' in method(source, "private void showCheckoutFailure(")
+    assert 'setLoginBlocked(blocked)' in method(source, "private void checkLoginOnce(")
+    assert 'hideShopErrorPanel()' in method(source, "private void stopLogin(")
+    assert 'if (loginBlocked) setLoginBlocked(false)' in source
+    run_java(tmp_path, f"""public class MainActivity {{
+  boolean loginBlocked, loginFromBasket, panel, list;
+  int displayed;
+  MainActivity loginDoneBtn = this;
+  String text;
+  void setText(String s) {{ text = s; }}
+  void labelBlockedActions(boolean basket) {{ list = basket; }}
+  void resetBackAction(boolean login) {{ list = false; }}
+  void showShopErrorPanel() {{ panel = true; displayed++; }}
+  void hideShopErrorPanel() {{ panel = false; }}
+  {toggle}
+  static void check(boolean ok) {{ if (!ok) throw new AssertionError(); }}
+  public static void main(String[] args) {{
+    MainActivity a = new MainActivity();
+    a.loginFromBasket = true;
+    a.setLoginBlocked(true);
+    check(a.panel && a.list);
+    a.hideShopErrorPanel(); // the shopper requested the underlying response
+    a.setLoginBlocked(true);
+    check(!a.panel && a.displayed == 1);
+    a.setLoginBlocked(false);
+    check(!a.list && "Проверить вход".equals(a.text));
+    a.loginFromBasket = false;
+    a.setLoginBlocked(true);
+    check(a.panel && !a.list && a.displayed == 2);
+    a.setLoginBlocked(false);
+    check(!a.panel && !a.loginBlocked);
+  }}
+}}""")
+
+
+def test_pyat_visible_store_suspends_hidden_window_and_queued_work(tmp_path):
+    source = MAIN.read_text(encoding="utf-8")
+    guard = method(source, "private boolean readyToVisit(")
+    for signature, target in [("public boolean openStore(String code, String linesJson)", "openChain(idx,"),
+                               ("private boolean startLogin(", "openLogin(idx,")]:
+        bridge = method(source, signature)
+        assert bridge.index('handler.post(') < bridge.index('readyToVisit(idx)') < bridge.index(target)
+    pause = method(source, "private void pausePyatWindow(")
+    due = method(source, "private long warmDue(")
+    opening = method(source, "private void openChain(int idx, String linesJson, String startUrl)")
+    assert opening.index('pausePyatWindow(') < opening.index('web.loadUrl(startUrl)')
+    assert 'rest(returning)' in method(source, "private void exitChainMode(")
+    warm = method(source, "private void warm(")
+    assert warm.index('s.chain == currentChain') < warm.index('s.view.loadUrl(')
+    assert 's.chain == currentChain' in method(source, "private void startBackground(")
+    run_java(tmp_path, f"""public class MainActivity {{
+  static class View {{
+    String url = "https://shop.invalid/";
+    String getUrl() {{ return url; }}
+    void loadUrl(String url) {{ this.url = url; }}
+  }}
+  static class Handler {{
+    int removed;
+    void removeCallbacks(Runnable job) {{ removed++; }}
+  }}
+  static class Slot {{
+    String code = "pyaterochka", pending = "old";
+    int chain = 3;
+    long peekStartedAt = 123;
+    Runnable keepAlive = () -> {{}}, soon = () -> {{}};
+    View view = new View();
+    Object run;
+  }}
+  static final long KEEP_ALIVE_MS = 600000;
+  static final String[][] CHAINS = {{{{"Пятёрочка", "pyaterochka"}}, {{"Дикси", "dixy"}}}};
+  java.util.Map<String,Slot> slots = new java.util.HashMap<>();
+  static class Toast {{
+    static final int LENGTH_LONG = 1;
+    static int shown;
+    static Toast makeText(MainActivity a, String text, int duration) {{ return new Toast(); }}
+    void show() {{ shown++; }}
+  }}
+  Handler handler = new Handler();
+  int currentChain = 3;
+  boolean healing(Slot s) {{ return false; }}
+  boolean blocked(String code) {{ return false; }}
+  MainActivity memory() {{ return this; }}
+  long getLong(String key, long def) {{ return def; }}
+  String cartApiOrigin(String code) {{ return "https://shop.invalid"; }}
+  void touchBusy() {{}}
+  static void check(boolean ok) {{ if (!ok) throw new AssertionError(); }}
+  {guard}
+  {pause}
+  {due}
+  public static void main(String[] args) {{
+    MainActivity a = new MainActivity();
+    Slot s = new Slot();
+    a.pausePyatWindow(s);
+    check(a.warmDue(s) == Long.MAX_VALUE);
+    check(a.handler.removed == 2 && s.soon == null && s.keepAlive == null && s.peekStartedAt == 0);
+    check(s.pending.isEmpty() && s.view.getUrl().equals("https://shop.invalid/robots.txt"));
+    Slot active = new Slot();
+    a.slots.put("pyaterochka", active);
+    check(a.readyToVisit(0));
+    active.run = new Object();
+    check(!a.readyToVisit(0) && Toast.shown == 1);
+    check(a.readyToVisit(1) && Toast.shown == 1);
+    a.pausePyatWindow(active);
+    check(active.run != null && active.view.getUrl().equals("https://shop.invalid/"));
+    active.run = null;
+    check(a.readyToVisit(0));
+    a.currentChain = -1;
+    check(a.warmDue(s) == 0);
+  }}
+}}""")
 
 
 def test_failed_results_are_remembered_as_failures_and_retries_are_delayed():

@@ -14,13 +14,14 @@ interface Props {
   ws: WorkspaceSnapshot;
   variant: Variant;
   basket: number | null;
+  listOnly?: string;
   close: () => void;
   login: () => void;
   refresh: () => Promise<'demo' | 'pending' | 'read' | 'failed'>;
   settings: () => void;
 }
 
-export function CheckoutDialog({ ws, variant, basket, close, login, refresh, settings }: Props) {
+export function CheckoutDialog({ ws, variant, basket, listOnly, close, login, refresh, settings }: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
   const waitingForStore = useRef<string | null>(null);
   const [message, setMessage] = useState('');
@@ -60,7 +61,7 @@ export function CheckoutDialog({ ws, variant, basket, close, login, refresh, set
     if (message) dialog.current?.querySelector('[role="status"]')?.scrollIntoView({ block: 'nearest' });
   }, [message]);
   useEffect(() => {
-    if (!android || ws.isDemo) return;
+    if (!android || ws.isDemo || listOnly) return;
     function check() {
       const { going, soon } = KorzinaBridge.busy();
       const active = [...going, ...soon];
@@ -77,7 +78,7 @@ export function CheckoutDialog({ ws, variant, basket, close, login, refresh, set
     check();
     const timer = window.setInterval(check, 800);
     return () => window.clearInterval(timer);
-  }, [android, ws.isDemo, sent, selection]);
+  }, [android, ws.isDemo, sent, selection, listOnly]);
 
   async function makeLink(code: string) {
     if (!stamp || !basket || ws.isDemo || preparing) return;
@@ -100,15 +101,19 @@ export function CheckoutDialog({ ws, variant, basket, close, login, refresh, set
     const product = ws.products.find(p => p.id === line.product_id);
     return shoppingLine(line, product?.weight_g);
   }
-  async function copy(code: string) {
+  function shoppingList(code: string) {
     const store = variant.stores.find(s => s.store_code === code);
-    const list = store?.lines.map(l => describe(l) + (l.note ? ' · ' + l.note : '')).join('\n');
+    return store?.lines.map(l => describe(l) + (l.note ? ' · ' + l.note : '')).join('\n') ?? '';
+  }
+  async function copy(code: string) {
+    const list = shoppingList(code);
     if (!list) return;
     try {
       await navigator.clipboard.writeText(list);
-      setMessage('Список скопирован. Добавьте товары на сайте магазина.');
+      setMessage('Список скопирован. Добавьте в магазине только недостающие товары.');
     } catch {
-      setMessage('Скопировать не удалось. Раскройте список и выделите текст вручную.');
+      setMessage(listOnly ? 'Выделите текст списка и скопируйте вручную.' :
+        'Скопировать не удалось. Раскройте список и выделите текст вручную.');
     }
   }
   function rememberSelection(dispatched: boolean) {
@@ -143,6 +148,27 @@ export function CheckoutDialog({ ws, variant, basket, close, login, refresh, set
     setSent(true);
     setMessage('Выбор сохранён. Перед оплатой сверьте товары и итог в каждом магазине.');
     return true;
+  }
+  if (listOnly && !ws.isDemo) {
+    const store = variant.stores.find(s => s.store_code === listOnly);
+    const list = shoppingList(listOnly);
+    return <dialog className="checkout-dialog spa-modal" ref={dialog} onClose={close} aria-labelledby="list-title">
+      <div className="spa-modal-head">
+        <div className="spa-modal-title"><h3 id="list-title">Список покупок</h3></div>
+        <button className="ibtn" type="button" aria-label="Закрыть" onClick={close}><Icon name="x" /></button>
+      </div>
+      <div className="spa-modal-body">
+        {store && list ? <>
+          <div className="checkout-title"><ChainMark code={listOnly}/><strong>{store.store_name}</strong>
+            <span>{goods(store.lines.length)}</span></div>
+          <p className="spa-modal-desc">Проверьте, что уже есть в корзине магазина. Добавьте только недостающие товары.</p>
+          <button type="button" className="bt lime" onClick={() => void copy(listOnly)}>Скопировать список</button>
+          {message && <p className="checkout-status" role="status">{message}</p>}
+          <p style={{whiteSpace: 'pre-line', overflowWrap: 'anywhere', userSelect: 'text'}}>{list}</p>
+        </> : <p className="checkout-warning">Список изменился. Откройте корзину и проверьте товары.</p>}
+        <button type="button" className="bt" onClick={close}>К корзине</button>
+      </div>
+    </dialog>;
   }
   return <dialog className="checkout-dialog spa-modal" ref={dialog} onClose={close} aria-labelledby="checkout-title">
     <div className="spa-modal-head">
