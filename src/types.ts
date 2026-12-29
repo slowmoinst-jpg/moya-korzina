@@ -122,6 +122,8 @@ export interface StoreBreakdown {
   live_verified: boolean;
   /** Итог сети до будущего кэшбэка, когда прочитан и проверен. */
   network_total?: number | null;
+  /** Промежуточный итог с витрины, включая сборы и без доставки. */
+  cart_subtotal?: number | null;
   /** Сеть может вернуть итог, не раскрыв стоимость доставки. */
   delivery_known?: boolean;
 }
@@ -197,6 +199,7 @@ export interface StoreCartQuote {
   store_code: string;
   status: 'idle' | 'collecting' | 'ready' | 'error';
   reason?: StoreQuoteReason | null;
+  basket_id?: number | null;
   stamp: string | null;
   updated_at: string | null;
   expires_at_ms?: number | null;
@@ -205,6 +208,7 @@ export interface StoreCartQuote {
   total_count: number;
   missing_names: string[];
   goods_total: number | null;
+  cart_subtotal?: number | null;
   delivery_fee: number | null;
   service_fee: number;
   min_order?: number | null;
@@ -218,6 +222,8 @@ export interface StoreCartQuote {
   totals_usable?: boolean;
   /** Сервер подтвердил свежий полный состав без лишних товаров. */
   items_confirmed?: boolean;
+  /** В свежем отчёте магазина есть товары сверх списка. */
+  has_extra_items?: boolean;
   source?: 'network' | 'ours' | null;
   note: string | null;
   cart_link?: string | null;

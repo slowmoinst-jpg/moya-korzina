@@ -96,7 +96,7 @@ def no_plans_wait(monkeypatch):
 # прогрев «Где дешевле», расчёт корзины, поиск позиций, загрузка из ФНС, сдача корзины в сетях,
 # сбор цен и передача корзины человеку. Остальные потоки (`korzina-api`, `pricewatch`) живут, пока
 # жив процесс, и ждать их нельзя.
-_BACKGROUND = ("cheaper-warm-", "korzina-", "link-", "fns-sync", "cartrun-", "prices-", "handover-")
+_BACKGROUND = ("cheaper-warm-", "korzina-", "link-", "mcplink-", "fns-sync", "cartrun-", "prices-", "handover-")
 _FOREVER = {"korzina-api"}
 _GAVE_UP: set[threading.Thread] = set()     # кого не дождались, второй раз не ждём: каждый тест платил бы таймаут
 

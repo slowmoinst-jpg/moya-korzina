@@ -1,6 +1,7 @@
 import type { WorkspaceSnapshot } from '../types';
 import type { StoreCartQuote, StoreConnection, Variant } from '../../src/types';
 import { goods, qtyLabel, STORE_HOME_URLS } from '../../src/shared/format';
+import { KorzinaBridge } from '../device';
 
 export function connected(c?: StoreConnection) {
   return !!c?.connected && !c.again && c.mode !== 'manual';
@@ -40,8 +41,23 @@ export function storeLink(code: string, url: string) {
 }
 
 export function confirmedCart(quote: StoreCartQuote | undefined, stamp: string | null | undefined, count: number) {
-  return !!stamp && quote?.stamp === stamp && quote.status === 'ready' && quote.items_confirmed === true && count > 0 &&
+  return !!stamp && quote?.stamp === stamp && quote.status === 'ready' && quote.items_confirmed === true &&
+    !quote.has_extra_items && typeof quote.expires_at_ms === 'number' && Number.isFinite(quote.expires_at_ms) &&
+    quote.expires_at_ms > Date.now() && count > 0 &&
     quote.available_count === count && quote.total_count === count && !quote.missing_names.length;
+}
+
+export function hasCurrentExtraItems(code: string, quote: StoreCartQuote | undefined,
+                                     stamp: string | null | undefined, basket: number | null, now = Date.now()) {
+  return !!stamp && !!basket && quote?.basket_id === basket && quote.store_code === code &&
+    quote.stamp === stamp && (quote.status === 'ready' || (quote.status === 'error' && quote.reason === 'failed')) &&
+    quote.has_extra_items === true && typeof quote.expires_at_ms === 'number' &&
+    Number.isFinite(quote.expires_at_ms) && quote.expires_at_ms > now;
+}
+
+/** Открывает корзину сети для сверки, не запуская распределение товаров. */
+export function openCartForReview(code: string, lines: unknown[], basket: number | null, stamp?: string) {
+  return !!basket && KorzinaBridge.openCart(code, lines, null, true, basket, stamp);
 }
 
 /** The store's step for loose goods is unknown until it returns the filled basket. */

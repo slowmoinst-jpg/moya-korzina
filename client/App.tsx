@@ -161,6 +161,12 @@ export const App: React.FC = () => {
       prices[id] = valid;
     }
     const storeQuotes = { ...activeWorkspace.storeQuotes };
+    for (const code of KorzinaBridge.cartReviews(current.lastBasketId, current.basketStamp)) {
+      if (storeQuotes[code]) {
+        delete storeQuotes[code];
+        filtered = true;
+      }
+    }
     for (const [code, quote] of Object.entries(storeQuotes)) {
       const expires = quote.expires_at_ms;
       if (typeof expires === 'number' && Number.isFinite(expires)) {

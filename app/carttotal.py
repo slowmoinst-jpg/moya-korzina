@@ -94,6 +94,7 @@ class Total:
     free_delivery_from: float | None = None  # порог бесплатной доставки по ответу сети
     points: float | None = None       # баланс баллов лояльности по ответу сети
     count: int | None = None          # сколько позиций лежит в корзине сети
+    cart_subtotal: float | None = None  # сумма в корзине магазина со сборами, без доставки
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -119,6 +120,13 @@ class Total:
             return round(abs(value), 2) if value is not None else None
 
         count = _number(raw.get("count"))
+        subtotal = _number(raw.get("cart_subtotal"))
+        delivery = _number(raw.get("delivery"))
+        if (raw.get("source") != NETWORK or subtotal is None or not 0 < subtotal < amount
+                or delivery is None or not 0 < delivery < amount
+                or isinstance(raw.get("cart_subtotal"), bool) or isinstance(raw.get("delivery"), bool)
+                or round(subtotal * 100) + round(delivery * 100) != round(amount * 100)):
+            subtotal = None
         return cls(sum=round(amount, 2),
                    source=NETWORK if raw.get("source") == NETWORK else OURS,
                    at=str(raw.get("at") or "")[:19] or _now(),
@@ -127,7 +135,8 @@ class Total:
                    minimal=part("minimal"),
                    free_delivery_from=part("free_delivery_from"),
                    points=part("points"),
-                   count=int(count) if count is not None and 0 <= count < 1000 else None)
+                   count=int(count) if count is not None and 0 <= count < 1000 else None,
+                   cart_subtotal=round(subtotal, 2) if subtotal is not None else None)
 
 
 # ---------- METRO: итог из ответа корзины ----------

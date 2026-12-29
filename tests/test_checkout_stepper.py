@@ -28,6 +28,38 @@ def chromium():
         browser.close()
 
 
+def test_dixy_cart_waits_for_the_panel_and_never_accepts_a_banner(chromium):
+    page = chromium.new_page(viewport={"width": 360, "height": 740})
+    page.set_content("""
+      <script>window.taps=[]</script>
+      <button onclick="taps.push('cart')">Корзина<br>1</button>
+      <button onclick="taps.push('buy')">К оформлению</button>
+      <button id="banner" style="position:fixed;inset:0" onclick="taps.push('accept')">Согласен</button>
+      <div class="cart cart-js" hidden>Товары</div>
+    """)
+    menu = _script("CHECKOUT_PAGE_JS").replace("%s", "true")
+    assert page.evaluate(menu) == "covered"
+    assert page.evaluate("taps") == []
+    page.locator("#banner").evaluate("e => e.remove()")
+    assert page.evaluate(menu) == "opened"
+    assert page.evaluate(menu) == "waiting"
+    page.evaluate("window.__kzCartAttemptAt -= 5000")
+    assert page.evaluate(menu) == "opened"
+    page.evaluate("window.__kzCartAttemptAt -= 5000")
+    assert page.evaluate(menu) == "manual"
+    page.locator(".cart-js").evaluate("e => {e.hidden=false; e.classList.add('active')}")
+    assert page.evaluate(menu) == "active"
+    page.evaluate("""() => {
+      const banner = document.createElement('div');
+      banner.style.cssText = "position:fixed;inset:0;z-index:7";
+      banner.innerText = "График работы в праздники";
+      document.body.appendChild(banner);
+    }""")
+    assert page.evaluate(menu) == "covered"
+    assert page.evaluate("taps") == ["cart", "cart"]
+    page.close()
+
+
 def test_readable_existing_pack_count_and_safe_recheck(chromium):
     script = _script()
     options = dict(add="^в корзину$", plus=r"^\+$", again=False, below=700)

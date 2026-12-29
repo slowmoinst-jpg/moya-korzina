@@ -315,19 +315,28 @@ var KZ_CARTAPI = (function () {
 
     var count = parseInt(b.items_count, 10) || 0;
     var total = null;
-    if (count > 0 && isFinite(parseFloat(b.final_sum)) && isFinite(parseFloat(b.total_sum))) {
-      var base = parseFloat(b.total_sum) || 0;
+    function pyatAmount(value) {
+      if (typeof value === 'number') return Number.isFinite(value) && value >= 0 ? value : null;
+      if (typeof value !== 'string') return null;
+      var text = value.trim();
+      if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(text)) return null;
+      var amount = Number(text);
+      return Number.isFinite(amount) && amount >= 0 ? amount : null;
+    }
+    var finalSum = pyatAmount(b.final_sum), base = pyatAmount(b.total_sum);
+    if (count > 0 && finalSum !== null && base !== null) {
       var discount = parseFloat(b.total_discount) || 0;
       var goods = Math.round((base - discount) * 100) / 100;
       total = {
-        amount: parseFloat(b.final_sum) || 0,
+        amount: finalSum,
         goods: goods,
         base: base,
         discount: discount,
-        delivery: parseFloat(b.delivery_cost) || 0,
         count: count,
         path: '/api/orders/v10/orders'
       };
+      var delivery = pyatAmount(b.delivery_cost);
+      if (delivery !== null) total.delivery = delivery;
     }
 
     var meta = {};
@@ -360,24 +369,39 @@ var KZ_CARTAPI = (function () {
   function dixyParse(json) {
     if (!json || !json.template_data) return null;
     var td = json.template_data;
-    var itemsList = Array.isArray(td.items) ? td.items : [];
+    if (!Array.isArray(td.items)) return null;
+    var itemsList = td.items;
     var cart = {};
     var items = {};
     var goodsSum = 0;
-    // Суммы у Дикси — строки с тысячами через пробел: «1 448.71» читалось как 1 (замер 11.11.2026).
-    var num = function (v) { return parseFloat(String(v).replace(/\s/g, '')) || 0; };
+    var goodsKnown = true, ids = {};
+    // Невалидное или отсутствующее значение не равно нулю. Пробелы могут быть разделителями тысяч.
+    var num = function (v) {
+      if (v == null || (typeof v !== 'number' && typeof v !== 'string')) return null;
+      var s = String(v).replace(/\s/g, '').replace(',', '.');
+      if (!/^[+-]?\d+(?:\.\d+)?$/.test(s)) return null;
+      var n = Number(s);
+      return Number.isFinite(n) ? n : null;
+    };
+    var count = num(td.count);
+    if (count === null || count < 0 || !Number.isInteger(count)) return null;
 
     for (var i = 0; i < itemsList.length; i++) {
       var it = itemsList[i];
-      if (!it || it.xml_id == null) continue;
-      var sku = String(it.xml_id);
-      var ratio = parseFloat(it.ratio) || 1;
-      var itQty = parseFloat(it.quantity) || 0;
+      if (!it || it.xml_id == null || !/^[1-9]\d*$/.test(String(it.id || ''))
+          || (it.canBuy !== true && it.canBuy !== false)) return null;
+      var sku = String(it.xml_id).trim(), id = String(it.id);
+      var ratio = num(it.ratio), itQty = num(it.quantity);
+      if (!sku || Object.prototype.hasOwnProperty.call(items, sku) || ids[id]
+          || ratio === null || ratio <= 0 || itQty === null || itQty < 0) return null;
+      var packs = itQty / ratio, q = Math.round(packs);
+      if (!Number.isSafeInteger(q) || Math.abs(packs - q) > 1e-6) return null;
+      ids[id] = true;
       var itPrice = num(it.priceSimple);
-      var q = Math.round(itQty / ratio);
-      var price = itPrice * ratio;
+      var price = itPrice !== null && itPrice >= 0 ? itPrice * ratio : 0;
       var gone = it.canBuy === false;
-      goodsSum += itPrice * itQty;
+      if (itPrice === null || itPrice < 0) goodsKnown = false;
+      else goodsSum += itPrice * itQty;
       cart[sku] = q;
       items[sku] = {
         sku: sku,
@@ -389,28 +413,45 @@ var KZ_CARTAPI = (function () {
       };
     }
 
-    var count = parseInt(td.count, 10) || 0;
+    var hasGoods = Object.keys(cart).some(function (sku) { return cart[sku] > 0; });
+    if ((count > 0) !== hasGoods) return null;
     var total = null;
     var meta = {};
-    if (count > 0) {
+    var goods = Math.round(goodsSum * 100) / 100;
+    var toPay = num(td.toPay);
+    if (count > 0 && toPay !== null && toPay >= 0) {
       var base = num(td.baseBskSumm);
-      var goods = Math.round(goodsSum * 100) / 100;
-      var discount = Math.round((base - goods) * 100) / 100;
       var delivRaw = td.deliveryPrice != null ? td.deliveryPrice
         : (td.deliveryCost != null ? td.deliveryCost : td.delivery);
-      var delivery = delivRaw != null ? num(delivRaw) : 0;
+      var delivery = num(delivRaw);
       total = {
-        amount: num(td.toPay),
-        goods: goods,
-        base: base,
-        discount: discount,
-        delivery: delivery,
+        amount: toPay,
         count: count,
         path: '/ajax/ajax.php calculateDiscounts'
       };
+      if (goodsKnown) total.goods = goods;
+      if (base !== null && base >= 0) {
+        total.base = base;
+        if (goodsKnown) total.discount = Math.round((base - goods) * 100) / 100;
+      }
+      if (delivery !== null && delivery >= 0) total.delivery = delivery;
     }
-    var minDixy = td.minOrderSum != null ? num(td.minOrderSum) : (td.minSum != null ? num(td.minSum) : 0);
+    var minDixy = num(td.canBuyFrom);
+    if (!(minDixy > 0)) minDixy = td.minOrderSum != null ? num(td.minOrderSum) : num(td.minSum);
     if (minDixy > 0) meta.min_order = minDixy;
+    function centsEqual(a, b) { return Math.round(a * 100) === Math.round(b * 100); }
+    var subtotal = num(td.bskSumm);
+    var service = td.packages && typeof td.packages === 'object' ? num(td.packages.price) : null;
+    if (subtotal !== null && subtotal >= 0) {
+      if (goodsKnown && service !== null && service >= 0
+          && centsEqual(subtotal, goods + service)) meta.service = service;
+      if (total && total.delivery != null && centsEqual(subtotal, total.amount - total.delivery)) {
+        meta.cart_subtotal = subtotal;
+      }
+    }
+    var shortfall = num(td.toCanBuy);
+    if (minDixy > 0 && shortfall > 0 && shortfall <= minDixy
+        && (!goodsKnown || centsEqual(shortfall, minDixy - goods))) meta.shortfall = shortfall;
     var freeDixy = td.freeDeliverySum != null ? num(td.freeDeliverySum) : 0;
     if (freeDixy > 0) meta.free_delivery_from = freeDixy;
 
@@ -1704,7 +1745,11 @@ var KZ_CARTAPI = (function () {
   var DIXY_CART = 'kz.dixy.cart';
   var DIXY_CART_MS = PYAT_CART_MS;
 
-  async function runDixy(input, linesIn, pauseMs, burst, tStart, makeFail) {
+  async function runDixy(input, linesIn, pauseMs, burst, tStart, makeFail, proofState) {
+    proofState = proofState || { usedMemo: false };
+    function forgetStore() {
+      try { delete localStorage['kz.dixy.store']; delete localStorage[DIXY_CART]; } catch (e) { }
+    }
     // Магазин проверяем раз в DIXY_STORE_MS: сброшенный магазин выдаст и чтение корзины (showMap).
     // localStorage, а не sessionStorage (1.35): после запуска приложения окно новое, и первая правка
     // платила лишним запросом и паузой темпа (замер 12.11.2026: 6 запросов, 4,4 с из отведённых 5).
@@ -1714,18 +1759,20 @@ var KZ_CARTAPI = (function () {
       var storeAge = Date.now() - Number(localStorage['kz.dixy.store'] || 0);
       storeOk = storeAge >= 0 && storeAge < DIXY_STORE_MS;
     } catch (e) {}
-    if (!storeOk) {
+    if (input.checkStore === true || !storeOk) {
       await pace(pauseMs, burst);
       var chkFd = new FormData();
       chkFd.append('action', 'isStoreDefined');
       var chkRes = await httpReq('POST', '/ajax/ajax.php', null, chkFd);
       var checkFailure = dixyReadFailure(chkRes, makeFail);
-      if (checkFailure) return checkFailure;
+      if (checkFailure) { forgetStore(); return checkFailure; }
       var defined = chkRes.json && chkRes.json.storeDefined;
       if ([false, 0, '0', 'false'].indexOf(defined) >= 0 || (chkRes.json && chkRes.json.action === 'showMap')) {
+        forgetStore();
         return makeFail('address', chkRes.status, 'Дикси: на сайте сети не выбран магазин или адрес');
       }
       if ([true, 1, '1', 'true'].indexOf(defined) < 0) {
+        forgetStore();
         return makeFail('read', chkRes.status, 'Дикси: сеть не подтвердила выбор магазина');
       }
       try { localStorage['kz.dixy.store'] = String(Date.now()); } catch (e) {}
@@ -1746,6 +1793,7 @@ var KZ_CARTAPI = (function () {
       if (input.touch && keptCart && keptCart.parsed && keptCart.at >= (input.since || 0)
           && Math.abs(Date.now() - keptCart.at) < DIXY_CART_MS) {
         memo = keptCart.parsed;
+        proofState.usedMemo = true;
       }
     } catch (e) { }
     // shortcut: повтор с чтением не помнит первую попытку — положенное и снятое ею (put, dropped) в отчёте
@@ -1754,7 +1802,7 @@ var KZ_CARTAPI = (function () {
     var plainFail = makeFail;
     function reread() {
       input.touch = false;
-      return runDixy(input, linesIn, pauseMs, burst, tStart, plainFail);
+      return runDixy(input, linesIn, pauseMs, burst, tStart, plainFail, proofState);
     }
     // Память-расчёт (1.46) — не ответ сети: отказ сборки по ней повторяется с чтением — после паузы темпа и
     // один раз (повтор памяти не берёт, его отказ — plainFail). По корзине-расчёту из отказа приложение
@@ -1795,6 +1843,12 @@ var KZ_CARTAPI = (function () {
 
     var lastCart = parsed.cart;
     var lastTotal = parsed.total;
+    function writeNeedsStore(result) {
+      if (!result.json || result.json.action !== 'showMap') return null;
+      forgetStore();
+      // Не повторяем запись: ответ может означать, что магазин сменился во время запроса.
+      return plainFail('address', result.status, 'Дикси: на сайте сети не выбран магазин или адрес', lastCart);
+    }
 
     // Кэш числовых id Дикси (localStorage['kz.dixy.ids'])
     var dixyIds = {};
@@ -1898,9 +1952,80 @@ var KZ_CARTAPI = (function () {
 
     var plan = ops(lastCart, opsLines, ownAt(input, lastCart), input.want, input.drop);
     // По памяти писать нечего — и сверить её не с чем: читаем, как раньше.
-    if (memo && !plan.set.length && !plan.drops.length) return reread();
+    if (memo && !plan.set.length && !plan.drops.length) {
+      delete input._cartBefore;
+      proofState.usedMemo = false;
+      return reread();
+    }
+    // add прибавляет к корзине, а не задаёт количество: товар мог появиться после кэша.
+    // До такой записи нужна свежая корзина, иначе можно положить лишнюю упаковку покупателю.
+    if (memo && plan.set.some(function (op) { return op.from === 0; })) {
+      delete input._cartBefore;
+      proofState.usedMemo = false;
+      return reread();
+    }
     // Что эта сборка сама пробовала положить или снять: отказ сети по такой позиции — не расхождение с памятью.
-    var tried = {};
+    var tried = {}, accepted = {}, uncertainWrite = false, writeProofs = {};
+
+    // Успех HTTP и изменение корзины сами по себе не доказывают, что товар положило приложение.
+    // Для учёта своего нужен ответ именно этой записи с идентификатором товара и количеством.
+    function provedQuantity(response, sku, id, ratio, before, target) {
+      if (!response || response.status < 200 || response.status >= 300 || !response.json) return null;
+      function hasError(value) {
+        return value != null && value !== false && value !== 0 && value !== ''
+          && !(Array.isArray(value) && value.length === 0);
+      }
+      function denied(value) {
+        var hasStatus = Object.prototype.hasOwnProperty.call(value, 'status');
+        var status = value.status;
+        var statusOk = !hasStatus || (typeof status === 'number' && Number.isInteger(status) && status >= 200 && status < 300)
+          || (typeof status === 'string' && /^(?:ok|success|2\d\d)$/i.test(status.trim()));
+        return (Object.prototype.hasOwnProperty.call(value, 'success') && value.success !== true)
+          || (Object.prototype.hasOwnProperty.call(value, 'ok') && value.ok !== true)
+          || hasError(value.error) || hasError(value.errors) || !statusOk;
+      }
+      var body = response.json;
+      if (denied(body) || !Array.isArray(body.changedProducts) || body.changedProducts.length !== 1) return null;
+      var row = body.changedProducts[0];
+      if (!row || typeof row !== 'object' || denied(row) || row.unavailability != null) return null;
+      if (Object.prototype.hasOwnProperty.call(row, 'canBuy') && row.canBuy !== true) return null;
+      if (Object.prototype.hasOwnProperty.call(row, 'bs-limit') && row['bs-limit'] !== false
+          && row['bs-limit'] !== 0 && row['bs-limit'] !== '0'
+          && !(typeof row['bs-limit'] === 'string' && row['bs-limit'].trim().toLowerCase() === 'false')) return null;
+      var hasId = Object.prototype.hasOwnProperty.call(row, 'id');
+      var hasSku = Object.prototype.hasOwnProperty.call(row, 'xml_id');
+      if (!hasId && !hasSku) return null;
+      if (hasId && (row.id == null || String(row.id).trim() !== String(id))) return null;
+      if (hasSku && (row.xml_id == null || String(row.xml_id).trim().toUpperCase() !== String(sku).trim().toUpperCase())) return null;
+      if (row.sku != null && String(row.sku).trim().toUpperCase() !== String(sku).trim().toUpperCase()) return null;
+      if (row.quantity == null || (typeof row.quantity !== 'number' && typeof row.quantity !== 'string')) return null;
+      var raw = String(row.quantity).trim();
+      if (!/^\d+(?:\.\d+)?$/.test(raw)) return null;
+      var packs = Number(raw) / ratio, count = Math.round(packs);
+      if (!Number.isSafeInteger(count) || Math.abs(packs - count) > 1e-6 || count < before || count > target) return null;
+      return count;
+    }
+    function contradictsProof(response, proof, sku) {
+      var body = response && response.json;
+      if (!body || !Object.prototype.hasOwnProperty.call(body, 'changedProducts')) return false;
+      if (!Array.isArray(body.changedProducts)) return true;
+      if (!body.changedProducts.length) return false;
+      if (body.changedProducts.length !== 1) return true;
+      var row = body.changedProducts[0];
+      if (!row || typeof row !== 'object') return true;
+      if (Object.prototype.hasOwnProperty.call(row, 'id')
+          && (row.id == null || String(row.id).trim() !== proof.id)) return true;
+      if (Object.prototype.hasOwnProperty.call(row, 'xml_id')
+          && (row.xml_id == null || String(row.xml_id).trim().toUpperCase() !== String(sku).trim().toUpperCase())) return true;
+      if (row.sku != null && String(row.sku).trim().toUpperCase() !== String(sku).trim().toUpperCase()) return true;
+      if (Object.prototype.hasOwnProperty.call(row, 'ratio') && Number(row.ratio) !== Number(proof.ratio)) return true;
+      if (Object.prototype.hasOwnProperty.call(row, 'canBuy') && row.canBuy !== true) return true;
+      if (Object.prototype.hasOwnProperty.call(row, 'quantity')) {
+        if (row.quantity == null || !/^\d+(?:\.\d+)?$/.test(String(row.quantity).trim())) return true;
+        if (Math.abs(Number(row.quantity) / proof.ratio - proof.after) > 1e-6) return true;
+      }
+      return false;
+    }
 
     // Kept позиции
     for (var ki = 0; ki < plan.kept.length; ki++) {
@@ -1941,6 +2066,8 @@ var KZ_CARTAPI = (function () {
         var rRes = await httpReq('POST', '/ajax/ajax.php', null, dixyFormData('remove', 0, nid));
         calls.push(formatCall('POST', '/ajax/ajax.php remove', rRes));
         if (rRes.status === 0) return makeFail('net', 0, 'Дикси: обрыв сети', lastCart);
+        var rAddress = writeNeedsStore(rRes);
+        if (rAddress) return rAddress;
         if (rRes.status >= 400) {
           linesRes[sSku] = { ok: false, how: 'request', put: 0, q: from, price: 0, gone: false, retry: false, why: 'сеть ответила ' + rRes.status + ': ' + rRes.text.slice(0, 80), calls: calls };
           continue;
@@ -1950,11 +2077,15 @@ var KZ_CARTAPI = (function () {
         var addRes = await httpReq('POST', '/ajax/ajax.php', null, dixyFormData('add', 1, nid));
         calls.push(formatCall('POST', '/ajax/ajax.php add', addRes));
         if (addRes.status === 0) return makeFail('net', 0, 'Дикси: обрыв сети', lastCart);
+        var addAddress = writeNeedsStore(addRes);
+        if (addAddress) return addAddress;
         if (addRes.status >= 400) {
           linesRes[sSku] = { ok: false, how: 'request', put: 0, q: 0, price: 0, gone: false, retry: false, why: 'сеть ответила ' + addRes.status + ': ' + addRes.text.slice(0, 80), calls: calls };
           continue;
         }
         var lastWriteRes = addRes;
+        var addProof = !proofState.usedMemo ? provedQuantity(addRes, sSku, nid, ratio, from, to) : null;
+        if (addProof === from + 1) writeProofs[sSku] = { before: from, after: addProof, id: String(nid), ratio: ratio };
         // Шли по памяти, а после add сеть показала больше, чем просили: товар уже лежал (память отстала),
         // и add лёг сверху — ставим число целиком.
         var added = addRes.json && addRes.json.changedProducts && addRes.json.changedProducts[0];
@@ -1963,16 +2094,27 @@ var KZ_CARTAPI = (function () {
           var upRes = await httpReq('POST', '/ajax/ajax.php', null, dixyFormData('update', to * ratio, nid));
           calls.push(formatCall('POST', '/ajax/ajax.php update', upRes));
           if (upRes.status === 0) return makeFail('net', 0, 'Дикси: обрыв сети', lastCart);
+          var upAddress = writeNeedsStore(upRes);
+          if (upAddress) return upAddress;
           if (upRes.status >= 400) {
+            if (writeProofs[sSku] && contradictsProof(upRes, writeProofs[sSku], sSku)) delete writeProofs[sSku];
             linesRes[sSku] = { ok: false, how: 'request', put: 1, q: 1, price: 0, gone: false, retry: false, why: 'сеть ответила ' + upRes.status + ': ' + upRes.text.slice(0, 80), calls: calls };
             continue;
+          }
+          if (writeProofs[sSku]) {
+            var upProof = provedQuantity(upRes, sSku, nid, ratio, from, to);
+            if (upProof === null || upProof < writeProofs[sSku].after) delete writeProofs[sSku];
+            else writeProofs[sSku].after = upProof;
           }
           lastWriteRes = upRes;
         }
         var cp = lastWriteRes.json && lastWriteRes.json.changedProducts && lastWriteRes.json.changedProducts[0];
+        accepted[sSku] = { from: from };
         var cpQty = cp ? (parseFloat(cp.quantity) || 0) : 0;
         var cpAmt = cp ? (parseFloat(cp.amount) || 0) : 0;
         var bsLimit = cp && cp['bs-limit'] === true;
+        if (!cp || cp.quantity == null || String(cp.quantity).trim() === ''
+            || !Number.isFinite(Number(cp.quantity)) || bsLimit || cpQty < to * ratio) uncertainWrite = true;
         if (bsLimit || cpQty < to * ratio) {
           var gave = Math.round(cpQty / ratio);
           var inStock = Math.round(cpAmt / ratio);
@@ -2004,14 +2146,23 @@ var KZ_CARTAPI = (function () {
         var uRes = await httpReq('POST', '/ajax/ajax.php', null, dixyFormData('update', to * ratio, nid));
         calls.push(formatCall('POST', '/ajax/ajax.php update', uRes));
         if (uRes.status === 0) return makeFail('net', 0, 'Дикси: обрыв сети', lastCart);
+        var uAddress = writeNeedsStore(uRes);
+        if (uAddress) return uAddress;
         if (uRes.status >= 400) {
           linesRes[sSku] = { ok: false, how: 'request', put: 0, q: from, price: 0, gone: false, retry: false, why: 'сеть ответила ' + uRes.status + ': ' + uRes.text.slice(0, 80), calls: calls };
           continue;
         }
+        var updateProof = !proofState.usedMemo ? provedQuantity(uRes, sSku, nid, ratio, from, to) : null;
+        if (updateProof !== null && updateProof > from) {
+          writeProofs[sSku] = { before: from, after: updateProof, id: String(nid), ratio: ratio };
+        }
         var cp2 = uRes.json && uRes.json.changedProducts && uRes.json.changedProducts[0];
+        accepted[sSku] = { from: from };
         var cpQty2 = cp2 ? (parseFloat(cp2.quantity) || 0) : 0;
         var cpAmt2 = cp2 ? (parseFloat(cp2.amount) || 0) : 0;
         var bsLimit2 = cp2 && cp2['bs-limit'] === true;
+        if (!cp2 || cp2.quantity == null || String(cp2.quantity).trim() === ''
+            || !Number.isFinite(Number(cp2.quantity)) || bsLimit2 || cpQty2 < to * ratio) uncertainWrite = true;
         if (bsLimit2 || cpQty2 < to * ratio) {
           var gave2 = Math.round(cpQty2 / ratio);
           var inStock2 = Math.round(cpAmt2 / ratio);
@@ -2060,20 +2211,26 @@ var KZ_CARTAPI = (function () {
       if (dTo === 0) {
         var drRes = await httpReq('POST', '/ajax/ajax.php', null, dixyFormData('remove', 0, dNid));
         if (drRes.status === 0) return makeFail('net', 0, 'Дикси: обрыв сети', lastCart);
+        var drAddress = writeNeedsStore(drRes);
+        if (drAddress) return drAddress;
         if (drRes.status < 400) { dropped += (dFrom - dTo); droppedTo[dSku] = dTo; }
       } else {
         var duRes = await httpReq('POST', '/ajax/ajax.php', null, dixyFormData('update', dTo * dRatio, dNid));
         if (duRes.status === 0) return makeFail('net', 0, 'Дикси: обрыв сети', lastCart);
+        var duAddress = writeNeedsStore(duRes);
+        if (duAddress) return duAddress;
         if (duRes.status < 400) { dropped += (dFrom - dTo); droppedTo[dSku] = dTo; }
       }
     }
+
+    Object.keys(linesRes).forEach(function (sku) { linesRes[sku].confirmedPut = 0; });
 
     // Сборку догнала следующая правка (1.46): итог этой корзины уже никому не нужен, а запрос за ним занял
     // бы место в темпе у записи следующей. Замер 13.11.2026 с телефона: 11 удалений подряд, раз в секунду —
     // каждая сборка тратила запрос на итог, очередь росла, и отчёт пришёл через 6,2 с после последнего
     // касания. Вместо чтения оставляем корзину расчётом: что лежало плюс записи, которые сеть приняла.
     // Следующая сборка пишет по ней и сверяется чтением после своих записей, как любая сборка по памяти.
-    if ((plan.set.length || plan.drops.length) && newer(input)) {
+    if ((plan.set.length || plan.drops.length) && newer(input) && !uncertainWrite) {
       var willCart = {};
       var willItems = {};
       for (var wSku in lastCart) willCart[wSku] = lastCart[wSku];
@@ -2104,6 +2261,8 @@ var KZ_CARTAPI = (function () {
     if (plan.set.length || plan.drops.length) {
       await pace(pauseMs, burst);
       finRes = await httpReq('POST', '/ajax/ajax.php', null, dixyFormData('calculateDiscounts', 0, 0));
+      var finAddress = writeNeedsStore(finRes);
+      if (finAddress) return finAddress;
     }
     // Корзина из ответа сети, после которого эта сборка ничего не писала: её и запомним.
     var seen = (!memo && !plan.set.length && !plan.drops.length) ? parsed : null;
@@ -2116,6 +2275,7 @@ var KZ_CARTAPI = (function () {
         for (var skuKey in linesRes) {
           if (!Object.prototype.hasOwnProperty.call(linesRes, skuKey)) continue;
           var itInfo = finParsed.items && finParsed.items[skuKey];
+          if (tried[skuKey]) linesRes[skuKey].q = finParsed.cart[skuKey] || 0;
           if (itInfo) {
             linesRes[skuKey].price = itInfo.price;
             if (itInfo.gone) {
@@ -2149,20 +2309,44 @@ var KZ_CARTAPI = (function () {
         return makeFail('verify', finRes.status, 'Дикси не подтвердил изменение количества. Проверьте корзину в магазине.', lastCart);
       }
     }
+    Object.keys(writeProofs).forEach(function (sku) {
+      var proof = writeProofs[sku], finalItem = seen && seen.items && seen.items[sku], line = linesRes[sku];
+      if (!line || !finalItem || finalItem.gone || String(finalItem.id) !== proof.id
+          || Number(finalItem.ratio) !== Number(proof.ratio) || finalItem.q !== proof.after) return;
+      line.confirmedPut = Math.max(0, proof.after - proof.before);
+    });
+    var identityMismatch = false;
     for (var wantedLine of opsLines) {
       var result = linesRes[wantedLine.sku];
-      if (!result || !result.ok) continue;
+      if (!result || (!result.ok && !accepted[wantedLine.sku])) continue;
       result.q = lastCart[wantedLine.sku] || 0;
       var expected = Number(wantedLine.target == null ? 1 : wantedLine.target);
-      if (result.q !== expected) {
+      var finalItem = seen && seen.items && seen.items[wantedLine.sku];
+      var knownItem = dixyIds[wantedLine.sku];
+      if (accepted[wantedLine.sku]) result.put = Math.max(0, result.q - accepted[wantedLine.sku].from);
+      if (finalItem && knownItem && String(finalItem.id) !== String(knownItem.id)) {
+        identityMismatch = true;
+        result.ok = false;
+        result.put = 0;
+        result.why = 'Дикси не подтвердил артикул товара. Проверьте корзину в магазине.';
+      } else if (finalItem && finalItem.gone) {
+        result.ok = false;
+        result.why = 'нет в наличии у сети';
+      } else if (result.q !== expected) {
         result.ok = false;
         result.why = 'В корзине ' + result.q + ' шт., нужно ' + expected;
+      } else if (accepted[wantedLine.sku] && finalItem) {
+        // Ответ на add/update может не содержать changedProducts. Подтверждает его только итоговая корзина.
+        result.ok = true;
+        result.why = '';
       }
     }
-    if (seen) {
+    if (seen && !identityMismatch) {
       try {
         localStorage[DIXY_CART] = JSON.stringify({ at: Date.now(), parsed: seen });
       } catch (e) { }
+    } else if (identityMismatch) {
+      try { delete localStorage[DIXY_CART]; } catch (e) { }
     }
 
     return {

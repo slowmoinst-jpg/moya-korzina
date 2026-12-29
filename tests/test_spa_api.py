@@ -12,6 +12,13 @@ from app.web import create_app, spa
 @pytest.fixture()
 def spa_client(tmp_path, monkeypatch):
     """Изолированное Flask-приложение с временной папкой data/ и тестовым index.html SPA."""
+    from app import cartrun
+    from app.catalog import store
+
+    # Оставляем выбор маршрута при синхронизации, но не запускаем сетевые потоки.
+    monkeypatch.setattr(cartrun, "attach_link_bg", lambda *args, **kwargs: False)
+    monkeypatch.setattr(cartrun, "start", lambda *args, **kwargs: [])
+    monkeypatch.setattr(store, "enqueue_address", lambda *args, **kwargs: False)
     data_dir = tmp_path / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(config, "ROOT", str(tmp_path))

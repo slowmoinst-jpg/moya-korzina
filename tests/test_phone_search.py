@@ -1895,7 +1895,7 @@ def test_an_empty_plan_is_remembered_and_the_report_names_why_requests_failed():
     clean = strip_comments(source())
     finish = method_body(clean, "private void finishRun(")
     final_only = method_body(finish, "if (!early && stoppedWhy.isEmpty())")
-    assert "remember(r, shouldRememberSuccess(r.items.length(), someFailed(r), hasExcess(r)), false);" in final_only
+    assert "remember(r, !extra && shouldRememberSuccess(r.items.length(), someFailed(r), hasExcess(r)), false);" in final_only
     assert "return !excess && (items == 0 || !failed);" in method_body(clean, "private static boolean shouldRememberSuccess(")
     assert "r.apiWhy = why;" in method_body(clean, "private void apiGaveUp(")
     assert re.search(r'\? "запросом не легла, положу касаниями" : "ищу в сети после знакомых"\)\s+'

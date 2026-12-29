@@ -6,13 +6,13 @@ import { ReceiptBottomSheet } from '../components/BasketSheets';
 import { deliveryLabel, productLineName } from './unifiedBasket';
 import type { StoreCartQuote, StoreConnection, Variant } from '../../src/types';
 import type { WorkspaceSnapshot } from '../types';
-import { minimumsAfterEdit, connected, confirmedCart, currentLink, orderLines, shoppingLine, storeKey, storeLink, transferWarnings } from './checkout';
+import { minimumsAfterEdit, connected, confirmedCart, currentLink, hasCurrentExtraItems, orderLines, shoppingLine, storeKey, storeLink, transferWarnings } from './checkout';
 
 const stamp = '010203040506';
 const url = 'https://lenta.com/basket/?share_id=test';
 const quote = {
   store_code: 'lenta', stamp, status: 'ready', available_count: 2, total_count: 2,
-  missing_names: [], items_confirmed: true, totals_usable: false, cart_link: url,
+  missing_names: [], items_confirmed: true, totals_usable: false, cart_link: url, expires_at_ms: Date.now() + 60000,
 } as unknown as StoreCartQuote;
 
 test('a saved preference does not prove a usable login', () => {
@@ -47,11 +47,36 @@ test('shop links only navigate to the corresponding HTTPS domain', () => {
 
 test('the shop can confirm the contents without confirming the total, and vice versa', () => {
   assert.equal(confirmedCart(quote, stamp, 2), true);
+  assert.equal(confirmedCart({ ...quote, expires_at_ms: null }, stamp, 2), false);
+  assert.equal(confirmedCart({ ...quote, expires_at_ms: Date.now() }, stamp, 2), false);
+  assert.equal(confirmedCart({ ...quote, has_extra_items: true }, stamp, 2), false);
   assert.equal(confirmedCart({ ...quote, items_confirmed: false, totals_usable: true }, stamp, 2), false);
   assert.equal(confirmedCart(quote, 'old', 2), false);
   assert.equal(confirmedCart(quote, stamp, 1), false);
   assert.equal(confirmedCart({ ...quote, status: 'error' }, stamp, 2), false);
   assert.equal(confirmedCart({ ...quote, missing_names: ['Рис'] }, stamp, 2), false);
+});
+
+test('only a fresh report for this shop and list warns about extra items', () => {
+  const extra = { ...quote, basket_id: 7, has_extra_items: true, expires_at_ms: 5000 };
+  assert.equal(hasCurrentExtraItems('lenta', extra, stamp, 7, 4000), true);
+  assert.equal(hasCurrentExtraItems('lenta', extra, stamp, 8, 4000), false);
+  assert.equal(hasCurrentExtraItems('lenta', extra, stamp, null, 4000), false);
+  assert.equal(hasCurrentExtraItems('magnit', extra, stamp, 7, 4000), false);
+  assert.equal(hasCurrentExtraItems('lenta', extra, 'old', 7, 4000), false);
+  assert.equal(hasCurrentExtraItems('lenta', extra, null, 7, 4000), false);
+  assert.equal(hasCurrentExtraItems('lenta', { ...extra, status: 'collecting' }, stamp, 7, 4000), false);
+  assert.equal(hasCurrentExtraItems('lenta', { ...extra, has_extra_items: false }, stamp, 7, 4000), false);
+  assert.equal(hasCurrentExtraItems('lenta', { ...extra, expires_at_ms: undefined }, stamp, 7, 4000), false);
+  assert.equal(hasCurrentExtraItems('lenta', extra, stamp, 7, 5000), false);
+  const failed = { ...extra, status: 'error' as const, reason: 'failed' as const };
+  assert.equal(hasCurrentExtraItems('lenta', failed, stamp, 7, 4000), true);
+  assert.equal(hasCurrentExtraItems('lenta', { ...failed, reason: 'login' }, stamp, 7, 4000), false);
+  assert.equal(hasCurrentExtraItems('lenta', { ...failed, reason: 'refused' }, stamp, 7, 4000), false);
+  assert.equal(hasCurrentExtraItems('lenta', { ...failed, reason: 'lost' }, stamp, 7, 4000), false);
+  assert.equal(hasCurrentExtraItems('lenta', { ...failed, has_extra_items: false }, stamp, 7, 4000), false);
+  assert.equal(hasCurrentExtraItems('lenta', failed, stamp, 8, 4000), false);
+  assert.equal(hasCurrentExtraItems('lenta', failed, stamp, 7, 5000), false);
 });
 
 test('changing the ranking preserves the store choice and each basket receives its own lines', () => {

@@ -182,7 +182,7 @@ CART_PAGES: dict[str, tuple[str, ...]] = {
 
 # Строки итога, которые телефон ищет на странице корзины. Порядок не важен:
 # у каждой строки свой вид, и человек увидит их все.
-KINDS = ("total", "goods", "discount", "delivery", "service", "points", "min")
+KINDS = ("total", "goods", "discount", "delivery", "service", "points", "min", "subtotal")
 
 # Итог из ответа сети о корзине — там, где поля замерены живьём. Магнит, замер
 # владельца 17.10.2026: после касания «В корзину» сайт шлёт PUT /webgate/v1/carts/lite,
@@ -1755,6 +1755,11 @@ def _accept_report(body: dict, device: str = "") -> dict:
     for raw in (body.get("extra") or [])[:ITEMS_LIMIT]:
         if not isinstance(raw, dict):
             continue
+        # Это предупреждение о составе чужой для приложения части корзины,
+        # без артикула, названия или предположений о количестве.
+        if raw.get("unmatched") is True:
+            extra.append({"unmatched": True, "name": "Другие товары в корзине магазина"})
+            continue
         sku, more = _text(raw.get("sku"), 40), _count(raw.get("more"))
         name = _text(raw.get("name"), 120) or sku
         if not name and more:
@@ -2364,6 +2369,7 @@ def _to_row(report: dict) -> None:
             total = {"sum": amount, "source": cartrun.NETWORK if paid else cartrun.OURS,
                      "goods": goods, "discount": discount, "delivery": _delivery(report, amount),
                      "service": _service(report, amount),
+                     "cart_subtotal": _page(report, "subtotal") if paid else None,
                      "minimal": _minimal(report),
                      "free_delivery_from": _free_delivery_from(report),
                      "points": pts,
@@ -2389,8 +2395,7 @@ def _to_row(report: dict) -> None:
         if kept:
             note += f"; {kept} поз. уже лежали в корзине сети с прошлой сборки — их не трогали"
         if report.get("extra"):
-            note += ("; в корзине сети осталось и прежнее, чего в вашей корзине теперь нет — "
-                     "приложение его не убирает")
+            note += ". В корзине магазина есть товары сверх списка. Проверьте состав."
         # ПОЧЕМУ НЕ ВЫШЛО — В САМУ СТРОКУ, А НЕ ТОЛЬКО В ПОЗИЦИИ. Замер 20.10.2026 на экране
         # «Корзина»: четыре сети показывали «не вышло», а причина (стена «Выключите VPN»,
         # «нет входа», «нет в наличии») лежала только внутри позиций. Человек видел «не

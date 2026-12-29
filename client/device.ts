@@ -15,6 +15,8 @@ interface RawKorzinaBridge {
   busy?: () => string;
   ordered?: (json: string) => boolean;
   orderResults?: (json: string) => string;
+  orderWarnings?: (json: string) => string;
+  cartReviews?: (basket: number, stamp: string) => string;
 }
 
 declare global {
@@ -66,7 +68,7 @@ export const KorzinaBridge = {
     }
   },
 
-  openCart(code: string, lines: unknown[], link: string | null, ready: boolean, basket: number): boolean {
+  openCart(code: string, lines: unknown[], link: string | null, ready: boolean, basket: number, stamp?: string): boolean {
     if (!isAvailableStore(code)) return false;
     try {
       const bridge = rawBridge();
@@ -79,7 +81,7 @@ export const KorzinaBridge = {
         }
         return bridge.openStore(code, JSON.stringify(lines)) === true;
       }
-      return bridge.openStore(code, JSON.stringify({ lines, link, ready, basket })) === true;
+      return bridge.openStore(code, JSON.stringify({ lines, link, ready, basket, stamp })) === true;
     } catch {
       return false;
     }
@@ -167,6 +169,27 @@ export const KorzinaBridge = {
     try {
       const confirmed: unknown = JSON.parse(k.orderResults(selection));
       return Array.isArray(confirmed) ? confirmed.filter(
+        (code): code is string => typeof code === 'string' && isAvailableStore(code)
+      ) : [];
+    } catch { return []; }
+  },
+
+  orderWarnings(selection: string): string[] {
+    const k = rawBridge();
+    if (typeof k?.orderWarnings !== 'function') return [];
+    try {
+      const warnings: unknown = JSON.parse(k.orderWarnings(selection));
+      return Array.isArray(warnings) ? warnings.filter(
+        (code): code is string => typeof code === 'string' && isAvailableStore(code)
+      ) : [];
+    } catch { return []; }
+  },
+
+  cartReviews(basket: number | null | undefined, stamp: string | null | undefined): string[] {
+    if (!basket || !stamp) return [];
+    try {
+      const codes: unknown = JSON.parse(rawBridge()?.cartReviews?.(basket, stamp) ?? '[]');
+      return Array.isArray(codes) ? codes.filter(
         (code): code is string => typeof code === 'string' && isAvailableStore(code)
       ) : [];
     } catch { return []; }
