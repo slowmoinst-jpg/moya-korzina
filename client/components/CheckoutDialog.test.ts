@@ -26,6 +26,27 @@ const ws = {
   storeQuotes: { pyaterochka: quote },
 } as unknown as WorkspaceSnapshot;
 
+test('a blocked shop shows only its own list, with no transfer or checkout action', () => {
+  const choice = { ...variant, stores: [
+    { ...part, lines: [{ ...line, qty: 2, note: 'Две упаковки' }] },
+    { ...part, store_code: 'lenta', store_name: 'Лента', lines: [{ ...line, product_id: 2, product_name: 'Рис' }] },
+  ] } as unknown as Variant;
+  const render = (listOnly: string) => renderToStaticMarkup(React.createElement(CheckoutDialog, {
+    ws, variant: choice, basket: 1, listOnly,
+    close: () => {}, login: () => {}, settings: () => {}, refresh: async () => 'read',
+  }));
+  const html = render('pyaterochka');
+  assert.match(html, /Список покупок/);
+  assert.match(html, /Пятёрочка/);
+  assert.match(html, /Молоко — 2\s*шт.*Две упаковки/);
+  assert.match(html, /Скопировать список/);
+  assert.doesNotMatch(html, /Рис|Лента|Тестовый адрес|Собрать|Открыть корзину|Распределить|Войти в магазин/);
+  assert.match(render('lenta'), /Рис/);
+  const changed = render('dixy');
+  assert.match(changed, /Список изменился/);
+  assert.doesNotMatch(changed, /Скопировать список|Молоко|Рис/);
+});
+
 test('a current extra-item report offers cart review without ordering', () => {
   const calls: unknown[][] = [];
   const previous = Object.getOwnPropertyDescriptor(globalThis, 'window');

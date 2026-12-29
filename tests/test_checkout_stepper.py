@@ -28,6 +28,34 @@ def chromium():
         browser.close()
 
 
+def test_pyat_cart_explains_missing_items_and_delivery_time_without_clicking(chromium):
+    script = _script("CHECKOUT_PAGE_JS").replace("%s", "false")
+    page = chromium.new_page(viewport={"width": 360, "height": 740})
+    page.route("**/*", lambda route: route.fulfill(content_type="text/html; charset=utf-8", body="""
+        <script>window.taps = []</script>
+        <main>Корзина<br>Здесь пока пусто</main>
+        <button onclick="taps.push('add')">Добавить</button>
+        <button onclick="taps.push('time')">Сегодня 07:00–08:00</button>
+        <button id="order" disabled onclick="taps.push('buy')">Оформить заказ</button>
+    """))
+    page.goto("https://5ka.ru/cart/")
+    assert page.evaluate(script) == "pyat-empty"
+    page.locator("main").evaluate("n => n.innerText='Выберите время доставки\\nВаш заказ'")
+    assert page.evaluate(script) == "pyat-time"
+    page.locator("#order").evaluate("n=>n.disabled=false")
+    assert page.evaluate(script) == "pyat-cart"
+    page.locator("main").evaluate("n => n.innerText='Проверьте подключение к интернету и повторите попытку'")
+    assert page.evaluate(script) == "pyat-unavailable"
+    page.locator("main").evaluate("n => n.innerText='Подтвердите, что вы не робот'")
+    assert page.evaluate(script) == "challenge"
+    assert page.evaluate("taps") == []
+    for url in ("https://5ka.ru/cart/checkout/", "https://example.org/cart/"):
+        page.goto(url)
+        assert page.evaluate(script) == ""
+        assert page.evaluate("taps") == []
+    page.close()
+
+
 def test_dixy_cart_waits_for_the_panel_and_never_accepts_a_banner(chromium):
     page = chromium.new_page(viewport={"width": 360, "height": 740})
     page.set_content("""

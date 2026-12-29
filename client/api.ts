@@ -110,7 +110,9 @@ async function requestJson<T>(
   let res: Response;
   try {
     res = await fetchOnce(path, init);
-    if ([502, 503, 504].includes(res.status)) {
+    // A gateway error can arrive after the server has already applied a
+    // basket change, started collection or issued a share link.
+    if ((init?.method ?? 'GET') === 'GET' && [502, 503, 504].includes(res.status)) {
       await new Promise((r) => window.setTimeout(r, 650));
       checkSession(generation);
       res = await fetchOnce(path, init);
@@ -229,8 +231,10 @@ export async function logoutSession(): Promise<void> {
   }
 }
 
-export async function fetchSyncSnapshot(): Promise<WorkspaceSnapshot> {
-  const data = await requestJson<{ ok: boolean; snapshot: WorkspaceSnapshot }>('/api/sync');
+export async function fetchSyncSnapshot(opts: { signal?: AbortSignal; allowReauth?: boolean } = {}): Promise<WorkspaceSnapshot> {
+  const data = await requestJson<{ ok: boolean; snapshot: WorkspaceSnapshot }>(
+    '/api/sync', { signal: opts.signal }, opts.allowReauth ?? true,
+  );
   return data.snapshot;
 }
 
@@ -271,6 +275,7 @@ export async function requestCartLink(store: string, basket: number, stamp: stri
 export async function fetchLiveRuns(opts?: {
   basketId?: number | null;
   pricesVersion?: number | null;
+  allowReauth?: boolean;
 }): Promise<{
   storeQuotes: NonNullable<WorkspaceSnapshot['storeQuotes']>;
   connections: WorkspaceSnapshot['connections'];
@@ -285,7 +290,7 @@ export async function fetchLiveRuns(opts?: {
   if (opts?.basketId != null) params.set('basket', String(opts.basketId));
   if (opts?.pricesVersion != null) params.set('pv', String(opts.pricesVersion));
   const qs = params.toString();
-  return requestJson(qs ? `/api/runs?${qs}` : '/api/runs');
+  return requestJson(qs ? `/api/runs?${qs}` : '/api/runs', undefined, opts?.allowReauth ?? true);
 }
 
 export async function searchServerCatalog(q: string, store?: string): Promise<SearchResultItem[]> {

@@ -340,6 +340,21 @@ var KZ_CARTAPI = (function () {
     }
 
     var meta = {};
+    // В full_summary магазин уже включил сбор в final_sum. Выделяем его для
+    // расшифровки только по подписанной строке и сверяем суммы в копейках.
+    var subtotal = b.full_summary && b.full_summary.subtotal;
+    if (total && total.delivery != null && Array.isArray(subtotal)) {
+      var fees = subtotal.filter(function (line) {
+        return line && typeof line.type_ === 'string' && /^сервисный\s+сбор$/i.test(line.type_.trim());
+      });
+      var amounts = fees.length === 1 && fees[0].amount;
+      if (amounts) {
+        var fee = pyatAmount(amounts.cart);
+        if (fee !== null && fee === pyatAmount(amounts.checkout) && total.goods >= 0
+            && Math.round(total.goods * 100) + Math.round(fee * 100) + Math.round(total.delivery * 100)
+              === Math.round(total.amount * 100)) meta.service = fee;
+      }
+    }
     var minPyat = parseFloat(b.min_order_sum != null ? b.min_order_sum
       : (b.minimal_sum != null ? b.minimal_sum : b.minimal_items_price));
     if (isFinite(minPyat) && minPyat > 0) meta.min_order = minPyat;
@@ -982,6 +997,27 @@ var KZ_CARTAPI = (function () {
     return !!o && (!!o.payed_time || (o.status != null && o.status !== 0) || o.is_active === false);
   }
 
+  // Для удаления нужен полный снимок именно этого черновика, а не только массив,
+  // который общий разбор мог частично пропустить.
+  function pyatDropSnapshot(o, oid) {
+    if (!pyatDraft(o) || o.id == null || String(o.id) !== String(oid) || !o.basket
+        || !Array.isArray(o.basket.items)) return false;
+    var count = o.basket.items_count;
+    if ((typeof count !== 'number' && typeof count !== 'string') || String(count).trim() === ''
+        || !Number.isSafeInteger(Number(count)) || Number(count) !== o.basket.items.length) return false;
+    var seen = Object.create(null);
+    for (var item of o.basket.items) {
+      if (!item || item.product_plu == null || !/^\d+$/.test(String(item.product_plu))
+          || seen[String(item.product_plu)] || typeof item.uom !== 'string' || !item.uom.trim()
+          || (typeof item.quantity !== 'number' && typeof item.quantity !== 'string')
+          || String(item.quantity).trim() === '') return false;
+      var qty = Number(item.quantity);
+      if (!Number.isFinite(qty) || qty < 0 || (item.uom === 'шт' && !Number.isSafeInteger(qty))) return false;
+      seen[String(item.product_plu)] = true;
+    }
+    return true;
+  }
+
   class CartRunFailure extends Error {
     constructor(result) {
       super(result.why);
@@ -1289,6 +1325,18 @@ var KZ_CARTAPI = (function () {
     }
     // Перечитывание нашло другой заказ: что писали в прежний и в чём он отказал, к этому не относится.
     if (carry.oid && carry.oid !== oid) carry = { lines: {}, dropped: 0 };
+    // У другого аккаунта X5 или нового заказа может оказаться тот же артикул
+    // с тем же количеством. Старая запись владельца действует лишь в своём
+    // черновике. Сам идентификатор остаётся на устройстве.
+    var draftKey = (typeof oid === 'string' || (Number.isSafeInteger(oid) && oid > 0))
+      && /^[A-Za-z0-9_-]{1,128}$/.test(String(oid)) ? String(oid) : '';
+    var sameDraft = !!draftKey && input.ledgerDraft === draftKey;
+    // Даже при ручной сборке без снятия позиций есть старая запись о наших
+    // товарах. Их исчезновение между двумя ответами учитываем и в этом случае.
+    var needsLedgerProof = sameDraft && Object.keys(input.mine || {}).some(function (sku) {
+      return Number(input.mine[sku]) > 0;
+    });
+    if (memo && needsLedgerProof) return reread();
     var parsed = memo;
     if (!parsed) {
       if (initRes.status === 0) {
@@ -1300,6 +1348,11 @@ var KZ_CARTAPI = (function () {
       // Только что найденный заказ тем временем оформили: это уже не корзина, писать в него нельзя.
       if (!pyatDraft(initRes.json) || (initRes.json.id != null && String(initRes.json.id) !== String(oid))) {
         return makeFail('read', initRes.status, 'Пятёрочка не подтвердила действующую корзину');
+      }
+
+      if (needsLedgerProof && !pyatDropSnapshot(initRes.json, oid)) {
+        forget();
+        return makeFail('confirm', initRes.status, 'Пятёрочка не подтвердила полный состав корзины');
       }
 
       parsed = pyatParse(initRes.json);
@@ -1335,13 +1388,33 @@ var KZ_CARTAPI = (function () {
     var lastCart = parsed.cart;
     var lastTotal = parsed.total;
     fresh = !memo;          // parsed — ответ сети из этой сборки, а не память
+    var snapshotTrusted = !memo && pyatDropSnapshot(initRes.json, oid);
     var hot = false;            // отказ по конкретной позиции не требует перечитывать корзину
     var same = false;           // давний отказ (again) снова получил 400: корзина та же, что в памяти (1.60)
     var stop;
+    var dropOwned = ownAt(input, lastCart);
+    if (!sameDraft) dropOwned = {};
+    var dropObserved = Object.assign({}, lastCart);
+
+    // Уменьшение могло убрать сначала наше. Последующее увеличение считаем
+    // покупательским, даже если итоговое количество вернулось к прежнему.
+    function observeDropCart(cart) {
+      Object.keys(dropOwned).forEach(function (sku) {
+        var before = Math.max(0, Number(dropObserved[sku]) || 0);
+        var now = Math.max(0, Number(cart[sku]) || 0);
+        dropOwned[sku] = Math.min(now, Math.max(0, dropOwned[sku] - Math.max(0, before - now)));
+      });
+      dropObserved = Object.assign({}, cart);
+    }
+
     /** Ответ удачной записи — корзина целиком. null — идём дальше; иначе итог, с которым сборка выходит. */
     async function after(json) {
       var p = json && pyatParse(json);
-      if (!p && !pyatPlaced(json)) {
+      if (!pyatPlaced(json) && (!p || (needsLedgerProof && !pyatDropSnapshot(json, oid)))) {
+        if (json && json.id != null && String(json.id) !== String(oid)) {
+          forget();
+          return makeFail('confirm', 0, 'Пятёрочка вернула другую корзину');
+        }
         json = (await verifyWrite()).json;
         p = pyatParse(json);
       }
@@ -1358,11 +1431,17 @@ var KZ_CARTAPI = (function () {
         } catch (e) { }
         return makeFail('read', 0, 'Пятёрочка: корзина сети уже оформлена в заказ', lastCart);
       }
+      if (needsLedgerProof && !pyatDropSnapshot(json, oid)) {
+        forget();
+        return makeFail('confirm', 0, 'Пятёрочка не подтвердила полный состав корзины');
+      }
       there = pyatAddress(json) || there;
       if (home && there && samokatApart(there, home) > PYAT_NEAR_M) {
         forget();
         return makeFail('address', 0, 'Пятёрочка: выберите адрес доставки в магазине');
       }
+      snapshotTrusted = pyatDropSnapshot(json, oid);
+      observeDropCart(p.cart);
       parsed = p;
       lastCart = p.cart;
       lastTotal = p.total;
@@ -1386,7 +1465,7 @@ var KZ_CARTAPI = (function () {
       }
     }
 
-    var plan = ops(lastCart, opsLines, ownAt(input, lastCart), input.want, input.drop);
+    var plan = ops(lastCart, opsLines, dropOwned, input.want, input.drop);
     // Свериться с сетью можно только по ответу записи: писать нечего — читаем, как раньше. Одни давние отказы
     // пишем по памяти без чтения: их новый 400 («Нельзя добавить товар») память не опровергает, а чтение перед ним —
     // секунда-две правки (эмулятор, 15.11.2026: тронутый батон, которого Пятёрочка не берёт, — 6,3 и 7,2 с вместо
@@ -1404,9 +1483,26 @@ var KZ_CARTAPI = (function () {
       }
       var op = plan.set[si];
       var sku = op.sku;
-      var from = op.from;
+      // Предыдущая запись уже могла показать новое количество этой позиции.
+      // Не ставим старую цель поверх товара, который покупатель успел добавить.
+      var from = Math.max(0, Number(lastCart[sku]) || 0);
       var to = op.to;
       var calls = [];
+      if (from !== op.from && !snapshotTrusted) {
+        forget();
+        return makeFail('confirm', 0, 'Пятёрочка не подтвердила состав корзины перед изменением', lastCart);
+      }
+      var currentItem = parsed.items && parsed.items[sku];
+      if (currentItem && currentItem.weighted) {
+        linesRes[sku] = { retry: true };
+        continue;
+      }
+      if (from >= to) {
+        linesRes[sku] = { ok: !(currentItem && currentItem.gone), how: 'kept', put: 0, q: from,
+          price: currentItem ? currentItem.price : 0, gone: !!(currentItem && currentItem.gone),
+          retry: false, why: currentItem && currentItem.gone ? 'нет в наличии у сети' : '', calls: [] };
+        continue;
+      }
       // Этой же записи сеть отказала мгновение назад, до перечитывания: второй раз не спрашиваем.
       if (carry.sku === sku && carry.from === from && carry.lines[sku]) {
         linesRes[sku] = carry.lines[sku];
@@ -1509,8 +1605,13 @@ var KZ_CARTAPI = (function () {
       }
       var dOp = plan.drops[di];
       var dSku = dOp.sku;
-      var dFrom = dOp.from;
-      var dTo = dOp.to;
+      // Между записями состав может измениться. Снимаем только то, что ещё
+      // принадлежит приложению по каждому полному ответу в этой попытке.
+      var dFrom = Math.max(0, Number(lastCart[dSku]) || 0);
+      var dWant = Math.max(0, Number((input.want || {})[dSku]) || 0);
+      var dMine = Math.max(0, Number(dropOwned[dSku]) || 0);
+      var dTo = Math.max(dWant, dFrom - dMine);
+      if (!fresh || dMine <= 0 || dTo >= dFrom) continue;
       if (parsed.items && parsed.items[dSku] && parsed.items[dSku].weighted) continue;
       await pace(pauseMs, burst);
 
@@ -1617,6 +1718,10 @@ var KZ_CARTAPI = (function () {
       total: lastTotal,
       meta: (parsed && parsed.meta) || {}
     };
+    // Верхняя граница только для прежнего своего. Новые подтверждённые
+    // добавления учитываются отдельно через lines[sku].put.
+    if (snapshotTrusted && draftKey) outRes.ledgerDraft = draftKey;
+    if (needsLedgerProof) outRes.ownedRetained = dropOwned;
     if (staleRun) outRes.stale = true;
     return outRes;
   }

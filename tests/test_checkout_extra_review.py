@@ -208,7 +208,7 @@ def test_finishing_a_run_keeps_a_newer_message(page):
     }""")
     page.get_by_text("Собираем корзину. Когда магазин ответит, её можно будет открыть.").wait_for(state="visible")
     page.get_by_role("button", name="Скопировать список").click()
-    copied = page.get_by_text("Список скопирован. Добавьте товары на сайте магазина.")
+    copied = page.get_by_text("Список скопирован. Добавьте в магазине только недостающие товары.")
     copied.wait_for(state="visible")
     page.evaluate("window.going = []")
     page.wait_for_function("""() => [...document.querySelectorAll('button')]

@@ -195,6 +195,41 @@ def test_parse_pyaterochka():
 
 
 @pytest.mark.skipif(NODE is None, reason="node не установлен")
+def test_pyat_shows_only_a_named_service_fee_that_matches_the_cart():
+    cases = _run_node_script("""
+const base = {
+  items: [{product_plu:'2001', quantity:2, total:'339.98', uom:'шт'}],
+  items_count:1, total_sum:'399.98', total_discount:'60.00', final_sum:'398.98',
+  delivery_cost:'0.00',
+};
+const fee = (value, label='Сервисный сбор') => ({
+  type_: label, amount:{cart:value, checkout:value}
+});
+const run = (rows, overrides={}) => api.parse.pyaterochka({basket:{
+  ...base, full_summary:{subtotal:[fee(399.98,'Сумма заказа'), ...rows]}, ...overrides
+}});
+console.log(JSON.stringify({
+  named: run([fee(59)]), delivery: run([fee('10.00')], {delivery_cost:'49.00'}),
+  free: run([fee(0)], {delivery_cost:59}),
+  absent: run([]), unknown: run([fee(59, 'Доплата')]), duplicate: run([fee(59), fee(59)]),
+  mismatch: run([fee(99)]), invalid: run([fee('59 ₽')]),
+  inconsistent: run([{type_:'Сервисный сбор',amount:{cart:59,checkout:99}}]),
+  missingDelivery: run([fee(59)], {delivery_cost:null}),
+  noItems: run([fee(59)], {items_count:0,items:[]})
+}));
+""")
+    assert cases["named"]["meta"]["service"] == 59
+    assert cases["named"]["total"]["amount"] == 398.98
+    assert cases["named"]["total"]["goods"] == 339.98
+    assert cases["delivery"]["meta"]["service"] == 10
+    assert cases["delivery"]["total"]["delivery"] == 49
+    assert cases["free"]["meta"]["service"] == 0
+    for key in ("absent", "unknown", "duplicate", "mismatch", "invalid",
+                "inconsistent", "missingDelivery", "noItems"):
+        assert "service" not in cases[key]["meta"], key
+
+
+@pytest.mark.skipif(NODE is None, reason="node не установлен")
 def test_pyat_delivery_is_present_only_when_the_shop_supplies_a_valid_cost():
     out = _run_node_script("""
 const cases = [
@@ -695,6 +730,266 @@ function edit(q, more) {
 
 
 @pytest.mark.skipif(NODE is None, reason="node не установлен")
+@pytest.mark.parametrize("previous", [None, "", "other", 0, False, ["live"]])
+def test_pyat_does_not_claim_another_draft_even_with_matching_skus_and_counts(previous):
+    out = _run_node_script(PYAT_SHOP + """
+api.run({chain: 'pyaterochka', lines: [{sku:'333',target:1}], mine: {'123':2, '456':1},
+         seen: {'123':2, '456':1}, ledgerDraft: PREVIOUS, want: {'333':1}, drop:true,
+         touch:false, burst:10, pause_ms:300})
+  .then(r => console.log(JSON.stringify({ok:r.ok, calls:calls(), before:r.before, cart:r.cart,
+     dropped:r.dropped, draft:r.ledgerDraft, added:r.lines['333'].put})));
+""".replace("PREVIOUS", json.dumps(previous)))
+    assert out["ok"] and out["draft"] == "live"
+    assert out["before"] == {"123": 2, "456": 1}
+    assert out["calls"] == ["GET v10/orders/live/", "POST v8/orders/live/item/"]
+    assert out["cart"] == {"123": 2, "456": 1, "333": 1}
+    assert out["dropped"] == 0 and out["added"] == 1
+
+
+@pytest.mark.skipif(NODE is None, reason="node не установлен")
+def test_pyat_only_drops_from_the_same_verified_draft():
+    out = _run_node_script(PYAT_SHOP + """
+(async function () {
+  const first = await api.run(edit(3, {touch:false}));
+  const second = await api.run(edit(2, {touch:false, ledgerDraft:first.ledgerDraft,
+      mine:{123:1}, seen:{123:3}, want:{123:2,456:1}, drop:true}));
+  console.log(JSON.stringify({draft:first.ledgerDraft, kept:second.cart, dropped:second.dropped}));
+})();
+""")
+    assert out == {"draft": "live", "kept": {"123": 2, "456": 1}, "dropped": 1}
+
+
+@pytest.mark.skipif(NODE is None, reason="node не установлен")
+@pytest.mark.parametrize("scenario", ["added", "after_drop", "disappeared"])
+def test_pyat_drops_follow_every_confirmed_cart_snapshot(scenario):
+    out = _run_node_script(PYAT_SHOP + """
+const scenario = SCENARIO;
+Object.keys(cart).forEach(k => delete cart[k]);
+cart['111'] = 1;
+if (scenario !== 'added') cart['222'] = 1;
+const writes = [];
+fakeXhr((url, body, method) => {
+  const sku = (url.split('/item/')[1] || '').replace('/', '');
+  if (method === 'GET') return order();
+  if (method === 'POST') {
+    const plu = String(JSON.parse(body).plu);
+    writes.push(['POST', plu]); cart[plu] = 1;
+    if (scenario === 'added') cart['111'] = 2;
+    if (scenario === 'disappeared') delete cart['222'];
+  } else if (method === 'DELETE') {
+    writes.push(['DELETE', sku]); delete cart[sku];
+    if (sku === '111' && scenario === 'after_drop') cart['222'] = 2;
+    if (sku === '111' && scenario === 'disappeared') cart['222'] = 1;
+  } else if (method === 'PUT') {
+    const qty = JSON.parse(body).qty;
+    writes.push(['PUT', sku, qty]); cart[sku] = qty;
+  }
+  return order();
+});
+const mine = scenario === 'added' ? {'111': 1} : {'111': 1, '222': 1};
+const lines = scenario === 'after_drop' ? [] : [{sku: '333', target: 1}];
+api.run({chain: 'pyaterochka', lines, mine, seen: {...mine},
+         want: {'333': 1}, ledgerDraft:'live', drop: true, pause_ms: 300, burst: 10, touch: false})
+  .then(r => console.log(JSON.stringify({ok: r.ok, stage: r.stage, cart, writes, dropped: r.dropped})));
+""".replace("SCENARIO", json.dumps(scenario)))
+    assert out["ok"] is True
+    if scenario == "added":
+        assert out["writes"] == [["POST", "333"], ["PUT", "111", 1]]
+        assert out["cart"] == {"111": 1, "333": 1} and out["dropped"] == 1
+    elif scenario == "after_drop":
+        assert out["writes"] == [["DELETE", "111"], ["PUT", "222", 1]]
+        assert out["cart"] == {"222": 1} and out["dropped"] == 2
+    else:
+        assert out["writes"] == [["POST", "333"], ["DELETE", "111"]]
+        assert out["cart"] == {"222": 1, "333": 1} and out["dropped"] == 1
+
+
+@pytest.mark.skipif(NODE is None, reason="node не установлен")
+def test_pyat_drop_reads_the_shop_before_trusting_a_memo():
+    out = _run_node_script(PYAT_SHOP + """
+(async () => {
+  cart['111'] = 1;
+  await api.run({chain:'pyaterochka', lines:[], mine:{}, want:{}, drop:false, touch:false, burst:10});
+  cart['111'] = 2;  // покупатель добавил ещё одну упаковку после снимка
+  const start = sent.length;
+  const r = await api.run({chain:'pyaterochka', lines:[], mine:{'111':1}, seen:{'111':1}, want:{},
+                           ledgerDraft:'live', drop:true, touch:true, burst:10, pause_ms:300});
+  console.log(JSON.stringify({ok:r.ok, cart:r.cart, calls:calls(start),
+                              body:sent[start + 1] && sent[start + 1].b}));
+})();
+""")
+    assert out["ok"] is True and out["cart"]["111"] == 1
+    assert out["calls"] == ["GET v10/orders/live/", "PUT v8/orders/live/item/111/"]
+    assert json.loads(out["body"]) == {"qty": 1}
+
+
+@pytest.mark.skipif(NODE is None, reason="node не установлен")
+@pytest.mark.parametrize("bad", ["count", "quantity", "id", "duplicate"])
+def test_pyat_never_drops_from_an_incomplete_cart_snapshot(bad):
+    out = _run_node_script(PYAT_SHOP + """
+const bad = BAD;
+cart['111'] = 1;
+fakeXhr((url, body, method) => {
+  if (method !== 'GET') throw Error('Запись при непроверенном составе');
+  const response = order();
+  if (bad === 'count') response.basket.items_count++;
+  if (bad === 'quantity') delete response.basket.items.find(i => i.product_plu === 111).quantity;
+  if (bad === 'id') delete response.id;
+  if (bad === 'duplicate') response.basket.items.push(response.basket.items[0]);
+  return response;
+});
+api.run({chain:'pyaterochka', lines:[], mine:{'111':1}, seen:{'111':1}, want:{},
+         ledgerDraft:'live', drop:true, touch:false, burst:10, pause_ms:300})
+  .then(r => console.log(JSON.stringify({ok:r.ok, stage:r.stage, calls:calls()})));
+""".replace("BAD", json.dumps(bad)))
+    assert out["ok"] is False and out["stage"] == "confirm"
+    assert all(call.startswith("GET ") for call in out["calls"])
+
+
+@pytest.mark.skipif(NODE is None, reason="node не установлен")
+@pytest.mark.parametrize("recover", [True, False])
+def test_pyat_rechecks_a_partial_write_response_before_dropping(recover):
+    out = _run_node_script(PYAT_SHOP + """
+const recover = RECOVER;
+Object.keys(cart).forEach(k => delete cart[k]);
+cart['111'] = 1;
+let reads = 0;
+const writes = [];
+fakeXhr((url, body, method) => {
+  const sku = (url.split('/item/')[1] || '').replace('/', '');
+  if (method === 'GET') {
+    const response = order();
+    if (++reads > 1 && !recover) response.basket.items_count++;
+    return response;
+  }
+  if (method === 'POST') {
+    writes.push(['POST', '333']); cart['333'] = 1; cart['111'] = 2;
+    const response = order(); response.basket.items_count++;
+    return response;
+  }
+  if (method === 'PUT') {
+    const qty = JSON.parse(body).qty;
+    writes.push(['PUT', sku, qty]); cart[sku] = qty;
+  } else if (method === 'DELETE') {
+    writes.push(['DELETE', sku]); delete cart[sku];
+  }
+  return order();
+});
+api.run({chain:'pyaterochka', lines:[{sku:'333',target:1}], mine:{'111':1}, seen:{'111':1},
+         want:{'333':1}, ledgerDraft:'live', drop:true, touch:false, burst:10, pause_ms:300})
+  .then(r => console.log(JSON.stringify({ok:r.ok, stage:r.stage, cart, writes, reads})));
+""".replace("RECOVER", json.dumps(recover)))
+    assert out["reads"] == 2
+    if recover:
+        assert out["ok"] is True and out["cart"]["111"] == 1
+        assert out["writes"] == [["POST", "333"], ["PUT", "111", 1]]
+    else:
+        assert out["ok"] is False and out["stage"] == "confirm"
+        assert out["cart"]["111"] == 2 and out["writes"] == [["POST", "333"]]
+
+
+@pytest.mark.skipif(NODE is None, reason="node не установлен")
+def test_pyat_does_not_drop_after_login_revision_changes_during_add():
+    out = _run_node_script(PYAT_SHOP + """
+Object.keys(cart).forEach(k => delete cart[k]); cart['111'] = 1;
+const writes = [];
+fakeXhr((url, body, method) => {
+  if (method === 'GET') return order();
+  writes.push(method);
+  if (method === 'POST') {
+    cart['333'] = 1; localStorage['kz.5ka.loginRev'] = '1';
+  }
+  return order();
+});
+api.run({chain:'pyaterochka', lines:[{sku:'333',target:1}], mine:{'111':1}, seen:{'111':1},
+         want:{'333':1}, ledgerDraft:'live', drop:true, touch:false, burst:10, pause_ms:300})
+  .then(r => console.log(JSON.stringify({ok:r.ok, stage:r.stage, cart, writes})));
+""")
+    assert out["ok"] is False and out["stage"] == "verify"
+    assert out["cart"]["111"] == 1 and out["writes"] == ["POST"]
+
+
+@pytest.mark.skipif(NODE is None, reason="node не установлен")
+def test_pyat_does_not_reduce_a_later_planned_addition():
+    out = _run_node_script(PYAT_SHOP + """
+Object.keys(cart).forEach(k => delete cart[k]); cart['444'] = 1;
+const writes = [];
+fakeXhr((url, body, method) => {
+  if (method === 'GET') return order();
+  const sku = (url.split('/item/')[1] || '').replace('/', '');
+  if (method === 'POST') {
+    writes.push(['POST', String(JSON.parse(body).plu)]);
+    cart['333'] = 1; cart['444'] = 3;
+  } else if (method === 'PUT') {
+    writes.push(['PUT', sku]); cart[sku] = JSON.parse(body).qty;
+  }
+  return order();
+});
+api.run({chain:'pyaterochka', lines:[{sku:'333',target:1},{sku:'444',target:2}], mine:{},
+         want:{'333':1,'444':2}, drop:false, touch:false, burst:10, pause_ms:300})
+  .then(r => console.log(JSON.stringify({ok:r.ok, cart, writes, line:r.lines['444']})));
+""")
+    assert out["ok"] is True and out["cart"]["444"] == 3
+    assert out["writes"] == [["POST", "333"]]
+    assert out["line"]["how"] == "kept" and out["line"]["put"] == 0
+
+
+@pytest.mark.skipif(NODE is None, reason="node не установлен")
+def test_pyat_will_not_replan_an_addition_from_an_incomplete_response():
+    out = _run_node_script(PYAT_SHOP + """
+Object.keys(cart).forEach(k => delete cart[k]); cart['444'] = 1;
+const writes = [];
+fakeXhr((url, body, method) => {
+  if (method === 'GET') return order();
+  writes.push(method);
+  if (method === 'POST') {
+    cart['333'] = 1;
+    const response = order();
+    delete response.basket.items.find(i => i.product_plu === 444).quantity;
+    return response;
+  }
+  return order();
+});
+api.run({chain:'pyaterochka', lines:[{sku:'333',target:1},{sku:'444',target:2}], mine:{},
+         want:{'333':1,'444':2}, drop:false, touch:false, burst:10, pause_ms:300})
+  .then(r => console.log(JSON.stringify({ok:r.ok, stage:r.stage, cart, writes})));
+""")
+    assert out["ok"] is False and out["stage"] == "confirm"
+    assert out["cart"]["444"] == 1 and out["writes"] == ["POST"]
+
+
+@pytest.mark.skipif(NODE is None, reason="node не установлен")
+@pytest.mark.parametrize("disappeared", [True, False])
+@pytest.mark.parametrize("drop", [True, False])
+def test_pyat_reports_retained_ownership_separately_from_new_additions(disappeared, drop):
+    out = _run_node_script(PYAT_SHOP + """
+const disappeared = DISAPPEARED;
+Object.keys(cart).forEach(k => delete cart[k]); cart['111'] = 1;
+const writes = [];
+fakeXhr((url, body, method) => {
+  if (method === 'GET') return order();
+  const sku = (url.split('/item/')[1] || '').replace('/', '');
+  if (method === 'POST') {
+    const plu = String(JSON.parse(body).plu); cart[plu] = 1; writes.push(['POST', plu]);
+    if (disappeared && plu === '333') delete cart['111'];
+    if (disappeared && plu === '444') cart['111'] = 1;
+  } else if (method === 'PUT') {
+    cart[sku] = JSON.parse(body).qty; writes.push(['PUT', sku, cart[sku]]);
+  }
+  return order();
+});
+api.run({chain:'pyaterochka', lines:[{sku:'333',target:1},{sku:'444',target:1},{sku:'111',target:2}],
+         mine:{'111':1}, seen:{'111':1}, want:{'111':2,'333':1,'444':1},
+         ledgerDraft:'live', drop:DROP, touch:false, burst:10, pause_ms:300})
+  .then(r => console.log(JSON.stringify({ok:r.ok, before:r.before, cart:r.cart,
+      retained:r.ownedRetained, added:r.lines['111'].put, writes})));
+""".replace("DISAPPEARED", json.dumps(disappeared)).replace("DROP", json.dumps(drop)))
+    assert out["ok"] is True and out["before"]["111"] == 1 and out["cart"]["111"] == 2
+    assert out["retained"]["111"] == (0 if disappeared else 1)
+    assert out["added"] == 1
+
+
+@pytest.mark.skipif(NODE is None, reason="node не установлен")
 @pytest.mark.parametrize("reply,expected", [
     ("{user:{token:'new'}}", "in"), ("{}", "out"), ("{user:null}", "out"), ("{user:{}}", "out"),
     ("{user:{token:'guest',isAnonymous:true}}", "out"), ("401", "out"),
@@ -1036,20 +1331,21 @@ def test_pyaterochka_stops_writing_once_the_answer_says_the_order_is_placed():
 
 @pytest.mark.skipif(NODE is None, reason="node не установлен")
 def test_pyaterochka_rereads_after_a_write_that_answers_without_the_cart():
-    """Каждая запись по памяти обязана вернуть корзину: снятие ответило без неё — читаем, а не докладываем
-    по памяти. Положенное и снятое до перечитывания остаются в отчёте."""
+    """Перед снятием своё сверяем с сетью; неполный ответ удаления перечитываем.
+    Положенное и снятое остаётся в отчёте."""
     out = _run_node_script(PYAT_SHOP + """
 (async function () {
   cart[777] = 1;
   await api.run(edit(2, {touch: false}));
   shop.bareDelete = true;
   const n = seen.length;
-  const r = await api.run(edit(3, {mine: {777: 1}, seen: {777: 1}, want: {123: 3, 456: 1}, drop: true}));
+  const r = await api.run(edit(3, {ledgerDraft: 'live', mine: {777: 1}, seen: {777: 1}, want: {123: 3, 456: 1}, drop: true}));
   console.log(JSON.stringify({calls: calls(n), cart: r.cart, dropped: r.dropped,
                               line: [r.lines['123'].how, r.lines['123'].put, r.lines['123'].q]}));
 })();
 """)
-    assert out["calls"] == ["PUT v8/orders/live/item/123/", "DELETE v8/orders/live/item/777/", "GET v10/orders/live/"]
+    assert out["calls"] == ["GET v10/orders/live/", "PUT v8/orders/live/item/123/",
+                            "DELETE v8/orders/live/item/777/", "GET v10/orders/live/"]
     assert out["cart"] == {"123": 3, "456": 1} and out["dropped"] == 1
     assert out["line"] == ["request", 1, 3]
 

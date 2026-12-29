@@ -386,6 +386,15 @@ h1, h2, h3, p {
   border-color: #FDE68A;
 }
 
+.spa-recovery-notice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.spa-recovery-notice > span { flex: 1; min-width: 0; }
+.spa-recovery-notice > button { flex-shrink: 0; }
+
 .note.spa-order-minimum {
   margin: 0 14px 6px;
   padding: 6px 10px;

@@ -1926,7 +1926,11 @@ def test_a_run_overtaken_by_the_next_edit_is_told_so_and_its_reckoned_cart_is_no
     result = method_body(clean, "private void handleCartApiResult(")
     assert 'final boolean reckoned = res.optBoolean("stale", false);' in result
     verified = method_body(result, "if (resCart != null && !reckoned)")
-    assert "ownedAfter(" in verified and "r.seen.put(s, after)" in verified
+    assert "afterCartSnapshots(" in verified and "r.seen.put(s, after)" in verified
+    assert "ownedAfter(" in method_body(clean, "private static int afterCartSnapshots(")
+    retained = method_body(result, "if (reckoned && retained != null)")
+    assert "cap < old" in retained and "r.seen.put(" not in retained
+    assert "resCart.optInt" not in retained, "расчёт не возвращает исчезнувшее из реальной корзины"
     assert "saveLedger(r)" in verified, "пересчитывать владение можно только по ответу сети"
     # Расчёт без итога в отчёт не идёт: сборка начинается заново раньше, чем дойдёт до finishRun.
     again = re.search(r"if \(reckoned && r\.slot != null\) \{(.+?)supersede\(r\);\s+return;", result, re.S)
