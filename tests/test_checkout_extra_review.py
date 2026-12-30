@@ -22,12 +22,13 @@ import { CheckoutDialog } from './client/components/CheckoutDialog';
 
 window.calls = [];
 window.going = [];
+window.soon = [];
 window.warningCodes = [];
 window.warningSelections = [];
 window.completedCodes = [];
 window.Korzina = {
   loginForCheckout: () => true,
-  busy: () => JSON.stringify({going: window.going, soon: []}),
+  busy: () => JSON.stringify({going: window.going, soon: window.soon}),
   orderResults: () => JSON.stringify(window.completedCodes),
   orderWarnings: (selection) => { window.warningSelections.push(JSON.parse(selection)); return JSON.stringify(window.warningCodes); },
   cartReviews: basket => JSON.stringify(basket === 1 ? window.visited : []),
@@ -44,7 +45,8 @@ window.mountCheckout = (mode) => {
       mode === 'split-warning' || mode === 'split-legacy' ? 'partial-stamp' : stamp,
     basket_id: mode === 'other-basket' ? 2 : 1,
     status: 'ready', available_count: 1, total_count: 1, missing_names: [],
-    items_confirmed: mode === 'changed', totals_usable: false, has_extra_items: mode !== 'link' && mode !== 'changed',
+    items_confirmed: mode === 'changed' || mode === 'ready', totals_usable: false,
+    has_extra_items: !['link', 'changed', 'ready'].includes(mode),
     expires_at_ms: Date.now() + (mode === 'expired' ? -1000 : 60000),
     cart_link: mode === 'link' ? 'https://lenta.com/basket/?share_id=test' : null};
   const line = {product_id: 1, product_name: 'Молоко', qty: 1, unit: 'pcs', price: 100};
@@ -155,6 +157,31 @@ def test_in_progress_attempt_does_not_offer_review_of_old_report(page):
     assert page.get_by_text("Собираем корзину…", exact=True).is_visible()
     assert page.get_by_role("button", name="Открыть магазин").is_disabled()
     assert not page.get_by_role("button", name="Проверить в магазине").count()
+
+
+def test_saving_a_selection_queues_work_even_with_a_ready_quote(page):
+    page.evaluate("""() => {
+      window.mountCheckout('ready');
+      const save = window.Korzina.ordered;
+      window.Korzina.ordered = selection => {
+        window.soon = ['pyaterochka'];
+        return save(selection);
+      };
+    }""")
+    button = page.get_by_role("button", name="Открыть корзину")
+    button.click()
+    assert [call["method"] for call in page.evaluate("window.calls")] == ["ordered"]
+    message = page.get_by_text("Собираем корзину. Когда магазин ответит, её можно будет открыть.", exact=True)
+    message.wait_for(state="visible")
+    assert button.is_disabled()
+    page.evaluate("() => { window.going = window.soon; window.soon = []; }")
+    page.get_by_text("Собираем корзину…", exact=True).wait_for(state="visible")
+    page.evaluate("() => { window.completedCodes = window.going; window.going = []; }")
+    message.wait_for(state="hidden")
+    button.click()
+    calls = page.evaluate("window.calls")
+    assert [call["method"] for call in calls] == ["ordered", "openStore"]
+    assert calls[1]["options"]["ready"] is True
 
 
 def test_split_warning_uses_current_native_selection_and_review_does_not_reorder(page):

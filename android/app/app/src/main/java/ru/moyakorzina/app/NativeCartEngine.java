@@ -276,6 +276,7 @@ final class NativeCartEngine {
         final long deadlineAt;
         int requests = 0;
         boolean skippedSuperseded;
+        boolean writeAttempted;
         long pacedMs = 0;
 
         RunCtx(String chain, String key, String userAgent, int pauseMs, int burst, long budgetMs) {
@@ -300,6 +301,8 @@ final class NativeCartEngine {
         if (left <= 0 || ctx.skippedSuperseded) {
             return new HttpRes(0, 0, "", null, true);
         }
+        // Даже при исключении разбора мы знаем, успела ли начаться запись.
+        if ("PUT".equals(method) || "DELETE".equals(method)) ctx.writeAttempted = true;
         ctx.requests++;
         long t0 = SystemClock.uptimeMillis();
         HttpURLConnection conn = null;
@@ -433,6 +436,7 @@ final class NativeCartEngine {
             out.put("requests", ctx.requests);
             out.put("paced_ms", ctx.pacedMs);
             out.put("native", true);
+            if (ctx.writeAttempted && "perekrestok".equals(ctx.chain)) out.put("writeAttempted", true);
             if (cart != null) out.put("cart", mapToJson(cart));
         } catch (Exception ignored) { }
         return out;
@@ -1099,6 +1103,7 @@ final class NativeCartEngine {
                 if (pr.status == 401) return makeFail(ctx, "auth", 401, "Перекрёсток: 401", lastCart);
                 if (pr.status == 0) return makeFail(ctx, "net", 0, "Перекрёсток: обрыв сети", lastCart);
                 if (pr.status == 403 || pr.status == 429) return makeFail(ctx, "wall", pr.status, "Перекрёсток: защита (" + pr.status + ")", lastCart);
+                if (pr.status >= 500) return makeFail(ctx, "write", pr.status, "Перекрёсток: запись не подтверждена", lastCart);
                 if (pr.status >= 400) {
                     String why = errText(pr);
                     linesRes.put(op.sku, lineObj(false, "request", 0, 0, 0, "нет в наличии".equals(why), false, why, calls));
@@ -1125,6 +1130,8 @@ final class NativeCartEngine {
                 calls.add(formatCall("PUT", amtUrl, ar));
                 if (ar.status == 401) return makeFail(ctx, "auth", 401, "Перекрёсток: 401", lastCart);
                 if (ar.status == 0) return makeFail(ctx, "net", 0, "Перекрёсток: обрыв сети", lastCart);
+                if (ar.status == 403 || ar.status == 429) return makeFail(ctx, "wall", ar.status, "Перекрёсток: защита (" + ar.status + ")", lastCart);
+                if (ar.status >= 500) return makeFail(ctx, "write", ar.status, "Перекрёсток: запись не подтверждена", lastCart);
                 if (ar.status < 400) {
                     if (!perekBasket(ar)) return unconfirmed(ctx, lastCart);
                     lastCart.clear(); prices.clear(); quantums.clear(); gone.clear();
@@ -1154,11 +1161,15 @@ final class NativeCartEngine {
             if (ctx.skippedSuperseded) return interruptedCart(ctx, lastCart, linesRes);
             if (changed.status == 401)
                 return makeFail(ctx, "auth", 401, "Перекрёсток: войдите в магазин заново", lastCart);
+            if (changed.status == 403 || changed.status == 429) return makeFail(ctx, "wall", changed.status, "Перекрёсток: защита (" + changed.status + ")", lastCart);
+            if (changed.status >= 500) return makeFail(ctx, "write", changed.status, "Перекрёсток: запись не подтверждена", lastCart);
             if (changed.status < 200 || changed.status >= 300) return unconfirmed(ctx, lastCart);
             // Успешный DELETE без тела не говорит о количестве. Один раз читаем корзину.
             if (!perekBasket(changed)) {
                 ctx.pacedMs += pace(ctx.chain, ctx.pauseMs, ctx.burst, ctx.deadlineAt);
                 changed = httpReq(ctx, "GET", baseUrl, hdrs.apply(false), null, true);
+                if (changed.status == 403 || changed.status == 429) return makeFail(ctx, "wall", changed.status, "Перекрёсток: защита (" + changed.status + ")", lastCart);
+                if (changed.status >= 500) return makeFail(ctx, "write", changed.status, "Перекрёсток: запись не подтверждена", lastCart);
                 if (!perekBasket(changed)) return unconfirmed(ctx, lastCart);
             }
             lastCart.clear(); prices.clear(); quantums.clear(); gone.clear();
@@ -1186,6 +1197,8 @@ final class NativeCartEngine {
 
     private static JSONObject parsePerek(JSONObject json, Map<String, Integer> cart, Map<String, Double> prices,
                                          Map<String, Integer> quantums, Set<String> gone, JSONObject meta) throws Exception {
+        // При новом ответе прежняя плата не подтверждена, пока её строка не найдена снова.
+        meta.remove("service");
         JSONObject c = json.optJSONObject("content");
         if (c == null) return null;
         JSONArray list = c.optJSONArray("items");
@@ -1214,6 +1227,19 @@ final class NativeCartEngine {
             if (freeRaw > 0) meta.put("free_delivery_from", freeRaw / 100.0);
             int count = inv.optInt("itemNumber", 0);
             if (count > 0) {
+                // Сумма уже входит в paymentAmount; разбивку берём только из одной подписанной строки.
+                JSONArray details = inv.optJSONArray("details");
+                int packingRows = 0;
+                double packingKopecks = 0;
+                if (details != null) for (int i = 0; i < details.length(); i++) {
+                    JSONObject line = details.optJSONObject(i);
+                    if (line == null || !"Сборка и упаковка".equalsIgnoreCase(line.optString("title", "").trim())) continue;
+                    packingRows++;
+                    Object value = line.opt("value");
+                    packingKopecks = value instanceof Number ? ((Number) value).doubleValue() : 0;
+                }
+                if (packingRows == 1 && Double.isFinite(packingKopecks) && packingKopecks > 0)
+                    meta.put("service", packingKopecks / 100.0);
                 JSONObject tot = new JSONObject();
                 tot.put("amount", inv.optDouble("paymentAmount", 0) / 100.0);
                 tot.put("goods", inv.optDouble("cost", 0) / 100.0);

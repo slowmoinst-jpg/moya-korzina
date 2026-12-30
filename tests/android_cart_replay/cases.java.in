@@ -175,6 +175,150 @@
         }
     }
 
+    private static void checkPerekPackingFee() {
+        count++;
+        try {
+            int[] quantities = {3, 2, 2, 2, 1, 1};
+            int[] costs = {30000, 20000, 24995, 23400, 0, 0};
+            JSONArray items = new JSONArray();
+            for (int i = 0; i < quantities.length; i++) {
+                JSONObject master = new JSONObject().put("plu", "90005" + i).put("quantum", 1000);
+                items.put(new JSONObject().put("amount", quantities[i] * 1000).put("cost", costs[i])
+                        .put("state", i < 4 ? "ok" : "unavailable")
+                        .put("product", new JSONObject().put("masterData", master)));
+            }
+            JSONObject fee = new JSONObject().put("title", "Сборка и упаковка").put("value", 5900);
+            JSONObject inv = new JSONObject().put("itemNumber", 4).put("grossCost", 101595)
+                    .put("cost", 98395).put("discountValue", 3200).put("deliveryCost", 0)
+                    .put("summaryCost", 104295).put("paymentAmount", 104295).put("roundingCost", 0)
+                    .put("details", new JSONArray().put(fee));
+            JSONObject doc = new JSONObject().put("content", new JSONObject().put("items", items).put("invoice", inv));
+            Map<String, Integer> cart = new HashMap<>(), quantums = new HashMap<>();
+            Map<String, Double> prices = new HashMap<>();
+            Set<String> gone = new HashSet<>();
+            JSONObject meta = new JSONObject();
+            JSONObject total = parsePerek(doc, cart, prices, quantums, gone, meta);
+            int activeUnits = 0;
+            for (Map.Entry<String, Integer> line : cart.entrySet())
+                if (!gone.contains(line.getKey())) activeUnits += line.getValue();
+            boolean pass = total != null && total.optDouble("amount") == 1042.95
+                    && total.optDouble("goods") == 983.95 && total.optDouble("base") == 1015.95
+                    && total.optDouble("discount") == 32 && total.optDouble("delivery") == 0
+                    && total.optInt("count") == 4 && activeUnits == 9 && gone.size() == 2
+                    && meta.optDouble("service", -1) == 59;
+            JSONArray[] noFee = {
+                new JSONArray(),
+                new JSONArray().put(new JSONObject().put("title", "Сборка").put("value", 5900)),
+                new JSONArray().put(new JSONObject().put("title", "Сборка и упаковка").put("value", 0)),
+                new JSONArray().put(new JSONObject().put("title", "Сборка и упаковка").put("value", -5900)),
+                new JSONArray().put(new JSONObject().put("title", "Сборка и упаковка").put("value", "5900")),
+                new JSONArray().put(new JSONObject().put("title", "Сборка и упаковка").put("value", true)),
+                new JSONArray().put(fee).put(fee)
+            };
+            for (JSONArray details : noFee) {
+                meta.put("service", 59);
+                inv.put("details", details);
+                parsePerek(doc, cart, prices, quantums, gone, meta);
+                pass &= !meta.has("service");
+            }
+            inv.put("details", new JSONArray().put(new JSONObject().put("title", "  СБОРКА И УПАКОВКА  ").put("value", 1900)));
+            parsePerek(doc, cart, prices, quantums, gone, meta);
+            pass &= meta.optDouble("service", -1) == 19;
+            System.out.println("CHECK perekrestok packing fee pass=" + pass);
+            if (!pass) failed++;
+        } catch (Throwable ex) {
+            failed++;
+            System.out.println("FAILED perekrestok packing fee " + ex);
+        }
+    }
+
+    private static void checkPerekWriteFailure(String kind, int status) {
+        count++;
+        try {
+            boolean duringWrite = kind.startsWith("race_");
+            if (duringWrite) kind = kind.substring("race_".length());
+            PerekrestokFixture fixture = new PerekrestokFixture();
+            fake = fixture;
+            fixture.cancelOnFault = duringWrite;
+            boolean add = "plus".equals(kind) || "amount".equals(kind) || "afterPlus".equals(kind);
+            int start = "amount".equals(kind) ? 1 : "decrease".equals(kind) ? 3
+                    : ("delete".equals(kind) || "readback".equals(kind)) ? 2 : 0;
+            fixture.live = start;
+            fixture.faultOperation = "afterPlus".equals(kind) || "decrease".equals(kind) ? "amount" : kind;
+            fixture.faultStatus = status;
+            // A later drop must not be sent after an ambiguous addition.
+            fixture.twoItems = add && status != 400;
+            JSONObject input = new JSONObject().put("chain", "perekrestok").put("key", "safety-" + kind + status)
+                    .put("pause_ms", 300).put("burst", 10).put("drop", true);
+            fixture.prepare(input);
+            JSONArray lines = new JSONArray();
+            JSONObject mine = new JSONObject(), seen = new JSONObject(), want = new JSONObject();
+            if (add) {
+                int target = "plus".equals(kind) ? 1 : 2;
+                lines.put(new JSONObject().put("sku", fixture.sku).put("target", target));
+                want.put(fixture.sku, target);
+            } else {
+                mine.put(fixture.sku, 2);
+                seen.put(fixture.sku, start);
+                if ("decrease".equals(kind)) want.put(fixture.sku, 1);
+            }
+            if (fixture.twoItems) {
+                mine.put("900055", 1);
+                seen.put("900055", 1);
+            }
+            input.put("lines", lines).put("mine", mine).put("seen", seen).put("want", want);
+            NativeCartEngine engine = new NativeCartEngine();
+            JSONObject response;
+            try {
+                response = engine.runSync(input, "Android QA offline");
+            } finally {
+                engine.shutdown();
+            }
+            int writes = "afterPlus".equals(kind) ? 2 : 1;
+            int after = "plus".equals(kind) ? 1 : ("amount".equals(kind) || "afterPlus".equals(kind)) ? 2
+                    : "decrease".equals(kind) ? 1 : 0;
+            if (status == 400 || status == 401) after = "afterPlus".equals(kind) ? 1 : start;
+            JSONObject before = response.optJSONObject("before");
+            boolean pass = fixture.live == after && fixture.writes == writes;
+            if (status != 200) pass &= before != null && before.optInt(fixture.sku, 0) == start;
+            if (duringWrite) pass &= response.optBoolean("superseded");
+            if (status == 200) {
+                pass &= !response.optBoolean("ok") && response.optBoolean("writeAttempted")
+                        && "verify".equals(response.optString("stage")) && before == null && !response.has("cart");
+                // The user put the same product back. With cleared ownership no second DELETE is valid.
+                fixture.live = start;
+                input.remove("_cartBefore");
+                input.put("mine", new JSONObject()).put("seen", new JSONObject());
+                NativeCartEngine retry = new NativeCartEngine();
+                try {
+                    JSONObject checked = retry.runSync(input, "Android QA offline");
+                    pass &= checked.optBoolean("ok") && fixture.writes == writes && fixture.live == start
+                            && checked.getJSONObject("cart").optInt(fixture.sku) == start;
+                } finally {
+                    retry.shutdown();
+                }
+            } else if (status == 400 && add) {
+                JSONObject rows = response.optJSONObject("lines");
+                JSONObject row = rows == null ? null : rows.optJSONObject(fixture.sku);
+                pass &= response.optBoolean("ok") && row != null && !row.optBoolean("ok") && !row.optBoolean("retry");
+            } else if (status == 400) {
+                pass &= !response.optBoolean("ok") && "verify".equals(response.optString("stage"));
+            } else {
+                String stage = status == 401 ? "auth" : status == 403 || status == 429 ? "wall" : "write";
+                pass &= !response.optBoolean("ok") && stage.equals(response.optString("stage"))
+                        && response.optInt("status") == status && response.optBoolean("writeAttempted");
+            }
+            System.out.println("CHECK perekrestok " + kind + " " + status + " pass=" + pass);
+            if (!pass) {
+                System.out.println("DIAGNOSTIC " + response + " live=" + fixture.live + " writes=" + fixture.writes);
+                failed++;
+            }
+        } catch (Throwable ex) {
+            failed++;
+            System.out.println("FAILED perekrestok " + kind + " " + status + " " + ex);
+        }
+    }
+
     public static void main(String[] args) {
         if (args.length == 0) args = new String[]{"magnit", "metro", "perekrestok", "samokat"};
         for (String code : args) {
@@ -207,6 +351,14 @@
                 check(code, "home",         0, 4, 0, -1, 4);
                 check(code, "nearby",       0, 4, 0, -1, 0);
             } else if ("perekrestok".equals(code)) {
+                checkPerekPackingFee();
+                for (String kind : new String[]{"plus", "amount", "afterPlus", "delete", "decrease", "readback"}) {
+                    for (int status : new int[]{403, 429, 500, 503}) checkPerekWriteFailure(kind, status);
+                    if (!"readback".equals(kind)) checkPerekWriteFailure(kind, 400);
+                }
+                for (int status : new int[]{403, 429, 500, 503}) checkPerekWriteFailure("race_plus", status);
+                checkPerekWriteFailure("race_afterPlus", 401);
+                checkPerekWriteFailure("delete", 200);
                 check(code, "cancel", 0, 1, 0, -1, 1);
                 check(code, "vanish", 0, 1, 0, -1, 0);
             }

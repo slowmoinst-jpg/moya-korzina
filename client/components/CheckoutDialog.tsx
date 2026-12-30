@@ -218,7 +218,8 @@ export function CheckoutDialog({ ws, variant, basket, listOnly, close, login, re
         const open = () => {
           rememberSelection(sent);
           if (!split && !link && !sent && !prepare()) return;
-          if (!link && !ready) {
+          // Сохранение выбора может запустить новую сборку даже при готовом отчёте.
+          if (!link) {
             const { going, soon } = KorzinaBridge.busy();
             if (going.includes(code) || soon.includes(code)) {
               waitingForStore.current = code;

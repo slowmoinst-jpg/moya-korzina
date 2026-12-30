@@ -277,6 +277,17 @@ var KZ_CARTAPI = (function () {
       };
     }
     var meta = {};
+    // Сумма уже входит в paymentAmount; разбивку берём только из одной подписанной строки.
+    if (total && Array.isArray(inv.details)) {
+      var packing = inv.details.filter(function (line) {
+        return line && typeof line.title === 'string'
+          && line.title.trim().toLowerCase() === 'сборка и упаковка';
+      });
+      var packingKopecks = packing.length === 1 ? packing[0].value : null;
+      if (typeof packingKopecks === 'number' && Number.isFinite(packingKopecks) && packingKopecks > 0) {
+        meta.service = packingKopecks / 100;
+      }
+    }
     var minRaw = c.minimalOrderAmount != null ? c.minimalOrderAmount : inv.minimalOrderAmount;
     if (typeof minRaw === 'number' && minRaw > 0) meta.min_order = minRaw / 100;
     var freeRaw = inv.freeDeliveryThreshold != null ? inv.freeDeliveryThreshold : c.freeDeliveryAmount;
@@ -618,6 +629,15 @@ var KZ_CARTAPI = (function () {
       quanta[k] = parsed.items[k].quantum;
     }
 
+    // Ошибка после отправки записи не доказывает, что магазин её не применил.
+    function perekWriteFailure(res) {
+      if (res.status === 403 || res.status === 429)
+        return makeFail('wall', res.status, 'Перекрёсток: защита (' + res.status + ')', lastCart);
+      if (res.status >= 500)
+        return makeFail('write', res.status, 'Перекрёсток: запись не подтверждена', lastCart);
+      return null;
+    }
+
     var linesRes = {};
     var opsLines = [];
     for (var i = 0; i < linesIn.length; i++) {
@@ -666,6 +686,8 @@ var KZ_CARTAPI = (function () {
         calls.push(formatCall('DELETE', dUrl, dRes));
         if (dRes.status === 401) return makeFail('auth', 401, 'Перекрёсток: 401', lastCart);
         if (dRes.status === 0) return makeFail('net', 0, 'Перекрёсток: обрыв сети', lastCart);
+        var uncertain = perekWriteFailure(dRes);
+        if (uncertain) return uncertain;
         if (dRes.status >= 400) {
           var w = errText(dRes);
           linesRes[sku] = { ok: false, how: 'request', put: 0, q: from, price: 0, gone: false, retry: false, why: 'сеть ответила ' + dRes.status + ': ' + w, calls: calls };
@@ -684,6 +706,8 @@ var KZ_CARTAPI = (function () {
         calls.push(formatCall('PUT', pUrl, pRes));
         if (pRes.status === 401) return makeFail('auth', 401, 'Перекрёсток: 401', lastCart);
         if (pRes.status === 0) return makeFail('net', 0, 'Перекрёсток: обрыв сети', lastCart);
+        var uncertain = perekWriteFailure(pRes);
+        if (uncertain) return uncertain;
         if (pRes.status >= 400) {
           var wp = errText(pRes);
           var outP = wp === 'нет в наличии';
@@ -703,6 +727,8 @@ var KZ_CARTAPI = (function () {
           calls.push(formatCall('PUT', aUrl, aRes));
           if (aRes.status === 401) return makeFail('auth', 401, 'Перекрёсток: 401', lastCart);
           if (aRes.status === 0) return makeFail('net', 0, 'Перекрёсток: обрыв сети', lastCart);
+          var uncertain = perekWriteFailure(aRes);
+          if (uncertain) return uncertain;
           if (aRes.status >= 400) {
             var wa = errText(aRes);
             linesRes[sku] = { ok: false, how: 'request', put: 1, q: 1, price: 0, gone: false, retry: false, why: 'сеть ответила ' + aRes.status + ': ' + wa, calls: calls };
@@ -735,6 +761,8 @@ var KZ_CARTAPI = (function () {
         calls.push(formatCall('PUT', uUrl, uRes));
         if (uRes.status === 401) return makeFail('auth', 401, 'Перекрёсток: 401', lastCart);
         if (uRes.status === 0) return makeFail('net', 0, 'Перекрёсток: обрыв сети', lastCart);
+        var uncertain = perekWriteFailure(uRes);
+        if (uncertain) return uncertain;
         if (uRes.status >= 400) {
           var wu = errText(uRes);
           linesRes[sku] = { ok: false, how: 'request', put: 0, q: from, price: 0, gone: false, retry: false, why: 'сеть ответила ' + uRes.status + ': ' + wu, calls: calls };
@@ -777,6 +805,8 @@ var KZ_CARTAPI = (function () {
         var rDel = await httpReq('DELETE', dropDelUrl, headers(false));
         if (rDel.status === 401) return makeFail('auth', 401, 'Перекрёсток: 401', lastCart);
         if (rDel.status === 0) return makeFail('net', 0, 'Перекрёсток: обрыв сети', lastCart);
+        var uncertain = perekWriteFailure(rDel);
+        if (uncertain) return uncertain;
         if (rDel.status < 400) {
           dropped += (dFrom - dTo);
           if (rDel.json) {
@@ -790,6 +820,8 @@ var KZ_CARTAPI = (function () {
         var rAmt = await httpReq('PUT', dropAmtUrl, headers(true), JSON.stringify({ amount: dTo * dQtm }));
         if (rAmt.status === 401) return makeFail('auth', 401, 'Перекрёсток: 401', lastCart);
         if (rAmt.status === 0) return makeFail('net', 0, 'Перекрёсток: обрыв сети', lastCart);
+        var uncertain = perekWriteFailure(rAmt);
+        if (uncertain) return uncertain;
         if (rAmt.status < 400) {
           dropped += (dFrom - dTo);
           if (rAmt.json) {

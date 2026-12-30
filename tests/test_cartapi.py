@@ -142,6 +142,84 @@ def test_parse_perekrestok():
 
 
 @pytest.mark.skipif(NODE is None, reason="node не установлен")
+def test_perekrestok_explicit_packing_fee_is_only_a_breakdown():
+    """Реальная форма invoice: сбор уже входит в paymentAmount, а не добавляется к нему."""
+    out = _run_node_script("""
+const invoice = {itemNumber:4, grossCost:101595, cost:98395, discountValue:3200,
+  deliveryCost:0, summaryCost:104295, paymentAmount:104295, roundingCost:0};
+const item = (sku, q, state, cost) => ({amount:q * 1000, cost, state,
+  product:{masterData:{plu:sku, quantum:1000}}});
+const items = [item('1', 3, 'ok', 30000), item('2', 2, 'ok', 20000), item('3', 2, 'ok', 24995),
+  item('4', 2, 'ok', 23400), item('5', 1, 'unavailable', 0), item('6', 1, 'unavailable', 0)];
+const fee = (value, title='Сборка и упаковка') => ({title, value});
+const parse = details => api.parse.perekrestok({content:{items, invoice:{...invoice, details}}});
+const named = parse([fee(101595, 'Товары'), fee(0, 'Доставка'), fee(5900)]);
+const cases = {
+  named, again:parse([]), different:parse([fee(5900, 'Сборка')]),
+  zero:parse([fee(0)]), negative:parse([fee(-5900)]), text:parse([fee('5900')]),
+  boolean:parse([fee(true)]), duplicate:parse([fee(5900), fee(5900)]),
+  normalized:parse([fee(5900, '  СБОРКА И УПАКОВКА  ')]),
+};
+console.log(JSON.stringify(cases));
+""")
+    total = out["named"]["total"]
+    assert (total["amount"], total["goods"], total["base"], total["discount"],
+            total["delivery"], total["count"]) == (1042.95, 983.95, 1015.95, 32, 0, 4)
+    assert out["named"]["meta"]["service"] == 59
+    assert out["normalized"]["meta"]["service"] == 59
+    assert sum(item["q"] for item in out["named"]["items"].values() if not item["gone"]) == 9
+    assert sum(item["price"] * item["q"] for item in out["named"]["items"].values()
+               if not item["gone"]) == pytest.approx(983.95)
+    assert sum(item["gone"] for item in out["named"]["items"].values()) == 2
+    for key in ("again", "different", "zero", "negative", "text", "boolean", "duplicate"):
+        assert "service" not in out[key]["meta"], key
+
+
+def test_perekrestok_fee_reaches_quote_without_changing_the_payable_amount(tmp_path, monkeypatch):
+    """Отчёт телефона хранит сбор отдельно, а частичный заказ не выдаёт за полную корзину."""
+    from app import cartrun, config, location, phonecart, repo, users
+    from app.catalog import store
+    from app.web import spa_api
+
+    monkeypatch.setattr(config, "ROOT", str(tmp_path))
+    monkeypatch.setattr(users, "USERS_DIR", str(tmp_path / "users"))
+    monkeypatch.setattr(location, "moved_at", lambda: None)
+    monkeypatch.setattr(phonecart, "_learn", lambda report: None)
+    monkeypatch.setattr(phonecart, "_bind", lambda report: 0)
+    monkeypatch.setattr(phonecart, "_stock", lambda report: None)
+    monkeypatch.setattr(phonecart, "_cart_prices", lambda report: 0)
+    monkeypatch.setattr(store, "mark_device", lambda *args: None)
+    users.open_workspace("79990000334")
+    try:
+        path = "/api/customer/1.4.1.0/basket"
+        items = [{"name": f"Товар {i}", "sku": str(1000 + i), "ok": i < 4,
+                  "why": "" if i < 4 else "нет в наличии у сети", "how": "kept"}
+                 for i in range(6)]
+        report = {
+            "store": "perekrestok", "stamp": "test", "items": items, "cart_count": 4,
+            "cart_page": path,
+            "page_totals": [
+                {"kind": "goods", "label": "Товары", "amount": 983.95, "base": 1015.95},
+                {"kind": "service", "label": "Сервисный сбор", "amount": 59},
+                {"kind": "delivery", "label": "Доставка", "amount": 0},
+                {"kind": "total", "label": "Итого", "amount": 1042.95},
+            ],
+            "api_totals": {path: {"amount": 1042.95, "goods": 983.95, "base": 1015.95,
+                                  "discount": 32, "delivery": 0, "service": 59, "count": 4}},
+        }
+        result = phonecart.accept_report(report)
+        row = cartrun.get("perekrestok")
+        assert (result["landed"], result["planned"]) == (4, 6)
+        assert len(row.missing) == 2 and all(item["gone"] for item in row.missing)
+        assert (row.total.sum, row.total.service, row.total.count) == (1042.95, 59, 4)
+        quote = spa_api._serialize_quotes([repo.get_store("perekrestok")], None)["perekrestok"]
+        assert (quote["store_total"], quote["service_fee"]) == (1042.95, 59)
+        assert (quote["available_count"], quote["total_count"], quote["totals_usable"]) == (4, 6, False)
+    finally:
+        users.deactivate()
+
+
+@pytest.mark.skipif(NODE is None, reason="node не установлен")
 def test_parse_pyaterochka():
     """Разбор ответа Пятёрочки: q, price, amount, goods, base и пустая корзина."""
     fixture = {
@@ -393,6 +471,27 @@ function fakeXhr(answer) {
   };
 }
 """
+
+
+@pytest.mark.skipif(NODE is None, reason="node не установлен")
+def test_perekrestok_replaces_fee_when_a_new_basket_response_has_no_fee():
+    out = _run_node_script(FAKE_XHR + """
+global.document = {cookie:'session=' + encodeURIComponent(JSON.stringify({accessToken:'test'}))};
+const basket = (q, details) => ({content:{
+  items:[{amount:q*1000, cost:q*10000, state:'ok',
+    product:{masterData:{plu:'123', quantum:1000}}}],
+  invoice:{itemNumber:1, grossCost:q*10000, cost:q*10000, discountValue:0,
+    deliveryCost:0, paymentAmount:q*10000, details}
+}});
+fakeXhr((url, body, method) => method === 'GET'
+  ? basket(1, [{title:'Сборка и упаковка', value:5900}]) : basket(2, []));
+api.run({chain:'perekrestok', lines:[{sku:'123', target:2}], mine:{}, want:{'123':2}})
+  .then(result => console.log(JSON.stringify({result, seen})));
+""")
+    assert out["result"]["ok"] is True
+    assert out["result"]["total"]["amount"] == 200
+    assert "service" not in out["result"]["meta"]
+    assert [entry.split()[0] for entry in out["seen"]] == ["GET", "PUT"]
 
 
 @pytest.mark.skipif(NODE is None, reason="node не установлен")

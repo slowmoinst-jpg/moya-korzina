@@ -492,21 +492,27 @@ def test_shop_login_error_can_be_viewed_and_clears_after_navigation(tmp_path):
 }}""")
 
 
-def test_pyat_visible_store_suspends_hidden_window_and_queued_work(tmp_path):
+def test_visible_store_suspends_only_its_own_window_and_queued_work(tmp_path):
     source = MAIN.read_text(encoding="utf-8")
     guard = method(source, "private boolean readyToVisit(")
     for signature, target in [("public boolean openStore(String code, String linesJson)", "openChain(idx,"),
                                ("private boolean startLogin(", "openLogin(idx,")]:
         bridge = method(source, signature)
         assert bridge.index('handler.post(') < bridge.index('readyToVisit(idx)') < bridge.index(target)
-    pause = method(source, "private void pausePyatWindow(")
+    pause = method(source, "private void pauseStoreWindow(")
     due = method(source, "private long warmDue(")
     opening = method(source, "private void openChain(int idx, String linesJson, String startUrl)")
-    assert opening.index('pausePyatWindow(') < opening.index('web.loadUrl(startUrl)')
+    assert opening.index('pauseStoreWindow(slots.get(CHAINS[idx][1]))') < opening.index('web.loadUrl(startUrl)')
     assert 'rest(returning)' in method(source, "private void exitChainMode(")
     warm = method(source, "private void warm(")
     assert warm.index('s.chain == currentChain') < warm.index('s.view.loadUrl(')
-    assert 's.chain == currentChain' in method(source, "private void startBackground(")
+    start = method(source, "private void startBackground(")
+    assert start.index("if (s.chain == currentChain)") < start.index("new CartRun(")
+    assert 's.last != r' in method(source, "private void tailLater(")
+    peek = method(source, "private void peekAt(")
+    assert peek.index('val -> {') < peek.index('page != checkoutPage || currentChain >= 0 || !pageOurs') \
+        < peek.index('s.view.evaluateJavascript(script')
+    assert 'currentChain != s.chain' in method(source, "private void rest(")
     run_java(tmp_path, f"""public class MainActivity {{
   static class View {{
     String url = "https://shop.invalid/";
@@ -515,18 +521,44 @@ def test_pyat_visible_store_suspends_hidden_window_and_queued_work(tmp_path):
   }}
   static class Handler {{
     int removed;
+    Runnable next;
+    void postDelayed(Runnable job, long ms) {{ next = job; }}
     void removeCallbacks(Runnable job) {{ removed++; }}
+  }}
+  static class CartRun {{
+    Slot slot;
+    View view;
+    long orderAt;
+    boolean waitingForSearch;
   }}
   static class Slot {{
     String code = "pyaterochka", pending = "old";
     int chain = 3;
     long peekStartedAt = 123;
+    boolean peekOwed = true;
     Runnable keepAlive = () -> {{}}, soon = () -> {{}};
     View view = new View();
     Object run;
+    CartRun last = new CartRun();
   }}
+  static class JSONObject {{
+    int optInt(String key,int fallback) {{ return 7; }}
+  }}
+  JSONObject lastCollect, order;
+  JSONObject getOrderCurrent() {{ return order; }}
+  boolean matchesOrder(JSONObject chosen,int basket,String stamp) {{
+    return chosen!=null && basket==7 && stamp.equals("old");
+  }}
+  static class SystemClock {{ static long uptimeMillis() {{ return 2000; }} }}
+  static final long TAIL_QUIET_MS = 500;
+  long touchedAt;
+  boolean away;
+  int searches;
+  void rest(Slot s) {{}}
+  void startTail(CartRun r) {{ searches++; }}
   static final long KEEP_ALIVE_MS = 600000;
-  static final String[][] CHAINS = {{{{"Пятёрочка", "pyaterochka"}}, {{"Дикси", "dixy"}}}};
+  static final String[][] CHAINS = {{{{"Пятёрочка", "pyaterochka"}}, {{"Дикси", "dixy"}},
+                                    {{"Перекрёсток", "perekrestok"}}, {{"Магнит", "magnit"}}, {{"METRO", "metro"}}}};
   java.util.Map<String,Slot> slots = new java.util.HashMap<>();
   static class Toast {{
     static final int LENGTH_LONG = 1;
@@ -543,26 +575,62 @@ def test_pyat_visible_store_suspends_hidden_window_and_queued_work(tmp_path):
   String cartApiOrigin(String code) {{ return "https://shop.invalid"; }}
   void touchBusy() {{}}
   static void check(boolean ok) {{ if (!ok) throw new AssertionError(); }}
+  {method(source, "private boolean pendingSelection(")}
+  {method(source, "private void tailLater(")}
   {guard}
   {pause}
   {due}
   public static void main(String[] args) {{
     MainActivity a = new MainActivity();
     Slot s = new Slot();
-    a.pausePyatWindow(s);
+    a.pauseStoreWindow(s);
     check(a.warmDue(s) == Long.MAX_VALUE);
     check(a.handler.removed == 2 && s.soon == null && s.keepAlive == null && s.peekStartedAt == 0);
-    check(s.pending.isEmpty() && s.view.getUrl().equals("https://shop.invalid/robots.txt"));
+    check(s.pending.isEmpty() && !s.peekOwed && s.view.getUrl().equals("https://shop.invalid/robots.txt"));
     Slot active = new Slot();
     a.slots.put("pyaterochka", active);
     check(a.readyToVisit(0));
     active.run = new Object();
     check(!a.readyToVisit(0) && Toast.shown == 1);
     check(a.readyToVisit(1) && Toast.shown == 1);
-    a.pausePyatWindow(active);
+    a.pauseStoreWindow(active);
     check(active.run != null && active.view.getUrl().equals("https://shop.invalid/"));
     active.run = null;
     check(a.readyToVisit(0));
+    for (int i=1; i<CHAINS.length; i++) {{
+      Slot other = new Slot();
+      other.code = CHAINS[i][1];
+      a.slots.put(other.code, other);
+      other.run = new Object();
+      check(!a.readyToVisit(i) && a.readyToVisit(0));
+      other.run = null;
+      a.lastCollect = a.order = new JSONObject();
+      check(!a.readyToVisit(i));
+      a.pauseStoreWindow(other);
+      check(other.soon != null && other.pending.equals("old"));
+      a.order = null;
+      other.soon = null;
+      other.pending = "";
+      other.last.orderAt = 7;
+      other.last.slot = other;
+      other.last.view = other.view;
+      a.currentChain = -1;
+      a.tailLater(other.last);
+      check(!a.readyToVisit(i));
+      a.pauseStoreWindow(other);
+      check(other.last != null && other.last.waitingForSearch);
+      a.handler.next.run();
+      check(a.searches == i && a.readyToVisit(i));
+      other.last.orderAt = 0;
+      a.tailLater(other.last);
+      a.pauseStoreWindow(other);
+      a.handler.next.run();
+      check(a.searches == i);
+      check(other.last == null && other.pending.isEmpty() && other.keepAlive == null);
+      check("about:blank".equals(other.view.getUrl()));
+      check(a.readyToVisit(i));
+      check(active.last != null && active.pending.equals("old"));
+    }}
     a.currentChain = -1;
     check(a.warmDue(s) == 0);
   }}
