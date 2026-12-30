@@ -1340,6 +1340,10 @@ public class MainActivity extends Activity {
     private String checkoutReviewStamp = "";
     private boolean checkoutMenuPending;
     private int checkoutPage;
+    private boolean activityStarted;
+    private Runnable pyatCartReader;
+    private String pyatCartHint;
+    private String actionStatusUrl;
     // Сайт может закончить загрузку после показа формы входа. Пока открыта та же
     // страница, её адрес не должен заменять подсказку о следующем действии.
     private int storeActionPage = -1;
@@ -2031,14 +2035,10 @@ public class MainActivity extends Activity {
         saveLoginBtn = new Button(this);
         saveLoginBtn.setText("Вход");
         saveLoginBtn.setTextSize(12f);
+        // На гостевых витринах тоже есть cookie. Проверяем уже открытую страницу,
+        // не сбрасывая введённый номер и не сохраняя вход без подтверждения.
         saveLoginBtn.setOnClickListener(v -> {
-            if (currentChain >= 0 && "pyaterochka".equals(CHAINS[currentChain][1])) {
-                // Сохранять гостевые куки или форму X5 ID как вход в магазин нельзя.
-                // Проверяем открытую страницу, не сбрасывая уже введённые данные.
-                watchLoginHere(chainLinesOverride != null);
-            } else {
-                saveLogin();
-            }
+            if (currentChain >= 0) watchLoginHere(chainLinesOverride != null);
         });
         row.addView(saveLoginBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
@@ -2078,6 +2078,12 @@ public class MainActivity extends Activity {
         cartBtn.setText("Собрать");
         cartBtn.setTextSize(12f);
         cartBtn.setOnClickListener(v -> {
+            // Переход внутри сайта может совпасть с нажатием. Никогда не превращаем
+            // нажатие «Обновить» в отправку списка.
+            if (cartRun == null && showingPyatCart() != "Обновить".contentEquals(cartBtn.getText())) {
+                labelCartAction();
+                return;
+            }
             if (showingPyatCart()) {
                 say(Sign.GOING, "", "Открываю корзину без повторной сборки");
                 web.loadUrl(checkoutUrl(currentChain));
@@ -2192,16 +2198,18 @@ public class MainActivity extends Activity {
                 pageUrl = url == null ? "" : url;
                 pageOurs = isOurs(pageUrl);
                 failedAppUrl = "";
+                actionStatusUrl = null;
                 checkoutPage++;
                 if (checkoutBlocked) resetCheckoutFailure();
                 if (loginBlocked) setLoginBlocked(false);
-                loginPageFailed = false;
                 // Android may report HTTP 401/403 before onPageStarted, while the
                 // previous screen is still our own. Carry only this navigation.
                 boolean failed = url != null && url.equals(failedShopNavigation);
+                loginPageFailed = failed;
                 failedShopNavigation = null;
                 if (failed) showCheckoutFailure(url);
-                if (checkoutStartUrl != null && !failed) {
+                updatePyatCartReader();
+                if (checkoutStartUrl != null && !failed && pyatCartReader == null) {
                     // Sites can keep a subresource loading after the denial is visible.
                     probeCheckoutPage(view, url, 1200);
                     probeCheckoutPage(view, url, 4300);
@@ -2239,8 +2247,10 @@ public class MainActivity extends Activity {
                     if (cartRun == null) say(Sign.GOING, "", "запись · " + shortenUrl(url), "Идёт запись — " + shortenUrl(url));
                 } else if (cartRun == null && !loginMode && storeActionPage != checkoutPage) {
                     // Во время сборки строку состояния ведёт она: «кладу 3 из 9», при входе — checkLogin.
-                    say(CHAINS[currentChain][0] + " — " + shortenUrl(url), false);
-                    if (checkoutStartUrl != null) probeCheckoutPage(view, url, 500);
+                    if (!pageUrl.equals(actionStatusUrl))
+                        say(CHAINS[currentChain][0] + " — " + shortenUrl(url), false);
+                    updatePyatCartReader();
+                    if (checkoutStartUrl != null && pyatCartReader == null) probeCheckoutPage(view, url, 500);
                 } else if (loginMode && !loginSaved) {
                     handler.removeCallbacks(loginWatch);
                     handler.postDelayed(loginWatch, 350);
@@ -2250,8 +2260,11 @@ public class MainActivity extends Activity {
             @Override
             public void doUpdateVisitedHistory(WebView view, String url, boolean isReload) {
                 super.doUpdateVisitedHistory(view, url, isReload);
+                if (!pageUrl.equals(url)) actionStatusUrl = null;
                 pageUrl = url == null ? "" : url;
                 pageOurs = isOurs(pageUrl);
+                // В том числе переход с витрины по кнопке с суммой через history.pushState.
+                updatePyatCartReader();
             }
 
             @Override
@@ -2378,7 +2391,69 @@ public class MainActivity extends Activity {
     private boolean showingPyatCart() {
         return currentChain >= 0 && !loginMode && cartRun == null
                 && "pyaterochka".equals(CHAINS[currentChain][1])
-                && checkoutUrl(currentChain).equals(checkoutStartUrl);
+                && (checkoutUrl(currentChain).equals(checkoutStartUrl)
+                    || (checkoutStartUrl == null && pyatCartUrl(pageUrl)));
+    }
+
+    private static boolean pyatCartUrl(String url) {
+        return url != null && url.startsWith("https://5ka.ru/") && "/cart".equals(pathOf(url));
+    }
+
+    private boolean canReadPyatCart() {
+        return activityStarted && showingPyatCart() && pyatCartUrl(pageUrl)
+                && !checkoutBlocked && !loginBlocked && !recording && storeActionPage != checkoutPage;
+    }
+
+    private void stopPyatCartReader() {
+        if (pyatCartReader != null) handler.removeCallbacks(pyatCartReader);
+        pyatCartReader = null;
+    }
+
+    // Время и доступность доставки меняются прямо на странице. Читаем только её
+    // видимый текст, без второго окна, сетевых запросов или действий от лица покупателя.
+    private void updatePyatCartReader() {
+        stopPyatCartReader();
+        if (currentChain < 0 || !"pyaterochka".equals(CHAINS[currentChain][1])
+                || loginMode || cartRun != null || checkoutBlocked) return;
+        labelCartAction();
+        if (!canReadPyatCart()) {
+            if (pyatCartHint != null) say(CHAINS[currentChain][0], false);
+            return;
+        }
+        pyatCartReader = new Runnable() {
+            @Override public void run() {
+                if (this != pyatCartReader || !canReadPyatCart()) return;
+                web.evaluateJavascript(CHECKOUT_PAGE_JS.replace("%s", "false"), result -> {
+                    if (this != pyatCartReader || !canReadPyatCart() || !pyatCartUrl(web.getUrl())) return;
+                    if ("\"blocked\"".equals(result) && checkoutStartUrl != null) {
+                        showCheckoutFailure(pageUrl);
+                        return;
+                    }
+                    if (pyatCartHint != null || !pageUrl.equals(actionStatusUrl)) showPyatCartHint(result);
+                    handler.postDelayed(this, 3000);
+                });
+            }
+        };
+        handler.postDelayed(pyatCartReader, 450);
+    }
+
+    private void showPyatCartHint(String result) {
+        String text;
+        if ("\"blocked\"".equals(result)) text = "Сайт магазина не открылся. Попробуйте позже.";
+        else if ("\"challenge\"".equals(result)) text = "Пройдите проверку магазина в этом окне.";
+        else if ("\"pyat-empty\"".equals(result)) text = "Сайт показал пустую корзину. Нажмите «Обновить».";
+        else if ("\"pyat-unavailable\"".equals(result)) text = "Корзина не загрузилась. Нажмите «Обновить».";
+        else if ("\"pyat-paused\"".equals(result)) text = "Доставка пока недоступна. Сверьте товары и попробуйте позже.";
+        else if ("\"pyat-time\"".equals(result)) text = "Выберите время доставки вверху страницы.";
+        else if ("\"pyat-cart\"".equals(result)) text = "Сверьте товары и итог в корзине.";
+        else {
+            if (pyatCartHint != null) say(CHAINS[currentChain][0], false);
+            return;
+        }
+        if (!text.equals(pyatCartHint)) {
+            say(Sign.ACT, "", text);
+            pyatCartHint = text;
+        }
     }
 
     private void labelCartAction() {
@@ -2390,12 +2465,14 @@ public class MainActivity extends Activity {
     // Гостевая витрина может перенаправить на выбор адреса или показать
     // проверку даже после HTTP 200. Проверку и вход проходит сам покупатель.
     private static final String CHECKOUT_PAGE_JS =
-        "(function(menu){var h=(document.body?document.body.innerText:'').slice(0,1200);"
+        "(function(menu){var cart=location.origin==='https://5ka.ru'&&/^\\/cart\\/?$/.test(location.pathname);"
+      + "var h=document.body?document.body.innerText:'';if(!cart)h=h.slice(0,1200);"
       + "if(/403(?:\\s+error)?\\s+forbidden|доступ к сайту[\\s\\S]{0,80}запрещ|net::err_|проблемы со связью[\\s\\S]{0,50}проверьте настройки интернета|не удалось загрузить сайт/i.test(h))return 'blocked';"
       + "if(/разверните картинку|подтвердите, что вы (?:не робот|человек)|пройдите проверку безопасности/i.test(h))return 'challenge';"
-      + "if(location.origin==='https://5ka.ru'&&/^\\/cart\\/?$/.test(location.pathname)){"
+      + "if(cart){"
       + " if(/здесь пока пусто/i.test(h)&&!/ваш заказ/i.test(h))return 'pyat-empty';"
       + " if(/проверьте (?:подключение|соединение)|попробуйте позже|не удалось загрузить корзину/i.test(h))return 'pyat-unavailable';"
+      + " if(/временно\\s+без\\s+доставки/i.test(h))return 'pyat-paused';"
       + " if(/выберите время доставки/i.test(h)&&Array.from(document.querySelectorAll('button:disabled')).some(function(b){"
       + "  return b.innerText.trim()==='Оформить заказ'&&b.getBoundingClientRect().height>0;}))return 'pyat-time';"
       + " if(/ваш заказ/i.test(h))return 'pyat-cart';}"
@@ -2421,24 +2498,16 @@ public class MainActivity extends Activity {
     private void probeCheckoutPage(WebView view, String url, long delay) {
         final int page = checkoutPage;
         handler.postDelayed(() -> {
-            if (page != checkoutPage || view != web || checkoutStartUrl == null
+            if (page != checkoutPage || view != web || checkoutStartUrl == null || pyatCartReader != null
                     || currentChain < 0 || checkoutBlocked || loginMode || cartRun != null
                     || !isHostOf(currentChain, pageUrl)) return;
             boolean menu = checkoutMenuPending && "dixy".equals(CHAINS[currentChain][1])
                 && CHAINS[currentChain][2].equals(pageUrl);
             view.evaluateJavascript(CHECKOUT_PAGE_JS.replace("%s", menu ? "true" : "false"), result -> {
-                if (page != checkoutPage || currentChain < 0 || checkoutStartUrl == null || loginMode
+                if (page != checkoutPage || currentChain < 0 || checkoutStartUrl == null || loginMode || pyatCartReader != null
                         || cartRun != null || checkoutBlocked || !isHostOf(currentChain, pageUrl)) return;
                 if ("\"blocked\"".equals(result)) showCheckoutFailure(url);
                 else if ("\"challenge\"".equals(result)) say(Sign.ACT, "", "Пройдите проверку магазина в этом окне.");
-                else if (showingPyatCart() && "\"pyat-empty\"".equals(result))
-                    say(Sign.ACT, "", "Сайт показал пустую корзину. Нажмите «Обновить».");
-                else if (showingPyatCart() && "\"pyat-unavailable\"".equals(result))
-                    say(Sign.ACT, "", "Корзина не загрузилась. Нажмите «Обновить».");
-                else if (showingPyatCart() && "\"pyat-time\"".equals(result))
-                    say(Sign.ACT, "", "Выберите время доставки вверху страницы.");
-                else if (showingPyatCart() && "\"pyat-cart\"".equals(result))
-                    say(Sign.ACT, "", "Сверьте товары и итог в корзине.");
                 else if ("\"address\"".equals(result)) say(Sign.ACT, "", "Выберите тот же адрес, что в «Моей корзине».");
                 else if ("\"delivery\"".equals(result)) say(Sign.ACT, "", "Выберите способ получения и откройте корзину.");
                 else if (menu && checkoutMenuPending) {
@@ -2460,8 +2529,10 @@ public class MainActivity extends Activity {
     }
 
     private void onStoreNavigationError(String url) {
-        if (currentChain < 0 || isOurs(url) || (!loginMode && checkoutStartUrl == null)) return;
+        if (currentChain < 0 || isOurs(url)) return;
         failedShopNavigation = url.equals(pageUrl) ? null : url;
+        // «Вход» можно нажать уже после того, как витрина ответила 401/403.
+        if (url.equals(pageUrl)) loginPageFailed = true;
         showCheckoutFailure(url);
     }
 
@@ -2568,9 +2639,14 @@ public class MainActivity extends Activity {
     }
 
     private void watchLoginHere(boolean fromBasket) {
+        stopPyatCartReader();
         loginMode = true;
         loginFromBasket = fromBasket;
         showLoginPanel(true);
+        if (loginPageFailed) {
+            showCheckoutFailure(pageUrl);
+            return;
+        }
         say(Sign.ACT, "", "Войдите по номеру телефона — вернёмся автоматически");
         handler.postDelayed(loginWatch, 800);
     }
@@ -2620,6 +2696,7 @@ public class MainActivity extends Activity {
     }
 
     private void exitChainMode() {
+        stopPyatCartReader();
         Slot returning = currentChain >= 0 && "pyaterochka".equals(CHAINS[currentChain][1])
                 ? slots.get("pyaterochka") : null;
         storeActionPage = -1;
@@ -2722,6 +2799,7 @@ public class MainActivity extends Activity {
     private void toggleRecord() {
         if (currentChain < 0) return;
         if (!recording) {
+            stopPyatCartReader();
             recording = true;
             recordBtn.setText("Готово");
             web.evaluateJavascript(REC_START_JS, null);
@@ -2733,6 +2811,7 @@ public class MainActivity extends Activity {
         final String chain = CHAINS[currentChain][1];
         final String name = CHAINS[currentChain][0];
         stopRecording();
+        updatePyatCartReader();
         web.evaluateJavascript(REC_TAKE_JS, result -> {
             try {
                 String json = (String) new JSONTokener(result).nextValue();
@@ -10222,7 +10301,7 @@ public class MainActivity extends Activity {
             "if(q.width<1||q.height<1) continue;" +
             "var m=(x.getAttribute('inputmode')||'')+' '+(x.getAttribute('autocomplete')||'');" +
             "var n=(x.placeholder||'')+' '+(x.name||'')+' '+(x.id||'')+' '+(x.getAttribute('aria-label')||'');" +
-            "if(chain==='pyaterochka'||chain==='magnit'||chain==='perekrestok'){" +
+            "if(chain==='pyaterochka'||chain==='magnit'||chain==='perekrestok'||chain==='metro'){" +
             "if(getComputedStyle(x).visibility!=='visible') continue;" +
             "if(x.checkVisibility&&!x.checkVisibility({checkOpacity:true})) continue;" +
             "var phone=x.type==='tel'||/\\btel\\b/.test(m)||/phone|телефон/i.test(n);" +
@@ -10232,6 +10311,16 @@ public class MainActivity extends Activity {
             "continue;}" +
             "if(x.type==='tel'||x.type==='password'||/\\btel\\b|one-time-code/.test(m)||/phone|телефон|смс|sms|код/i.test(n)){hasForm=true;break;}}" +
             "if(chain==='magnit') return KZ_CARTAPI.magnitLoginState(manual,hasForm);" +
+            // METRO показывает гостям ссылки на заказы и карточку клиента.
+            // Вход подтверждаем по видимой команде выхода из учётной записи.
+            "if(chain==='metro'){" +
+            "if(hasForm) return 'form';if(guest) return 'out';" +
+            "var leave=Array.prototype.some.call(document.querySelectorAll('a,button,[role=button]'),function(b){" +
+            "var s=(b.innerText||b.getAttribute('aria-label')||'').trim();" +
+            "return /^выйти(?: из (?:аккаунта|профиля|личного кабинета))?$/i.test(s)&&!b.disabled" +
+            "&&b.getClientRects().length>0&&getComputedStyle(b).visibility==='visible'" +
+            "&&(!b.checkVisibility||b.checkVisibility({checkOpacity:true}));});" +
+            "return leave?'in':'';}" +
             "if(chain==='samokat'){" +
             "if(window.__kzAuth&&window.__kzAuth.c==='samokat'&&Date.now()-window.__kzAuth.at<4000){" +
             "return window.__kzAuth.ok?'in':(hasForm?'form':'out');}" +
@@ -10299,7 +10388,7 @@ public class MainActivity extends Activity {
         "var x5Login=/^войти или создать x5\\s*id$/.test(s)&&/(^|\\.)perekrestok\\.ru$/.test(location.hostname);" +
         "if(s.length>40||(s&&!want.test(s)&&!lk.test(s)&&!x5Login)) continue;" +
         "if(!s&&!parent) continue;" +
-        "if(ctrl.disabled||ctrl.getAttribute('aria-disabled')==='true'||(ctrl.form&&ctrl.type==='submit')) continue;" +
+        "if(ctrl.disabled||ctrl.getAttribute('aria-disabled')==='true'||ctrl.form||ctrl.closest('form')) continue;" +
         "var a=(ctrl.getAttribute('aria-label')||'')+' '+(ctrl.getAttribute('title')||'')+' '+(ctrl.getAttribute('data-testid')||'');" +
         "var hr=ctrl.getAttribute('href')||'';if(attrBad.test(a+' '+hr+' '+s)) continue;" +
         "var style=getComputedStyle(ctrl);if(style.visibility!=='visible'||style.opacity==='0') continue;" +
@@ -10356,7 +10445,7 @@ public class MainActivity extends Activity {
     }
 
     private void checkLoginOnce(boolean manual) {
-        if (!loginMode || loginSaved || loginSaving || currentChain < 0) return;
+        if (!loginMode || loginSaved || loginSaving || currentChain < 0 || loginPageFailed) return;
         final int idx = currentChain;
         final String chain = CHAINS[idx][1];
         final int page = checkoutPage;
@@ -10370,7 +10459,7 @@ public class MainActivity extends Activity {
             setLoginBlocked(blocked);
             // A cookie can outlive a valid session. Never let it override a
             // challenge, an explicit sign-in form, or a failed page load.
-            boolean storePage = isHostOf(idx, pageUrl) && (!"pyaterochka".equals(chain)
+            boolean storePage = isHostOf(idx, pageUrl) && isHostOf(idx, web.getUrl()) && (!"pyaterochka".equals(chain)
                     || (pyatShopPage(pageUrl) && pyatShopPage(web.getUrl())));
             if (!blocked && storePage && "in".equals(state)) {
                 loginFound();
@@ -10746,6 +10835,8 @@ public class MainActivity extends Activity {
      */
     private void say(Sign sign, String number, String text, String words) {
         if (chainStatus == null) return;
+        pyatCartHint = null;
+        actionStatusUrl = sign == Sign.ACT || sign == Sign.FAIL || sign == Sign.PART ? pageUrl : null;
         String line = number.isEmpty() ? text : text.isEmpty() ? number : number + " · " + text;
         SpannableString shown = new SpannableString(line);
         if (!number.isEmpty()) {
@@ -10847,6 +10938,8 @@ public class MainActivity extends Activity {
     @Override
     protected void onStart() {
         super.onStart();
+        activityStarted = true;
+        updatePyatCartReader();
         ReceiptSync.resume(this);
         Log.i(TAG, "приложение на экране" + (away ? ", после ухода: сборки продолжатся" : ""));
         handler.removeCallbacks(goAway);
@@ -10868,6 +10961,8 @@ public class MainActivity extends Activity {
     @Override
     protected void onStop() {
         super.onStop();
+        activityStarted = false;
+        stopPyatCartReader();
         Log.i(TAG, "приложение ушло с экрана");
         // Человек отлучился (код из СМС, звонок) — минуту сборка ещё идёт, дальше стоит.
         handler.removeCallbacks(goAway);
