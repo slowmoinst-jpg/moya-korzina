@@ -2893,7 +2893,7 @@ public class MainActivity extends Activity {
         // иначе каждая страница с collect запускала бы эту сборку заново.
         long orderAt = 0;
         String orderStamp = "";
-        boolean orderProgressConfirmed, waitingForSearch;
+        boolean orderProgressConfirmed, waitingForSearch, watchScheduled;
         JSONObject rules = new JSONObject();
         JSONArray lines = new JSONArray();
         int manualSize;           // исходный список до перехода от запросов к поиску
@@ -3100,6 +3100,7 @@ public class MainActivity extends Activity {
             if (s.sleep != null) handler.removeCallbacks(s.sleep);
             s.soon = s.keepAlive = s.sleep = null;
             s.pending = "";
+            resetStoreLookups(s);
             s.planAsked = 0;
             s.changedAt = 0;
             s.changedPid = 0;
@@ -3248,6 +3249,8 @@ public class MainActivity extends Activity {
         r.apiTried = false;
         r.cartRead = false;
         s.run = r;
+        // За время ожидания прежняя проверка могла уже закончиться.
+        watchRun(r);
         status(r, "ищу в сети незнакомые: " + r.lines.length(), false);
         nextLine(r);
     }
@@ -3339,7 +3342,10 @@ public class MainActivity extends Activity {
      * Сервер узнаёт причину сразу, а не через PHONE_STALE молчания, и получает хронику.
      */
     private void watchRun(final CartRun r) {
+        if (r.watchScheduled) return;
+        r.watchScheduled = true;
         handler.postDelayed(() -> {
+            r.watchScheduled = false;
             Slot s = r.slot;
             if (s == null || s.run != r || r.stopped) return;
             long idle = SystemClock.uptimeMillis() - r.actAt;
@@ -6894,8 +6900,8 @@ public class MainActivity extends Activity {
         handler.postDelayed(new Runnable() {
             @Override
             public void run() {
-                if (s.run != null || s.last != r || s.view != r.view || !s.pending.isEmpty() || away
-                        || currentChain == s.chain) {
+                if (r.profileEpoch != PROFILE_EPOCH.get() || s.run != null || s.last != r
+                        || s.view != r.view || !s.pending.isEmpty() || away || currentChain == s.chain) {
                     r.waitingForSearch = false;
                     touchBusy();
                     return;
@@ -7393,6 +7399,7 @@ public class MainActivity extends Activity {
         }
         s.peekAskedAt = now;
         final long age = byTouch ? PEEK_TOUCH_AGE_MS : PEEK_AGE_MS;
+        final long epoch = PROFILE_EPOCH.get();
         final int page = checkoutPage;
         final WebView view = s.view;
         // Только отдыхающее окно, без чтения в полёте и с памятью старше age или возвращения человека.
@@ -7406,7 +7413,8 @@ public class MainActivity extends Activity {
                 + "if(m&&m.at>=since&&Math.abs(Date.now()-m.at)<age)return '';}catch(e){}"
                 + "return '1';})(" + JSONObject.quote(cartApiOrigin(s.code) + "/robots.txt") + ","
                 + JSONObject.quote(memoKey) + "," + Math.max(homeSince, s.movedAt) + "," + age + ")", val -> {
-            if (page != checkoutPage || currentChain >= 0 || !pageOurs || slots.get(s.code) != s || view != s.view) return;
+            if (epoch != PROFILE_EPOCH.get() || page != checkoutPage || currentChain >= 0 || !pageOurs
+                    || slots.get(s.code) != s || view != s.view) return;
             String state = unquote(val);
             if ("0".equals(state) && !away) {
                 s.peekOwed = byTouch;
@@ -9462,13 +9470,19 @@ public class MainActivity extends Activity {
         return false;
     }
 
-    // Видимая и скрытая страницы используют один профиль. Отменяем только ещё не
-    // начатую работу этой сети. Список покупателя и активные запросы не трогаем.
-    private void pauseStoreWindow(Slot s) {
-        if (s == null || s.run != null || healing(s) || pendingSelection(s)) return;
+    private void resetStoreLookups(Slot s) {
+        s.last = null;
         s.peekStartedAt = 0;
         s.peekOwed = false;
-        s.last = null;  // отложенный поиск из tailLater не должен начаться после просмотра
+        // Скрипт чтения может ещё выполняться даже на robots.txt. Выгружаем его,
+        // не трогая идущую сборку, восстановление входа и данные магазина.
+        if (s.run == null && s.view != null && !healing(s) && !"about:blank".equals(s.view.getUrl()))
+            s.view.loadUrl("about:blank");
+    }
+
+    private void pauseStoreWindow(Slot s) {
+        if (s == null || s.run != null || healing(s) || pendingSelection(s)) return;
+        resetStoreLookups(s);
         s.pending = "";
         if (s.keepAlive != null) {
             handler.removeCallbacks(s.keepAlive);
@@ -9478,10 +9492,6 @@ public class MainActivity extends Activity {
             handler.removeCallbacks(s.soon);
             s.soon = null;
             touchBusy();
-        }
-        if (s.view != null) {
-            String idle = "pyaterochka".equals(s.code) ? cartApiOrigin(s.code) + "/robots.txt" : "about:blank";
-            if (!idle.equals(s.view.getUrl())) s.view.loadUrl(idle);
         }
     }
 

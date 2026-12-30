@@ -16,6 +16,20 @@ test('вес в целых упаковках, даже если сеть доп
   assert.equal(linePrice(weighed, 0.7, price(), 'magnit'), null);
 });
 
+test('вес после округления до целой упаковки виден рядом с заказанным', () => {
+  const cheese = linePrice(weighed, 0.7, price({weight_g: 400, price_per_kg: 750}), 'magnit')!;
+  assert.equal(cheese.note, '2 уп. по 400 г — 800 г вместо 700 г');
+  assert.equal(cheese.value, 600);
+  assert.equal(linePrice(weighed, 0.3, price({weight_g: 1000}), 'magnit')?.note,
+    '1 уп. 1 кг вместо 300 г');
+  assert.equal(linePrice(weighed, 1.1, price({weight_g: 400}), 'magnit')?.note,
+    '3 уп. по 400 г — 1,2 кг вместо 1,1 кг');
+  assert.equal(linePrice(weighed, 0.1 + 0.2, price({weight_g: 125}), 'magnit')?.note,
+    '3 уп. по 125 г — 375 г вместо 300 г');
+  assert.equal(linePrice(weighed, 0.8, price({weight_g: 400}), 'magnit')?.note,
+    '0,8 кг — 2 уп. по 400 г');
+});
+
 test('весовые цены и фасованные порции Ленты', () => {
   const loose = price({unit: 'kg', price: 225, price_per_kg: 750, weight_g: 300});
   assert.equal(linePrice(weighed, 0.7, loose, 'lenta')?.value, 675);

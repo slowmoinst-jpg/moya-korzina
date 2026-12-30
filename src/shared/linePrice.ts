@@ -36,6 +36,11 @@ function soldByWeight(name: string): boolean {
 
 const qtyText = (value: number) => String(value).replace('.', ',');
 
+function weightText(grams: number): string {
+  const g = Math.round(grams * 1000) / 1000;
+  return g < 1000 ? `${qtyText(g)} г` : `${qtyText(g / 1000)} кг`;
+}
+
 /** Та же стоимость строки, что app/service.line_price: сумма оплаты и поправка для сравнения. */
 export function linePrice(item: Item, qty: number, snap: Price, storeCode: string): LinePrice | null {
   const price = Number(snap.price);
@@ -57,7 +62,14 @@ export function linePrice(item: Item, qty: number, snap: Price, storeCode: strin
     if (packed) {
       const count = Math.max(1, Math.ceil(qty * 1000 / pack - 1e-9));
       value = count * price;
-      note = `${qtyText(qty)} кг — ${count} уп. по ${qtyText(pack)} г`;
+      const total = count * pack;
+      const packs = `${count} уп. по ${qtyText(pack)} г`;
+      if (Math.abs(total - qty * 1000) > 1e-6) {
+        const label = count === 1 ? '1 уп. ' : `${packs} — `;
+        note = `${label}${weightText(total)} вместо ${weightText(qty * 1000)}`;
+      } else {
+        note = `${qtyText(qty)} кг — ${packs}`;
+      }
     } else if (portion !== null) {
       const count = Math.max(1, Math.ceil(qty * 1000 / portion - 1e-9));
       value = count * rate * portion / 1000;

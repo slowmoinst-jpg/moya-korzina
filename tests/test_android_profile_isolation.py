@@ -261,7 +261,16 @@ static class Handler {{
 static class CartRun {{ long profileEpoch; boolean stopped, retiredProfileWrite, apiOver; long apiAt;
   String name="Магнит"; boolean retiredWriteTimedOut, retiredWriteWarned;
   String apiKey="old", code="magnit"; Slot slot; }}
-static class Slot {{ Runnable soon,keepAlive,sleep; String pending="old"; long planAsked,changedAt; int changedPid; CartRun run; }}
+static class View {{
+  String url = "https://shop.invalid/robots.txt";
+  String getUrl() {{ return url; }}
+  void loadUrl(String u) {{ url = u; }}
+}}
+static class Slot {{
+  Runnable soon,keepAlive,sleep; String pending="old"; long planAsked,changedAt; int changedPid; CartRun run;
+  CartRun last = new CartRun(); long peekStartedAt = 1; boolean peekOwed = true; View view = new View();
+}}
+boolean healing(Slot s) {{ return false; }}
 static class NativeCartEngine {{ static boolean supports(String code) {{ return true; }} }}
 static class NativeEngine {{ boolean marked; void markSuperseded(String key) {{ marked = true; }} }}
 static class ReceiptSync {{ static void logout(MainActivity a) {{}} }}
@@ -291,6 +300,7 @@ static class SharedPreferences {{
 {alive}
 {writing}
 {warn}
+{method(source, "private void resetStoreLookups(")}
 {reset}
 {set_token}
 {leave}
@@ -305,6 +315,7 @@ public static void main(String[] args) {{
   a.prefs.values.put("ledger.magnit", "ledger"); JSONObject.item = new JSONObject("");
   a.prefs.values.put("ledger.pyaterochka", "ledger"); a.prefs.values.put("pyat.draft", "A");
   Slot slot = new Slot(); CartRun old = new CartRun(); old.slot=slot; old.apiAt=1; slot.run=old;
+  Slot pending = new Slot(); a.slots.put("pyaterochka",pending);
   a.slots.put("magnit",slot); a.prefetchedPlans.put("old", new Object());
   a.endingManual.put("dixy", new CartRun()); // callback of the old profile will be discarded
   a.setAuthToken("A");
@@ -322,6 +333,9 @@ public static void main(String[] args) {{
   check(!a.prefs.values.containsKey("ledger.pyaterochka") && !a.prefs.values.containsKey("pyat.draft"));
   check(a.lastCollect == null && a.prefetchedPlans.isEmpty() && slot.run == old && old.retiredProfileWrite);
   check(a.endingManual.isEmpty() && a.storeActionPage == -1);
+  check(pending.last == null && pending.peekStartedAt == 0 && !pending.peekOwed);
+  check(pending.view.getUrl().equals("about:blank"));
+  check(slot.last == null && slot.view.getUrl().equals("https://shop.invalid/robots.txt"));
   check(a.nativeEngine.marked && !a.alive(old));
   a.handler.jobs.get(3).run(); // old write timed out before the next login finished
   check(old.retiredWriteTimedOut && Toast.count == 0);
@@ -513,6 +527,9 @@ def test_visible_store_suspends_only_its_own_window_and_queued_work(tmp_path):
     assert peek.index('val -> {') < peek.index('page != checkoutPage || currentChain >= 0 || !pageOurs') \
         < peek.index('s.view.evaluateJavascript(script')
     assert 'currentChain != s.chain' in method(source, "private void rest(")
+    assert 'epoch != PROFILE_EPOCH.get()' in peek
+    search = method(source, "private void startTail(")
+    assert search.index('s.run = r') < search.index('watchRun(r)') < search.index('nextLine(r)')
     run_java(tmp_path, f"""public class MainActivity {{
   static class View {{
     String url = "https://shop.invalid/";
@@ -520,16 +537,19 @@ def test_visible_store_suspends_only_its_own_window_and_queued_work(tmp_path):
     void loadUrl(String url) {{ this.url = url; }}
   }}
   static class Handler {{
-    int removed;
+    int removed, posted;
     Runnable next;
-    void postDelayed(Runnable job, long ms) {{ next = job; }}
+    void postDelayed(Runnable job, long ms) {{ next = job; posted++; }}
     void removeCallbacks(Runnable job) {{ removed++; }}
   }}
+  static final java.util.concurrent.atomic.AtomicLong PROFILE_EPOCH = new java.util.concurrent.atomic.AtomicLong();
   static class CartRun {{
+    final long profileEpoch = PROFILE_EPOCH.get();
     Slot slot;
     View view;
-    long orderAt;
-    boolean waitingForSearch;
+    long orderAt, actAt;
+    boolean waitingForSearch, watchScheduled, stopped;
+    String name = "Магнит", code = "magnit", now = "";
   }}
   static class Slot {{
     String code = "pyaterochka", pending = "old";
@@ -575,7 +595,15 @@ def test_visible_store_suspends_only_its_own_window_and_queued_work(tmp_path):
   String cartApiOrigin(String code) {{ return "https://shop.invalid"; }}
   void touchBusy() {{}}
   static void check(boolean ok) {{ if (!ok) throw new AssertionError(); }}
+  static final long RUN_WATCH_MS = 100, RUN_IDLE_MS = 1000;
+  static final String TAG = "app";
+  static class Log {{ static void w(String t, String s) {{}} static void i(String t, String s) {{}} }}
+  String memoryNote() {{ return ""; }}
+  void uploadTrace(String code, String why) {{}}
+  void endBackground(CartRun r, String state, String why) {{ r.slot.run = null; }}
   {method(source, "private boolean pendingSelection(")}
+  {method(source, "private void watchRun(")}
+  {method(source, "private void resetStoreLookups(")}
   {method(source, "private void tailLater(")}
   {guard}
   {pause}
@@ -583,10 +611,11 @@ def test_visible_store_suspends_only_its_own_window_and_queued_work(tmp_path):
   public static void main(String[] args) {{
     MainActivity a = new MainActivity();
     Slot s = new Slot();
+    s.view.loadUrl("https://shop.invalid/robots.txt");
     a.pauseStoreWindow(s);
     check(a.warmDue(s) == Long.MAX_VALUE);
     check(a.handler.removed == 2 && s.soon == null && s.keepAlive == null && s.peekStartedAt == 0);
-    check(s.pending.isEmpty() && !s.peekOwed && s.view.getUrl().equals("https://shop.invalid/robots.txt"));
+    check(s.pending.isEmpty() && !s.peekOwed && s.view.getUrl().equals("about:blank"));
     Slot active = new Slot();
     a.slots.put("pyaterochka", active);
     check(a.readyToVisit(0));
@@ -633,6 +662,31 @@ def test_visible_store_suspends_only_its_own_window_and_queued_work(tmp_path):
     }}
     a.currentChain = -1;
     check(a.warmDue(s) == 0);
+    // Смена профиля возможна до отложенной очистки полей на главном потоке.
+    Slot delayed = new Slot();
+    delayed.pending = "";
+    delayed.soon = null;
+    CartRun old = delayed.last;
+    old.orderAt = 7; old.slot = delayed; old.view = delayed.view;
+    a.tailLater(old);
+    check(old.waitingForSearch);
+    int previous = a.searches;
+    PROFILE_EPOCH.incrementAndGet();
+    a.handler.next.run();
+    check(!old.waitingForSearch && a.searches == previous && delayed.run == null);
+    // Таймер успел остановиться между первой частью сборки и отложенным поиском.
+    CartRun tail = new CartRun();
+    tail.slot = delayed;
+    a.watchRun(tail);
+    a.handler.next.run();
+    check(!tail.watchScheduled);
+    delayed.run = tail;
+    int posts = a.handler.posted;
+    a.watchRun(tail);
+    a.watchRun(tail);
+    check(tail.watchScheduled && a.handler.posted == posts + 1);
+    a.handler.next.run();
+    check(!tail.watchScheduled && delayed.run == null);
   }}
 }}""")
 
