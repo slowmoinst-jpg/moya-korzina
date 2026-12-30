@@ -16,6 +16,7 @@ import {
   where,
   whom,
 } from '../src/shared/format';
+import { productSize } from '../src/shared/packSize';
 import type {
   Basket,
   BasketLine,
@@ -44,6 +45,7 @@ export function getActiveBasket(ws: WorkspaceSnapshot): Basket | null {
 }
 
 export interface BasketItemView {
+  sourceName?: string;
   product_id: number;
   name: string;
   unit: UnitType;
@@ -83,6 +85,7 @@ export function getActiveBasketItems(ws: WorkspaceSnapshot, basketId: number | n
     return {
       product_id: it.product_id,
       name: prod?.title || prod?.name || 'Товар',
+      ...(prod?.title && prod.name !== prod.title ? { sourceName: prod.name } : {}),
       preferredStore: isAvailableStore(it.preferred_store) ? it.preferred_store : null,
       unit: prod?.unit || 'pcs',
       weight_g: prod?.weight_g ?? null,
@@ -513,8 +516,7 @@ export function localSearchProducts(ws: WorkspaceSnapshot, query: string, limit 
     const chainsCount = Object.values(prices).filter(p => p.in_stock && searchPrice(p)).length;
     if (connected.length > 0 && Object.keys(rawPrices).length > 0 && chainsCount === 0) continue;
     const parts: string[] = [];
-    if (p.weight_g) parts.push(`${Math.round(p.weight_g)} г`);
-    else parts.push(p.unit === 'kg' ? 'на вес' : 'шт');
+    parts.push(productSize(p));
     if (p.brand) parts.push(p.brand);
     if (chainsCount > 0) parts.push(`в ${chainsCount} ${chainsCount === 1 ? 'сети' : 'сетях'}`);
     out.push({

@@ -1,4 +1,5 @@
 import { matchesProductQuery } from '../shared/searchRank.js';
+import { productSize } from '../shared/packSize.js';
 import { isAvailableStore } from '../shared/storeAvailability.js';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -562,7 +563,7 @@ export function getBasketItems(ws: Workspace, basketId: number): Array<{
     return {
       product_id: it.product_id,
       name: prod?.name || 'Товар',
-      title: prod?.name || 'Товар',
+      title: prod?.title || prod?.name || 'Товар',
       unit: prod?.unit || 'pcs',
       weight_g: prod?.weight_g ?? null,
       qty: it.qty,
@@ -623,8 +624,7 @@ export function searchProducts(
     const pMap = ws.prices.get(p.id);
     const chainsCount = pMap ? [...pMap.keys()].filter(isAvailableStore).length : 0;
     const parts: string[] = [];
-    if (p.weight_g) parts.push(`${Math.round(p.weight_g)} г`);
-    else parts.push(p.unit === 'kg' ? 'на вес' : 'шт');
+    parts.push(productSize(p));
     if (p.brand) parts.push(p.brand);
     if (chainsCount > 0) parts.push(`в ${chainsCount} ${chainsCount === 1 ? 'сети' : 'сетях'}`);
     results.push({

@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { nameWithPack } from '../../src/shared/packSize';
 import {
   buildVariantOptions,
   chargedQuantity,
@@ -12,6 +13,15 @@ import {
 } from './unifiedBasket';
 import type { ClientBoard, WorkspaceSnapshot } from '../types';
 import type { Store, StoreBreakdown, Variant } from '../../src/types';
+
+test('price cards and the shopping list show the pack once, using the evidence for this product', () => {
+  assert.equal(nameWithPack('Сок', 'pcs', 1400, 'Сок яблочный 1,4 л'), 'Сок 1,4 л');
+  assert.equal(nameWithPack('Майонез 200мл', 'pcs', 200), 'Майонез 200мл');
+  assert.equal(nameWithPack('Майонез', 'pcs', 200, 'Майонез 200 г', 'Майонез 200 мл'), 'Майонез');
+  assert.equal(nameWithPack('Напиток', 'pcs', 200, 'Напиток 2 × 200 мл'), 'Напиток');
+  assert.equal(nameWithPack('Яблоки', 'kg', 400), 'Яблоки');
+  assert.equal(nameWithPack('Сыр', 'pcs', 400), 'Сыр 400 г');
+});
 
 test('Russian pluralization uses товар/товара/товаров cleanly', () => {
   assert.equal(pluralGoods(1), '1 товар');
@@ -272,4 +282,29 @@ test('подпись к сумме строки отражает оплачив�
   assert.equal(chargedQuantity({ unit: 'pcs', qty: 1.3, weight_g: 250 }), '2 × 250 г');
   assert.equal(chargedQuantity({ unit: 'pcs', qty: 1, weight_g: 1250 }), '1,25 кг');
   assert.equal(chargedQuantity({ unit: 'kg', qty: 0.9, weight_g: 300 }), '0,9 кг');
+});
+
+test('в подписи к цене указан объём с упаковки', () => {
+  const mayo = { unit: 'pcs' as const, qty: 1, name: 'Майонез СЛОБОДА Провансаль Оливковый 67%, 200мл', weight_g: 200 };
+  assert.equal(chargedQuantity(mayo), '200 мл');
+  assert.equal(chargedQuantity({ ...mayo, name: 'Майонез', sourceName: mayo.name }), '200 мл');
+  assert.equal(chargedQuantity({ ...mayo, name: 'Майонез' }, 'Майонез 200 мл'), '200 мл');
+  assert.equal(chargedQuantity({ ...mayo, name: 'Майонез 200 г' }, 'Майонез 200 мл'), '1 шт');
+  assert.equal(chargedQuantity({ ...mayo, name: 'Напиток 2 шт. x 200 мл' }), '1 шт');
+  assert.equal(chargedQuantity({ ...mayo, name: 'Масло рафинированное, 1л', weight_g: 1000 }), '1 л');
+  assert.equal(chargedQuantity({ ...mayo, name: 'Молоко 2,5%, 1,4 Л', weight_g: 1400, qty: 2 }), '2 × 1,4 л');
+  assert.equal(chargedQuantity({ ...mayo, name: 'Кефир 3,2%, 930г', weight_g: 930 }), '930 г');
+});
+
+test('подпись проверяет размер, для неоднозначных упаковок показывает только число штук', () => {
+  const item = { unit: 'pcs' as const, qty: 2, weight_g: 500 };
+  for (const name of ['Вода 2×500мл', 'Вода 500 мл х 6', 'Набор 6x0,5 L', 'Сок 0,7 л',
+    'Гель 500 г/500 мл', 'Коктейль 0,5 л + 100 мл']) {
+    assert.equal(chargedQuantity({ ...item, name }), '2 шт', name);
+  }
+  for (const name of ['Вода 0.5\u00a0L', 'Сок 500\u202fML', 'Напиток 0,5 литра', 'Сок 500 мл (0,5 л)']) {
+    assert.equal(chargedQuantity({ ...item, name }), '2 × 500 мл', name);
+  }
+  assert.equal(chargedQuantity({ ...item, name: 'Крупа 500 г, 12 лет бренду' }), '2 × 500 г');
+  assert.equal(chargedQuantity({ ...item, name: 'Сок 1 000 мл', weight_g: 1000 }), '2 × 1 л');
 });

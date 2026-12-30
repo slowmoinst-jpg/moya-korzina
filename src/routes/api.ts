@@ -1,7 +1,7 @@
 import { searchPhoton } from '../shared/addressSearch.js';
 import { isAvailableStore } from '../shared/storeAvailability.js';
 import { searchPrice } from '../shared/searchPrice.js';
-import { linePrice } from '../shared/linePrice.js';
+import { linePrice, volumeWeightConflict } from '../shared/linePrice.js';
 import { matchesProductQuery, purchasedProducts, rankProducts } from '../shared/searchRank.js';
 import { Router, type NextFunction, type Request, type Response } from 'express';
 import {
@@ -23,6 +23,7 @@ import {
   type AuthLocals,
 } from '../middleware/auth.js';
 import { SEARCH_URL_TEMPLATES } from '../shared/format.js';
+import { productSize, volumeOnly } from '../shared/packSize.js';
 import type {
   Basket,
   BasketItem,
@@ -493,8 +494,7 @@ apiRouter.get('/search', (req, res) => {
     if (store && !(pricesRec[store]?.in_stock && searchPrice(pricesRec[store]))) continue;
     const chainsCount = Object.values(pricesRec).filter(p => p.in_stock && searchPrice(p)).length;
     const parts: string[] = [];
-    if (p.weight_g) parts.push(`${Math.round(p.weight_g)} г`);
-    else parts.push(p.unit === 'kg' ? 'на вес' : 'шт');
+    parts.push(productSize(p));
     if (p.brand) parts.push(p.brand);
     if (chainsCount > 0) parts.push(`в ${chainsCount} ${chainsCount === 1 ? 'сети' : 'сетях'}`);
     results.push({
@@ -834,6 +834,10 @@ apiRouter.post('/device/cartplan', (req, res) => {
     const prod = ws.products.get(item.product_id);
     if (!prod) continue;
     const snap = ws.prices.get(item.product_id)?.get(store);
+    if (snap && volumeWeightConflict(prod, snap, store)) {
+      res.status(400).json({ ok: false, error: 'Проверьте «' + prod.name + '». Нельзя пересчитать объём в вес без массы упаковки.' });
+      return;
+    }
     const pack = snap?.weight_g && snap.weight_g > 0 && snap.unit !== 'kg' ? snap.weight_g : null;
     const clicks = Math.min(30, Math.max(1, Math.ceil(
       (prod.unit === 'kg' && pack ? item.qty * 1000 / pack : item.qty) - 1e-9)));
@@ -1017,8 +1021,8 @@ apiRouter.post('/device/cartreport', (req, res) => {
           price: finalPrice,
           unit: prod.unit,
           weight_g: prod.weight_g,
-          price_per_kg:
-            prod.weight_g && prod.weight_g > 0
+          price_per_kg: volumeOnly(prod.weight_g, prod.name, prod.title) ? null
+            : prod.weight_g && prod.weight_g > 0
               ? Math.round((finalPrice / (prod.weight_g / 1000)) * 100) / 100
               : prev?.price_per_kg ?? null,
           in_stock: ok,

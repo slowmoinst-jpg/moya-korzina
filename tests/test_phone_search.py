@@ -1335,7 +1335,8 @@ def test_the_link_request_carries_the_run_items():
     assert 'body.put("store", r.code)' in body, "сеть уходит не кодом сети"
     assert "for (int i = 0; i < r.lines.length(); i++)" in body, \
         "позиции берутся не из наряда"
-    for field in ('"name"', '"qty"', '"pack_g"', '"product_id"'):
+    for field in ('"name"', '"qty"', '"pack_g"', '"product_id"', '"sku"', '"unit"', '"per"', '"clicks"',
+                  '"capped"', '"merged"'):
         assert f'.put({field}' in body, f"в теле ссылки нет поля {field}"
     assert 'line.optDouble("qty", 0)' in body, "количество не из строки наряда"
     assert re.search(r'if\s*\(\s*pack\s*>\s*0\s*\)\s*one\.put\("pack_g"', body), \

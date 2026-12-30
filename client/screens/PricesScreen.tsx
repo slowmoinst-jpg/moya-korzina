@@ -6,6 +6,8 @@ import {
   stepForUnit,
   unitLabel,
 } from '../../src/shared/format';
+import { nameWithPack, packSuffix } from '../../src/shared/packSize';
+import { productLineName } from '../utils/unifiedBasket';
 import { ChainMark, Icon, MoneyExact, MoneyWhole, ProductPic } from '../components/Icons';
 import { usablePrice, type BasketItemView } from '../engine';
 import { searchPrice } from '../../src/shared/searchPrice';
@@ -71,7 +73,7 @@ export const PricesScreen: React.FC<PricesScreenProps> = ({
           const price = snap.in_stock && usablePrice(ws, snap) ? searchPrice(snap) : null;
           const suffix = price?.perKg ? ' /кг'
             : snap.weight_g && (p.unit === 'kg' || snap.weight_g !== p.weight_g)
-              ? ` /уп. ${num(snap.weight_g)} г` : '';
+              ? packSuffix(snap.weight_g, snap.raw_name) : '';
           return [{ st, inStock: snap.in_stock, value: price?.value ?? null, suffix }];
         });
         // Цена упаковки и цена килограмма не участвуют в одном сравнении.
@@ -80,9 +82,13 @@ export const PricesScreen: React.FC<PricesScreenProps> = ({
         const values = units.size === 1 ? available.map((o) => o.value!) : [];
         const minPrice = values.length ? Math.min(...values) : null;
         const maxPrice = values.length ? Math.max(...values) : null;
+        const packSources = Object.values(pMap)
+          .filter((snap) => !snap.weight_g || snap.weight_g === p.weight_g)
+          .map((snap) => snap.raw_name);
         if (units.size <= 1) offers.sort((a, b) => (a.value ?? Infinity) - (b.value ?? Infinity));
         return {
           product: p,
+          displayName: productLineName(nameWithPack(p.name, p.unit, p.weight_g, p.title, ...packSources)),
           offers,
           mixedUnits: units.size > 1,
           suffix: available[0]?.suffix,
@@ -249,17 +255,14 @@ export const PricesScreen: React.FC<PricesScreenProps> = ({
                     </tr>
                   </thead>
                   <tbody>
-                    {rows.map(({ product, offers, minPrice, qty }) => (
+                    {rows.map(({ product, displayName, offers, minPrice, qty }) => (
                       <tr key={product.id}>
                         <td className="spa-mx-prod">
                           <div className="spa-mx-pinfo">
                             <ProductPic photo={product.photo} title={product.name} />
                             <div className="who">
-                              <div className="nm">{product.name}</div>
-                              <div className="sub">
-                                {unitLabel(product.unit)}
-                                {product.weight_g ? ` · ${product.weight_g} г` : ''}
-                              </div>
+                              <div className="nm">{displayName}</div>
+                              <div className="sub">{unitLabel(product.unit)}</div>
                             </div>
                           </div>
                         </td>
@@ -323,13 +326,13 @@ export const PricesScreen: React.FC<PricesScreenProps> = ({
               </div>
             ) : (
               <div className="spa-price-cards">
-                {rows.map(({ product, offers, minPrice, qty, suffix, mixedUnits }) => {
+                {rows.map(({ product, displayName, offers, minPrice, qty, suffix, mixedUnits }) => {
                   return (
                     <article key={product.id} className="card spa-pcard">
                       <div className="spa-pcard-head">
                         <ProductPic photo={product.photo} title={product.name} />
                         <div className="who">
-                          <div className="nm">{product.name}</div>
+                          <div className="nm">{displayName}</div>
                           <div className="sub">
                             {minPrice !== null ? (
                               <>

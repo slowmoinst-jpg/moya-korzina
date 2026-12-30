@@ -8,6 +8,7 @@ import {
 } from '../../src/shared/format';
 import { purchasedProducts } from '../../src/shared/searchRank';
 import { searchPrice } from '../../src/shared/searchPrice';
+import { packSuffix, productSize } from '../../src/shared/packSize';
 import type { StoreProductPrice, Variant } from '../../src/types';
 import { usablePrice, type BasketItemView } from '../engine';
 import type {
@@ -137,7 +138,7 @@ export const SearchOverlaySheet: React.FC<SearchOverlaySheetProps> = ({
           chainsCount: Object.values(prices).filter(
             (p) => p.in_stock && searchPrice(p) && (!allowedCodes || allowedCodes.includes(p.store_code))
           ).length,
-          small: prod.weight_g ? `${Math.round(prod.weight_g)} г` : prod.unit === 'kg' ? 'на вес' : 'шт',
+          small: productSize(prod),
         });
         if (list.length >= 8) break;
       }
@@ -274,11 +275,11 @@ export const SearchOverlaySheet: React.FC<SearchOverlaySheetProps> = ({
                           <span className="ub-row-price num">
                             {!replacing && !preferredStoreOffer && offers.length > 1 ? 'от ' : ''}
                             <MoneyWhole value={bestPrice.value} />{bestPrice.perKg ? ' /кг' :
-                              res.product.unit === 'kg' && bestOffer?.weight_g ? ` /уп. ${num(bestOffer.weight_g)} г` : ''}
+                              res.product.unit === 'kg' && bestOffer?.weight_g ? packSuffix(bestOffer.weight_g, bestOffer.raw_name) : ''}
                           </span>
                         )}
                         {!bestPrice && <span className="ub-price-unknown">Нет цены</span>}
-                        {trustTag && !!res.product.weight_g && <span>{num(res.product.weight_g)} г</span>}
+                        {trustTag && !!res.product.weight_g && <span>{productSize(res.product, bestOffer?.raw_name)}</span>}
                         {trustTag && <span className="ub-trust-tag">{trustTag}</span>}
                         {!trustTag && res.small && <span>{res.small}</span>}
                         {replacing && bestOffer && (
@@ -373,7 +374,7 @@ export const SearchOverlaySheet: React.FC<SearchOverlaySheetProps> = ({
                             {shownPrice && (
                               <span className="ub-row-price num">
                                 <MoneyWhole value={shownPrice.value} />{shownPrice.perKg ? ' /кг' :
-                                  res.product.unit === 'kg' && offer?.weight_g ? ` /уп. ${num(offer.weight_g)} г` : ''}
+                                  res.product.unit === 'kg' && offer?.weight_g ? packSuffix(offer.weight_g, offer.raw_name) : ''}
                               </span>
                             )}
                             {res.small && <span>{res.small}</span>}

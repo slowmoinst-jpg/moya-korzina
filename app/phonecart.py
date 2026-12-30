@@ -53,7 +53,7 @@ import time
 from datetime import datetime
 from typing import Any
 
-from app import cartrecord, chains, config, repo
+from app import cartrecord, chains, config, purchase, repo
 
 log = logging.getLogger(__name__)
 
@@ -658,6 +658,10 @@ def _plan(body: dict, shared: dict | None = None) -> dict:
     lines, service_skipped = _without_service_lines(lines)
     basket_id = _basket_id(picked)
     built = cartplan.build(store, lines, force=True)
+    # Старые версии телефона при неполном наряде могут снять ранее положенный SKU,
+    # если у него не сохранился product_id. Такой наряд вообще не отдаём этой сети.
+    if built.incompatible:
+        raise ValueError(built.note)
     if store == "dixy":
         from app.connectors.dixy import cart_card_url
 
@@ -667,6 +671,10 @@ def _plan(body: dict, shared: dict | None = None) -> dict:
         clicks, rounded = cart.pieces_of(line)
         row = line.as_dict()
         row.update(clicks=int(clicks), rounding=rounded)
+        # Для ссылки Ленты отличаем ровно 30 упаковок от урезанных 31 и более.
+        if store == "lenta" and clicks == cart.QTY_LIMIT:
+            needed, _ = purchase.pieces(line.qty, line.unit, line.pack_g, line.per, limit=None)
+            row["capped"] = needed > cart.QTY_LIMIT
         sku_key = str(row.get("sku") or "")
         # Два товара корзины на одном артикуле сети (дубль из чека и каталога) — одна
         # позиция с суммой упаковок. Иначе сеть, что ставит количество (QTY_SETS), взяла
@@ -675,6 +683,8 @@ def _plan(body: dict, shared: dict | None = None) -> dict:
         if same is not None:
             merged = same["clicks"] + row["clicks"]
             same["clicks"] = min(merged, cart.QTY_LIMIT)
+            if store == "lenta" and merged >= cart.QTY_LIMIT:
+                same["capped"] = merged > cart.QTY_LIMIT
             if merged > cart.QTY_LIMIT:
                 same["rounding"] = (f"Телефон добавляет до {cart.QTY_LIMIT} штук одного товара. "
                                     "Остальные добавьте в магазине.")

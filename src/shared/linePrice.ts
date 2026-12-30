@@ -1,6 +1,7 @@
 import type { Product, StoreProductPrice, UnitType } from '../types.js';
+import { comparisonSize, volumeOnly } from './packSize.js';
 
-type Item = Pick<Product, 'unit' | 'weight_g'>;
+type Item = Pick<Product, 'unit' | 'weight_g'> & Partial<Pick<Product, 'name' | 'title'>> & {sourceName?: string};
 type Price = Pick<StoreProductPrice, 'price' | 'weight_g' | 'price_per_kg' | 'raw_name'> & {
   unit: UnitType | null;
 };
@@ -41,25 +42,44 @@ function weightText(grams: number): string {
   return g < 1000 ? `${qtyText(g)} г` : `${qtyText(g / 1000)} кг`;
 }
 
+function saleTerms(snap: Price, storeCode: string) {
+  const rawUnit = (snap.unit || '').toLowerCase();
+  const unit = rawUnit === 'кг' ? 'kg' : rawUnit;
+  const size = grams(snap.weight_g);
+  const pack = unit !== 'kg' ? size : null;
+  const perKg = grams(snap.price_per_kg);
+  const byWeight = pack === null && (perKg !== null || unit === 'kg' || soldByWeight(snap.raw_name || ''));
+  const portion = byWeight && storeCode === 'lenta' ? size : null;
+  return {unit, pack, perKg, byWeight, portion};
+}
+
+function incompatible(item: Item, snap: Price, terms: ReturnType<typeof saleTerms>): boolean {
+  const {pack, portion, byWeight} = terms;
+  const mass = portion ?? (item.unit === 'kg' ? pack : null);
+  if (mass !== null && volumeOnly(mass, snap.raw_name)) return true;
+  return item.unit !== 'kg' && byWeight &&
+    volumeOnly(grams(item.weight_g) ?? portion, item.name, item.title, item.sourceName);
+}
+
+export function volumeWeightConflict(item: Item, snap: Price, storeCode: string): boolean {
+  return incompatible(item, snap, saleTerms(snap, storeCode));
+}
+
 /** Та же стоимость строки, что app/service.line_price: сумма оплаты и поправка для сравнения. */
 export function linePrice(item: Item, qty: number, snap: Price, storeCode: string): LinePrice | null {
   const price = Number(snap.price);
   if (!Number.isFinite(price) || price < 0 || !Number.isFinite(qty) || qty <= 0) return null;
-  const pack = grams(snap.weight_g);
+  const terms = saleTerms(snap, storeCode);
+  if (incompatible(item, snap, terms)) return null;
+  const {unit, pack, perKg, byWeight, portion} = terms;
   const reference = grams(item.weight_g);
-  const rawUnit = (snap.unit || '').toLowerCase();
-  const unit = rawUnit === 'кг' ? 'kg' : rawUnit;
-  const perKg = grams(snap.price_per_kg);
   const rate = perKg ?? price;
-  const packed = pack !== null && unit !== 'kg';
-  const byWeight = !packed && (perKg !== null || unit === 'kg' || soldByWeight(snap.raw_name || ''));
-  const portion = byWeight && storeCode === 'lenta' ? pack : null;
   let value: number;
   let adjust = 0;
   let note: string | null = null;
 
   if (item.unit === 'kg') {
-    if (packed) {
+    if (pack !== null) {
       const count = Math.max(1, Math.ceil(qty * 1000 / pack - 1e-9));
       value = count * price;
       const total = count * pack;
@@ -94,7 +114,9 @@ export function linePrice(item: Item, qty: number, snap: Price, storeCode: strin
       value = price * count;
       if (reference !== null && pack !== null && Math.abs(pack - reference) / reference > 0.03) {
         adjust = price * (reference / pack - 1) * count;
-        note = `Фасовка ${qtyText(pack)} г вместо ${qtyText(reference)} г`;
+        const offered = comparisonSize(pack, snap.raw_name);
+        const requested = comparisonSize(reference, item.name, item.title, item.sourceName);
+        note = offered && requested ? `Фасовка ${offered} вместо ${requested}` : 'Проверьте фасовку в магазине';
       }
     }
   }

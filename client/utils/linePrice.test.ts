@@ -9,6 +9,31 @@ const price = (extra: Record<string, unknown> = {}) => ({
   price_per_kg: null as number | null, raw_name: 'Товар', ...extra,
 });
 
+test('литр без массы не переводится в килограммы или в обратную сторону', () => {
+  const water = {...piece(1000), name: 'Вода 1 л'};
+  assert.equal(linePrice(water, 2, price({unit: 'kg'}), 'magnit'), null);
+  assert.equal(linePrice({...piece(1000), name: 'Сок', sourceName: 'Сок 1 л'}, 2, price({unit: 'kg'}), 'magnit'), null);
+  assert.equal(linePrice(weighed, 2, price({weight_g: 500, raw_name: 'Молоко, 0,5 литра'}), '5ka'), null);
+  assert.equal(linePrice({...piece(200), name: 'Сыр 200 г'}, 2, price({unit: 'kg'}), 'magnit')?.value, 120);
+  assert.equal(linePrice(water, 2, price({weight_g: 1000, raw_name: 'Вода 1 л'}), 'magnit')?.value, 600);
+});
+
+test('число в поле фасовки должно относиться именно к массе, если в названии обе единицы', () => {
+  const name = 'Масло 500 г, 0,75 л';
+  assert.equal(linePrice({...piece(750), name}, 1, price({unit: 'kg'}), 'magnit'), null);
+  assert.equal(linePrice({...piece(500), name}, 1, price({unit: 'kg'}), 'magnit')?.value, 150);
+  assert.equal(linePrice(weighed, 1, price({weight_g: 750, raw_name: name}), 'magnit'), null);
+  assert.equal(linePrice(weighed, 1, price({weight_g: 500, raw_name: name}), 'magnit')?.value, 600);
+});
+
+test('сравнение двух объёмов сохраняет сумму оплаты, поправку и единицу товара', () => {
+  const drink = {...piece(1000), name: 'Молоко 1 л'};
+  const smaller = price({weight_g: 900, price: 90, raw_name: 'Молоко 900 мл'});
+  assert.deepEqual(linePrice(drink, 2, smaller, '5ka'), {
+    value: 180, adjust: 20, note: 'Фасовка 900 мл вместо 1 л',
+  });
+});
+
 test('вес в целых упаковках, даже если сеть дополнительно даёт цену килограмма', () => {
   assert.equal(linePrice(weighed, 0.7, price({weight_g: 400, price_per_kg: 750}), 'magnit')?.value, 600);
   assert.equal(linePrice(weighed, 2, price({weight_g: 500}), 'magnit')?.value, 1200);
@@ -28,6 +53,14 @@ test('вес после округления до целой упаковки в
     '3 уп. по 125 г — 375 г вместо 300 г');
   assert.equal(linePrice(weighed, 0.8, price({weight_g: 400}), 'magnit')?.note,
     '0,8 кг — 2 уп. по 400 г');
+});
+
+test('Лента не рассчитывает массу порции по указанному объёму', () => {
+  const portion = price({unit: 'kg', weight_g: 500, raw_name: 'Молоко 0,5 л'});
+  assert.equal(linePrice(weighed, 1.2, portion, 'lenta'), null);
+  assert.equal(linePrice(piece(500), 2, portion, 'lenta'), null);
+  assert.equal(linePrice(weighed, 1.2, {...portion, raw_name: 'Сыр 500 г'}, 'lenta')?.value, 450);
+  assert.equal(linePrice(weighed, 1.2, portion, 'magnit')?.value, 360);
 });
 
 test('весовые цены и фасованные порции Ленты', () => {

@@ -98,6 +98,9 @@ test('checkout distinguishes pack sizes and always includes the quantity', () =>
   assert.equal(shoppingLine(item, 400), 'Творог 400 г — 2 шт');
   assert.equal(shoppingLine({ ...item, product_name: 'Творог 400 г' }, 400), 'Творог 400 г — 2 шт');
   assert.equal(shoppingLine({ ...item, product_name: 'Сок 1 л' }, 1000), 'Сок 1 л — 2 шт');
+  assert.equal(shoppingLine({ ...item, product_name: 'Сок 1 литр' }, 1000), 'Сок 1 литр — 2 шт');
+  assert.equal(shoppingLine({ ...item, product_name: 'Сок' }, 1000, 'Сок яблочный 1 л'), 'Сок 1 л — 2 шт');
+  assert.equal(shoppingLine({ ...item, product_name: 'Сок' }, 200, 'Сок 2×200 мл'), 'Сок — 2 шт');
   assert.equal(shoppingLine({ ...item, product_name: 'Сыр', unit: 'kg' }, 200), 'Сыр — 2 кг');
 });
 

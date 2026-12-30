@@ -7,6 +7,7 @@ import sqlite3
 from datetime import datetime
 
 from app import chains
+from app.matcher.normalize import has_pack_size, volume_only
 from app.db import get_conn, init_db  # noqa: F401  (init_db реэкспортируется для UI)
 from app.models import Card, Offer, Product, Store
 
@@ -189,6 +190,13 @@ def upsert_store_product(store_id: int, sku: str, raw_name: str, weight_g: float
             " url=COALESCE(excluded.url, store_products.url),") if keep_known else (
             " weight_g=excluded.weight_g, unit=excluded.unit, url=excluded.url,")
     with get_conn() as c:
+        # Если неполная карточка сохраняет прежнее число, оставляем и исходное
+        # название с его единицей. Иначе 500 мл в следующем расчёте станут 500 г.
+        if keep_known and weight_g is None and not has_pack_size(raw_name):
+            prev = c.execute("SELECT raw_name,weight_g FROM store_products WHERE store_id=? AND sku=?",
+                             (store_id, sku)).fetchone()
+            if prev and prev["weight_g"] and volume_only(prev["raw_name"], size=prev["weight_g"]):
+                raw_name = prev["raw_name"]
         c.execute("INSERT INTO store_products (store_id, sku, raw_name, weight_g, unit, url, ean)"
                   " VALUES (?,?,?,?,?,?,?)"
                   " ON CONFLICT(store_id, sku) DO UPDATE SET raw_name=excluded.raw_name,"

@@ -755,6 +755,7 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
     return (
       <div className="ub-split-rows">
         {storeItems.map(({ item, linePrice, note }) => {
+          const offerName = storeCode ? ws.prices[String(item.product_id)]?.[storeCode]?.raw_name : null;
           const isLastUnit = item.qty <= stepForUnit(item.unit) + 1e-9;
           return (
             <div key={item.product_id} className="ub-split-row">
@@ -769,7 +770,7 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
                       <span className="ub-row-price num">
                         <MoneyWhole value={linePrice} />
                       </span>
-                      {!note && <span>за {chargedQuantity(item)}</span>}
+                      {!note && <span>за {chargedQuantity(item, offerName)}</span>}
                     </>
                   )}
                   {!note && linePrice === undefined && <span>{qtyLabel(item.qty, item.unit)}</span>}

@@ -183,6 +183,16 @@ def test_different_packs_are_compared_by_weight(shop):
     assert "800" in found["note"] and "1000" in found["note"]
 
 
+def test_different_liquid_packs_keep_volume_in_the_price_note(shop):
+    pid = _mapped(shop, "Молоко 1 л", "pcs", weight_g=1000, shop_unit="pcs",
+                  shop_weight=900, price=90.0, shop_name="Молоко 900 мл")
+    found = service.line_price(pid, shop, 2, "pcs", 1000)
+    assert found["value"] == 180.0
+    assert found["adjust"] == 20.0
+    assert "900 мл вместо 1 л" in found["note"]
+    assert " г" not in found["note"]
+
+
 def test_same_pack_keeps_the_shelf_price(shop):
     """930 мл против 0,93 л — одна фасовка, цену полки не трогаем."""
     pid = _mapped(shop, "Молоко 930 мл", "pcs", weight_g=930, shop_unit="pcs",

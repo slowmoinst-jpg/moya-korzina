@@ -88,10 +88,11 @@ class CartPlan:
     checked: bool = False
     changes: list[dict] = field(default_factory=list)
     gone: list[str] = field(default_factory=list)
+    incompatible: list[dict] = field(default_factory=list)
 
     @property
     def ready(self) -> bool:
-        return bool(self.lines)
+        return bool(self.lines) and not self.incompatible
 
     @property
     def total(self) -> float:
@@ -100,7 +101,8 @@ class CartPlan:
     def as_dict(self) -> dict:
         return {"store": self.store_code, "lines": [line.as_dict() for line in self.lines],
                 "unknown": list(self.unknown), "total": self.total, "note": self.note,
-                "checked": self.checked, "changes": list(self.changes), "gone": list(self.gone)}
+                "checked": self.checked, "changes": list(self.changes), "gone": list(self.gone),
+                "incompatible": list(self.incompatible)}
 
 
 def available(store_code: str) -> bool:
@@ -157,7 +159,7 @@ def _price(line, store_code: str) -> float | None:
     return None
 
 
-def _per(line, product_id) -> str | None:
+def _per(line, product) -> str | None:
     """В чём корзина считает эту позицию: «kg» или «pcs». Не знаем — None.
 
     «kg» — только у товара, который и правда берут на вес (service.is_weighed):
@@ -167,25 +169,23 @@ def _per(line, product_id) -> str | None:
     from app import service
 
     unit = getattr(line, "unit", None)
-    product = repo.get_product(product_id) if product_id else None
     if unit not in ("kg", "pcs"):
         unit = product.unit if product else None
     if unit is None:
         return None
     name = product.name if product else None
-    return "kg" if service.is_weighed(product_id, unit, name) else "pcs"
+    return "kg" if service.is_weighed(product.id if product else None, unit, name) else "pcs"
 
 
-def _by_kilos(qty: float, per: str | None, shop_unit: str | None, product_id) -> tuple[float, str | None]:
+def _by_kilos(qty: float, per: str | None, shop_unit: str | None, product) -> tuple[float, str | None]:
     """Штучный товар («Морковь 1 кг» × 3), а строка сети продаётся на вес: в наряде — килограммы.
 
     Так же считает цену service.line_price (штуки × вес штуки). Без веса штуки перевести нечем:
     количество остаётся как есть.
     """
-    if per != "pcs" or shop_unit != "kg" or not product_id:
+    if per != "pcs" or shop_unit != "kg" or not product:
         return qty, per
-    product = repo.get_product(product_id)
-    grams = float(product.weight_g or 0) if product else 0.0
+    grams = float(product.weight_g or 0)
     return (round(qty * grams / 1000.0, 3), "kg") if grams > 0 else (qty, per)
 
 
@@ -209,6 +209,8 @@ def build(store_code: str, lines, *, force: bool = False, verify_prices: bool = 
     (list-) — источники цены, а не артикулы: сеть по ним товар не узнает, и такая
     позиция честно уходит в unknown.
     """
+    from app import service
+
     store = repo.get_store(store_code)
     plan = CartPlan(store_code=store_code)
     if not store:
@@ -229,7 +231,16 @@ def build(store_code: str, lines, *, force: bool = False, verify_prices: bool = 
             continue
         shop_unit = (mapping or {}).get("unit")
         raw = (mapping or {}).get("raw_name") or ""
-        qty, per = _by_kilos(float(getattr(line, "qty", 1) or 1), _per(line, product_id), shop_unit, product_id)
+        product = repo.get_product(product_id) if product_id else None
+        per = _per(line, product)
+        pack = _pack(mapping) if shop_unit != "kg" else None
+        if service.volume_weight_conflict(per, shop_unit, product.weight_g if product else None,
+                                          pack, product.name if product else name, raw):
+            title = getattr(line, "title", None) or name
+            plan.unknown.append(title)
+            plan.incompatible.append({"product_id": product_id, "name": title})
+            continue
+        qty, per = _by_kilos(float(getattr(line, "qty", 1) or 1), per, shop_unit, product)
         plan.lines.append(PlanLine(
             sku=str(sku),
             qty=qty,
@@ -238,10 +249,18 @@ def build(store_code: str, lines, *, force: bool = False, verify_prices: bool = 
             price=_price(line, store_code),
             url=(mapping or {}).get("url"),
             per=per,
-            pack_g=_pack(mapping) if shop_unit != "kg" else None,
+            pack_g=pack,
             product_id=product_id,
         ))
 
+    if plan.incompatible:
+        # Неполный список старый клиент может принять за полный и снять
+        # ранее добавленные позиции. Все способы передачи получают один отказ.
+        plan.lines.clear()
+        names = ", ".join(f"«{item['name']}»" for item in plan.incompatible)
+        plan.note = (f"Для {names} указан объём. Чтобы рассчитать вес, "
+                     "проверьте массу упаковки в магазине.")
+        return plan
     if verify_prices and plan.lines:
         verify(plan)
         if plan.gone and not plan.lines:
@@ -341,6 +360,7 @@ def get_pending(store_code: str) -> CartPlan | None:
             lines=lines,
             unknown=data.get("unknown") or [],
             note=data.get("note") or "",
+            incompatible=data.get("incompatible") or [],
         )
     except Exception as exc:
         log.warning("ошибка чтения сохранённого наряда %s: %s", store_code, exc)

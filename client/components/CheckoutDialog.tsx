@@ -99,7 +99,7 @@ export function CheckoutDialog({ ws, variant, basket, listOnly, close, login, re
   }
   function describe(line: Variant['stores'][number]['lines'][number]) {
     const product = ws.products.find(p => p.id === line.product_id);
-    return shoppingLine(line, product?.weight_g);
+    return shoppingLine(line, product?.weight_g, product?.name, product?.title);
   }
   function shoppingList(code: string) {
     const store = variant.stores.find(s => s.store_code === code);

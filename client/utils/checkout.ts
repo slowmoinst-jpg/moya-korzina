@@ -1,6 +1,7 @@
 import type { WorkspaceSnapshot } from '../types';
 import type { StoreCartQuote, StoreConnection, Variant } from '../../src/types';
 import { goods, qtyLabel, STORE_HOME_URLS } from '../../src/shared/format';
+import { nameWithPack } from '../../src/shared/packSize';
 import { KorzinaBridge } from '../device';
 
 export function connected(c?: StoreConnection) {
@@ -95,12 +96,10 @@ export function transferWarnings(part: Variant['stores'][number], prices: Worksp
 export function shoppingLine(
   line: {product_name: string; qty: number; unit: string},
   weight?: number | null,
+  ...names: (string | null | undefined)[]
 ) {
-  const title = line.product_name.trim();
-  const hasSize = /\d\s*(?:г|гр|кг|мл|л|л[.]|g|kg|ml|l)(?![a-zа-я])/iu.test(title);
-  const size = line.unit === 'pcs' && weight && weight > 0 && !hasSize
-    ? ' ' + weight.toLocaleString('ru-RU') + ' г' : '';
-  return title + size + ' — ' + qtyLabel(line.qty, line.unit);
+  const title = nameWithPack(line.product_name, line.unit, weight ?? null, ...names);
+  return title + ' — ' + qtyLabel(line.qty, line.unit);
 }
 
 // A changed basket needs a new total. Keep a fresh minimum for this address
