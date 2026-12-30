@@ -523,7 +523,10 @@ public class MainActivity {{
   static class View {{ String result="true", url="https://magnit.ru/"; int checks;
     String getUrl() {{ return url; }}
     void evaluateJavascript(String js, Consumer<String> done) {{ checks++; done.accept(result); }} }}
-  static class Button {{ String text="Стоп"; void setText(String text) {{ this.text=text; }} }}
+  static class Button {{ String text="Стоп"; void setText(String text) {{ this.text=text; }}
+    void setContentDescription(String text) {{}} }}
+  boolean reviewingStoreCart() {{ return false; }}
+  {method(source, "private void labelCartAction(")}
   static class CartRun {{ Object slot; String code="magnit", cartFrom; int chain; boolean stopped;
     String how="tap"; int put=1, manualSize, at;
     View view=new View(); JSONArray items=new JSONArray(), lines=new JSONArray(); }}
@@ -618,6 +621,75 @@ def test_magnit_login_stop_keeps_confirmed_lines_and_other_runs(tmp_path):
     from test_android_profile_isolation import run_java
 
     run_java(tmp_path, magnit_login_stop_harness())
+
+
+def test_cart_review_depends_on_the_actual_page_and_the_original_link(tmp_path):
+    from test_android_profile_isolation import method, run_java
+
+    source = MAIN.read_text(encoding="utf-8")
+    run_java(tmp_path, f'''import java.net.URL;
+public class MainActivity {{
+  static final String[][] CHAINS = {{{{"", "pyaterochka", "https://5ka.ru/"}},
+                       {{"", "perekrestok", "https://www.perekrestok.ru/"}},
+                       {{"", "magnit", "https://magnit.ru/"}}, {{"", "metro", "https://online.metro-cc.ru/"}},
+                       {{"", "dixy", "https://dixy.ru/"}}, {{"", "lenta", "https://lenta.com/"}}}};
+  int currentChain;
+  boolean loginMode;
+  String pageUrl, checkoutStartUrl;
+  Object cartRun;
+  static class Button {{
+    String text, hint;
+    void setText(String t) {{ text=t; }}
+    void setContentDescription(String h) {{ hint=h; }}
+  }}
+  Button cartBtn = new Button();
+  {method(source, "private static String pathOf(")}
+  {method(source, "private static String trimSlash(")}
+  {method(source, "private boolean reviewCartUrl(")}
+  {method(source, "private boolean reviewingStoreCart(")}
+  {method(source, "private static String checkoutUrl(")}
+  {method(source, "private String externalCartUrl(")}
+  {method(source, "private void labelCartAction(")}
+  void check(boolean expected) {{
+    labelCartAction();
+    if (!(expected ? "Обновить" : "Собрать").equals(cartBtn.text)
+        || expected != (cartBtn.hint != null)) throw new AssertionError(pageUrl);
+  }}
+  public static void main(String[] args) {{
+    MainActivity a = new MainActivity();
+    String[] carts = {{"https://5ka.ru/cart", "https://www.perekrestok.ru/cart",
+                      "https://magnit.ru/ecom/cart", "https://online.metro-cc.ru/cart/marketplace"}};
+    for (int i=0; i<carts.length; i++) {{
+      a.currentChain=i;
+      String home = carts[i].substring(0, carts[i].indexOf("/", 8)+1);
+      a.checkoutStartUrl=null;
+      a.pageUrl=home;
+      a.check(false);
+      a.pageUrl=carts[i]+"/?from=menu";
+      a.check(true);
+      if (a.externalCartUrl() != null) throw new AssertionError();
+      a.checkoutStartUrl=home;
+      a.check(true);
+      if (!checkoutUrl(i).equals(a.externalCartUrl())) throw new AssertionError();
+      a.loginMode=true; a.check(false); a.loginMode=false;
+      a.cartRun=new Object(); a.check(false); a.cartRun=null;
+      a.pageUrl=carts[i]+"/checkout"; a.check(false);
+      a.pageUrl=carts[(i+1)%carts.length]; a.check(false);
+      a.pageUrl=carts[i].replace(".ru/",".ru.example.com/"); a.check(false);
+      if (!home.equals(a.externalCartUrl())) throw new AssertionError();
+      a.pageUrl=carts[i].replace("https:", "http:"); a.check(false);
+      a.checkoutStartUrl=carts[i]+"?from=app";
+      a.pageUrl=home+"verify"; a.check(true);
+      if (!a.checkoutStartUrl.equals(a.externalCartUrl())) throw new AssertionError();
+    }}
+    a.currentChain=4; a.checkoutStartUrl=a.pageUrl="https://dixy.ru/"; a.check(false);
+    a.currentChain=5; a.checkoutStartUrl="https://lenta.com/cart?share=test";
+    a.pageUrl="https://example.org/login"; a.check(false);
+    if (!a.checkoutStartUrl.equals(a.externalCartUrl())) throw new AssertionError();
+    a.currentChain=-1; a.check(false);
+    if (a.externalCartUrl() != null) throw new AssertionError();
+  }}
+}}''')
 
 
 def test_separate_products_fees_and_payable_amount(cart_page):

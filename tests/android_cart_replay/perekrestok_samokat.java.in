@@ -7,6 +7,9 @@
         private static final String DEVICE = "fixture-perek-device";
         private boolean unauthDrop;
         private boolean ignoreDrop;
+        private String faultOperation = "";
+        private int faultStatus;
+        private boolean cancelOnFault;
 
         @Override
         void prepare(JSONObject input) throws Exception {
@@ -48,6 +51,29 @@
             return json(basket());
         }
 
+        private HttpRes changeWithFault(String operation, int next) throws Exception {
+            if ("readback".equals(faultOperation) && "delete".equals(operation)) {
+                setLive(next);
+                return raw(204, "");
+            }
+            if (operation.equals(faultOperation)) {
+                if (cancelOnFault) cancel = true;
+                if (faultStatus == 200 && "delete".equals(operation)) {
+                    setLive(next);
+                    JSONObject bad = basket();
+                    // The deletion succeeded but another item's amount is missing.
+                    bad.getJSONObject("content").getJSONArray("items").put(new JSONObject()
+                            .put("product", new JSONObject().put("masterData", new JSONObject().put("plu","900056"))));
+                    return json(bad);
+                }
+                // A 4xx rejection is definite in this fixture; other statuses can
+                // be received after the shop has applied the change.
+                if (faultStatus == 400 || faultStatus == 401) writes++; else setLive(next);
+                return raw(faultStatus, "{}");
+            }
+            return changeTo(next);
+        }
+
         @Override
         HttpRes reply(String method, String url, Map<String, String> headers, String body) throws Exception {
             String path = new URL(url).getPath();
@@ -56,11 +82,12 @@
                 return raw(401, "fixture: invalid synthetic session");
             }
             if ("GET".equals(method) && BASE.equals(path) && body == null) {
+                if ("readback".equals(faultOperation) && writes > 0) return raw(faultStatus, "{}");
                 return json(basket());
             }
             if ("PUT".equals(method) && (BASE + "/plu" + sku + "/plus").equals(path)) {
                 if (body == null || new JSONObject(body).length() != 0) return raw(400, "fixture: invalid plus body");
-                return changeTo(live + 1);
+                return changeWithFault("plus", live + 1);
             }
             if ("PUT".equals(method) && (BASE + "/plu" + sku + "/amount").equals(path)) {
                 if (body == null) return raw(400, "fixture: missing amount");
@@ -72,7 +99,7 @@
                 if (d != amount || amount <= 0 || amount % QUANTUM != 0 || amount / QUANTUM > Integer.MAX_VALUE) {
                     return raw(400, "fixture: invalid amount");
                 }
-                return changeTo((int) (amount / QUANTUM));
+                return changeWithFault("amount", (int) (amount / QUANTUM));
             }
             if (twoItems && "DELETE".equals(method) && (BASE + "/item/plu900055").equals(path)) {
                 if (cancel) throw new IllegalStateException("wrote an outdated deletion");
@@ -81,7 +108,7 @@
                 return json(basket());
             }
             if ("DELETE".equals(method) && (BASE + "/item/plu" + sku).equals(path) && body == null) {
-                return changeTo(0);
+                return changeWithFault("delete", 0);
             }
             return raw(404, "fixture: unexpected " + method + " " + path);
         }

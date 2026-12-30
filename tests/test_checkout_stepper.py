@@ -39,13 +39,13 @@ def test_pyat_cart_explains_missing_items_and_delivery_time_without_clicking(chr
         <button id="order" disabled onclick="taps.push('buy')">Оформить заказ</button>
     """))
     page.goto("https://5ka.ru/cart/")
-    assert page.evaluate(script) == "pyat-empty"
+    assert page.evaluate(script) == "cart-empty"
     page.locator("main").evaluate("n => n.innerText='Выберите время доставки\\nВаш заказ'")
     assert page.evaluate(script) == "pyat-time"
     page.locator("#order").evaluate("n=>n.disabled=false")
-    assert page.evaluate(script) == "pyat-cart"
+    assert page.evaluate(script) == "cart-ready"
     page.locator("main").evaluate("n => n.innerText='Проверьте подключение к интернету и повторите попытку'")
-    assert page.evaluate(script) == "pyat-unavailable"
+    assert page.evaluate(script) == "cart-unavailable"
     page.locator("main").evaluate("n => n.innerText='Подтвердите, что вы не робот'")
     assert page.evaluate(script) == "challenge"
     assert page.evaluate("taps") == []
@@ -93,6 +93,56 @@ def test_pyat_delivery_pause_takes_priority_and_never_changes_the_order(chromium
     assert page.evaluate(script) == ""
     assert page.evaluate("taps") == []
     page.close()
+
+
+@pytest.mark.parametrize("origin", ["https://www.perekrestok.ru", "https://perekrestok.ru"])
+def test_cross_cart_error_and_empty_state_do_not_trigger_a_repeat(chromium, origin):
+    script = _script("CHECKOUT_PAGE_JS").replace("%s", "false")
+    page = chromium.new_page(viewport={"width": 360, "height": 740})
+    page.route("**/*", lambda route: route.fulfill(content_type="text/html; charset=utf-8", body="""
+        <script>window.taps = []</script>
+        <main class="cart-container">
+          <h1>Корзина</h1>
+          <section>Проблемы с подключением<br>Проверьте интернет или попробуйте позже</section>
+          <button onclick="taps.push('retry')">Повторить</button>
+          <button onclick="taps.push('add')">Добавить</button>
+          <button onclick="taps.push('place')">Оформить заказ</button>
+        </main>
+    """))
+    try:
+        page.goto(origin + "/")
+        assert page.evaluate(script) == ""
+        page.evaluate("history.pushState({}, '', '/cart?from=menu')")
+        assert page.evaluate(script) == "cart-unavailable"
+        message = page.locator("section")
+        message.evaluate("n => n.innerText='Здесь пока пусто'")
+        assert page.evaluate(script) == "cart-empty"
+        message.evaluate("n => n.innerText='Здесь пока пусто\\nРазверните картинку'")
+        assert page.evaluate(script) == "challenge"
+        message.evaluate("n => n.innerText='Здесь пока пусто\\nПроблемы с подключением'")
+        assert page.evaluate(script) == "cart-unavailable"
+        message.evaluate("n => n.innerText='Здесь пока пусто\\nУкажите адрес доставки, чтобы увидеть товары'")
+        assert page.evaluate(script) == "address"
+        message.evaluate("n => n.innerText='Сборка и упаковка 59 ₽\\nИтого 1 042,95 ₽'")
+        assert page.evaluate(script) == "cart-ready"
+        message.evaluate("n => n.innerText='Корзина загружается'")
+        assert page.evaluate(script) == ""
+        page.evaluate("history.replaceState({}, '', '/cart/')")
+        message.evaluate("n => n.innerText='Здесь\\nпока\\u00a0пусто'")
+        assert page.evaluate(script) == "cart-empty"
+        page.evaluate("history.pushState({}, '', '/cart/checkout')")
+        assert page.evaluate(script) == ""
+        assert page.evaluate("taps") == []
+        # Chrome may upgrade an HTTP navigation to HTTPS before serving the fixture.
+        http = "(location => " + script + ")(new URL('http://www.perekrestok.ru/cart'))"
+        assert page.evaluate(http) == ""
+        for wrong in ("https://example.org/cart", "https://perekrestok.ru.example.org/cart",
+                      "https://www.perekrestok.ru:8443/cart"):
+            page.goto(wrong)
+            assert page.evaluate(script) == ""
+            assert page.evaluate("taps") == []
+    finally:
+        page.close()
 
 
 def test_dixy_cart_waits_for_the_panel_and_never_accepts_a_banner(chromium):
