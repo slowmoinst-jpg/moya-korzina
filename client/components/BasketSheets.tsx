@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef } from 'react';
 import {
   num,
+  qtyLabel,
   rub,
   stepForUnit,
   where,
@@ -152,7 +153,7 @@ export const SearchOverlaySheet: React.FC<SearchOverlaySheetProps> = ({
   const trimmed = query.trim();
   const title = replacing ? 'Подобрать аналог' : 'Добавить в корзину';
   const subtitle = replacing
-    ? `Вместо «${replacing.name}»${targetStoreName ? ` · ${where(targetStoreCode, targetStoreName)}` : ''}`
+    ? `${replacing.name} · ${qtyLabel(replacing.qty, replacing.unit)}. Заменим только там, где товара нет.`
     : targetStoreName
       ? `Подберём наличие ${where(targetStoreCode, targetStoreName)}`
       : connectedStoreCodes.length > 0
@@ -227,11 +228,7 @@ export const SearchOverlaySheet: React.FC<SearchOverlaySheetProps> = ({
                   <button
                     type="button"
                     className="bt sm"
-                    onClick={() => {
-                      const code = targetStoreCode;
-                      onClose();
-                      onOpenStoreCatalog(code);
-                    }}
+                    onClick={() => onOpenStoreCatalog(targetStoreCode)}
                   >
                     Открыть каталог {targetStoreName}
                   </button>
@@ -294,7 +291,7 @@ export const SearchOverlaySheet: React.FC<SearchOverlaySheetProps> = ({
                       <button
                         type="button"
                         className="ub-btn-dark sm"
-                        disabled={isRowBusy || !bestOffer}
+                        disabled={confirmingId !== null || !bestOffer}
                         onClick={() => bestOffer && onChooseReplacement(res, bestOffer.store_code)}
                       >
                         {isRowBusy ? '…' : 'Выбрать'}

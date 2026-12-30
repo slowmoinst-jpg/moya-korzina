@@ -646,6 +646,11 @@ def _plan(body: dict, shared: dict | None = None) -> dict:
     store = _store(body)
     background = bool(body.get("background"))
     picked = {k: v for k, v in body.items() if k in ("basket", "lines")}
+    has_expected = api._has_expected_products(picked.get("lines"))
+    if has_expected and (
+        not _report_basket_current(body) or not _report_order_current(body)
+    ):
+        raise ValueError("Корзина изменилась. Обновите данные и повторите.")
     found = (
         {"linked": 0, "recent": 0, "later": 0}
         if picked.get("lines") is not None
@@ -662,6 +667,9 @@ def _plan(body: dict, shared: dict | None = None) -> dict:
     # если у него не сохранился product_id. Такой наряд вообще не отдаём этой сети.
     if built.incompatible:
         raise ValueError(built.note)
+    if has_expected:
+        # Наличие или сама корзина могли измениться, пока считали наряд.
+        api._custom_plan_lines(picked, store)
     if store == "dixy":
         from app.connectors.dixy import cart_card_url
 
@@ -763,8 +771,13 @@ def _plan(body: dict, shared: dict | None = None) -> dict:
                 if getattr(line, "product_id", None) and line.product_id not in told
                 and _settled(db_path, store, line.product_id)
                 and not repo.confirmed_mapping(line.product_id, shop.id, real_only=True)]
+    has_fallbacks = _basket_has_fallbacks(picked)
+    # У выбранного запасного может быть настоящий артикул без свежей цены.
+    # Не выдаём сумму остальных позиций за стоимость всей такой корзины.
+    total = None if has_fallbacks and any(line.price is None for line in built.lines) else built.total
     res = {"ok": True, "store": store, "lines": rows, "unknown": [*built.unknown, *skipped_names], "rest": rest,
-           "total": built.total, "note": note, "linked": found["linked"],
+           "has_fallbacks": has_fallbacks,
+           "total": total, "note": note, "linked": found["linked"],
            "rules": rules(store, body.get("app_version")),
            # Позиции, которых сеть не знает: пусть их найдёт телефон поиском самой сети
            # (app/phonecart.py, SEARCH_LIMIT). Для сетей, куда сервер не пускают
@@ -822,6 +835,8 @@ def _plan(body: dict, shared: dict | None = None) -> dict:
     if full_stamp:
         res["stamp"] = full_stamp
         res["basket_complete"] = True
+    if has_expected:
+        api._custom_plan_lines(picked, store)
     return res
 
 
@@ -863,6 +878,7 @@ def plans(body: dict) -> dict:
         "resolved": {},
         "adopted": set(),
     }
+    requests = []
     for code in stores_clean:
         sub: dict[str, Any] = {"store": code, "background": background, "app_version": body.get("app_version")}
         if top_up:
@@ -875,6 +891,23 @@ def plans(body: dict) -> dict:
             sub["lines"] = body.get("lines")
         if code in drops_map and isinstance(drops_map[code], list):
             sub["drop"] = drops_map[code]
+        for field in ("basket_stamp", "order_run"):
+            if field in body:
+                sub[field] = body[field]
+        requests.append(sub)
+
+    # Весь пакет проверяем до первой сборки: иначе неподходящая вторая доля
+    # обнаружилась бы после поиска или записи настроек для первой сети.
+    from app import api
+
+    for sub in requests:
+        if api._has_expected_products(sub.get("lines")):
+            if not _report_basket_current(sub) or not _report_order_current(sub):
+                raise ValueError("Корзина изменилась. Обновите данные и повторите.")
+            api._custom_plan_lines(sub, sub["store"])
+
+    for sub in requests:
+        code = sub["store"]
         try:
             p = plan(sub, shared=shared)
             out_plans[code] = p
@@ -1198,6 +1231,21 @@ def _catalog_name(text: str) -> str | None:
                 continue
             return name
     return None
+
+
+def _basket_has_fallbacks(picked: dict) -> bool:
+    """В корзине задан запасной товар, даже если сейчас он не подставляется."""
+    raw_id = picked.get("basket")
+    if raw_id is None:
+        baskets = repo.list_baskets()
+        if not baskets:
+            return False
+        raw_id = baskets[0]["id"]
+    try:
+        basket_id = int(raw_id)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return any(item.get("fallback_product_id") for item in repo.basket_items(basket_id))
 
 
 def _basket_id(picked: dict) -> int | None:

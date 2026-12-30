@@ -98,11 +98,12 @@ import secrets
 import socket
 import threading
 import time
+from decimal import Decimal, InvalidOperation
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
-from app import cartplan, cartstatus, collector, config, repo, users
+from app import cartplan, cartstatus, chains, collector, config, repo, users
 from app.models import BasketLine
 
 log = logging.getLogger(__name__)
@@ -317,6 +318,12 @@ def _priced(lines: list[BasketLine], store_code: str) -> list[BasketLine]:
     for line in lines:
         if not line.product_id:
             continue
+        # Цена заглушки или другой подтверждённой карточки не является ценой
+        # реального SKU, который cartplan положит в наряд.
+        mapping = repo.confirmed_mapping(line.product_id, store.id) or {}
+        real_mapping = repo.confirmed_mapping(line.product_id, store.id, real_only=True) or {}
+        if not real_mapping.get("sku") or mapping.get("sku") != real_mapping.get("sku"):
+            continue
         # Тот же счёт, что у расчёта: весовой товар — по килограммам или упаковкам,
         # штучный — по цене полки, и только действующая цена (app/freshness.py).
         # Иначе сумма наряда спорила бы с «Результатом».
@@ -329,7 +336,6 @@ def _priced(lines: list[BasketLine], store_code: str) -> list[BasketLine]:
             # корзину, а человек видит «итог» в нашем окне. История хранит цену
             # упаковки, а found["value"] — вся позиция: 15.11.2026 три сырка Дикси
             # (209,97 ₽ против обычных 49,99 ₽ за штуку) выпали из наряда как «вдвое выше».
-            mapping = repo.confirmed_mapping(line.product_id, store.id) or {}
             shelf = (freshness.price_for(line.product_id, store.id, point_key=point) or {}).get("price")
             why = service.price_suspect(store_code, str(mapping.get("sku") or ""), shelf)
             if why:
@@ -339,12 +345,95 @@ def _priced(lines: list[BasketLine], store_code: str) -> list[BasketLine]:
     return lines
 
 
+def _has_expected_products(raw_lines: object) -> bool:
+    return isinstance(raw_lines, list) and any(
+        isinstance(raw, dict) and ("expected_product_id" in raw or "expected_sku" in raw)
+        for raw in raw_lines
+    )
+
+
+def _custom_plan_lines(body: dict, store_code: str) -> list[BasketLine]:
+    """Подготовить присланную долю и проверить ожидаемые товары до поиска и записи."""
+    raw_lines = body.get("lines")
+    if not isinstance(raw_lines, list):
+        raise Refused(400, "«lines» в запросе должен быть списком позиций")
+    if len(raw_lines) > MAX_PLAN_LINES:
+        raise Refused(400, f"в запросе {len(raw_lines)} позиций — в корзине столько не бывает")
+
+    try:
+        sent_basket = int(body["basket"]) if body.get("basket") is not None else None
+    except (TypeError, ValueError, OverflowError):
+        sent_basket = None
+
+    has_expected = _has_expected_products(raw_lines)
+    if not has_expected:
+        lines = [line for line in (_line_of(item) for item in raw_lines) if line]
+        return cartstatus.swap_lines(lines, repo.get_store(store_code), basket_id=sent_basket)
+
+    # Новый клиент указывает ожидаемый фактический товар. Нельзя принимать
+    # его строки из другой корзины, удваивать одну позицию или подменять её
+    # количество. Имя и единицу берём из проверенной строки корзины.
+    error = "Корзина или доступность товаров изменились. Обновите выбор и попробуйте снова."
+    if type(body.get("basket")) is not int or sent_basket is None or sent_basket <= 0:
+        raise Refused(409, error)
+    items = {int(item["product_id"]): item for item in repo.basket_items(sent_basket)}
+    lines = []
+    seen: set[int] = set()
+    for raw in raw_lines:
+        if not isinstance(raw, dict):
+            raise Refused(409, error)
+        pid = raw.get("product_id")
+        if type(pid) is not int or pid <= 0 or pid in seen or pid not in items:
+            raise Refused(409, error)
+        seen.add(pid)
+        item = items[pid]
+        preferred = str(item.get("preferred_store") or "").strip().lower()
+        if preferred and chains.is_active(preferred) and preferred != store_code:
+            raise Refused(409, error)
+        quantity = raw.get("qty")
+        if type(quantity) not in (int, float):
+            raise Refused(409, error)
+        try:
+            amount = Decimal(str(quantity))
+            actual_amount = Decimal(str(item["qty"]))
+        except (InvalidOperation, TypeError, ValueError):
+            raise Refused(409, error) from None
+        unit = str(item.get("unit") or "pcs")
+        if (not amount.is_finite() or amount <= 0 or amount != actual_amount
+                or raw.get("unit") != unit):
+            raise Refused(409, error)
+        expected = raw.get("expected_product_id")
+        if "expected_product_id" in raw and (type(expected) is not int or expected <= 0):
+            raise Refused(409, error)
+        sku = raw.get("expected_sku")
+        if "expected_sku" in raw and (type(sku) is not str or not sku.strip()):
+            raise Refused(409, error)
+        lines.append(BasketLine(product_id=pid, name=str(item["name"]), unit=unit,
+                                qty=float(item["qty"]), title=str(item.get("title") or "")))
+
+    store = repo.get_store(store_code)
+    selected = cartstatus.swap_lines(lines, store, basket_id=sent_basket)
+    if len(selected) != len(raw_lines):
+        raise Refused(409, error)
+    for raw, chosen in zip(raw_lines, selected):
+        if "expected_product_id" in raw and chosen.product_id != raw["expected_product_id"]:
+            raise Refused(409, error)
+        if "expected_sku" in raw:
+            mapping = repo.confirmed_mapping(chosen.product_id, store.id, real_only=True) if store else None
+            status_mapping = repo.confirmed_mapping(chosen.product_id, store.id) if store else None
+            if (not mapping or not status_mapping
+                    or str(mapping.get("sku") or "") != raw["expected_sku"]
+                    or str(status_mapping.get("sku") or "") != raw["expected_sku"]):
+                raise Refused(409, error)
+    return selected
+
+
 def _plan_lines(body: dict, store_code: str) -> tuple[list[BasketLine], str]:
     """Что класть в корзину: присланные позиции, названная корзина или последняя.
 
     Три источника, и порядок между ними не произволен. Присланные позиции —
-    самый точный ответ на «положи вот это», он не зависит от того, что человек
-    успел поменять в приложении. Номер корзины — обычный путь расширения.
+    самый точный ответ на «положи вот это». Когда указан ожидаемый товар или SKU,
+    строка и фактический товар сверяются с текущей корзиной. Номер корзины — обычный путь расширения.
     Последняя корзина — умолчание, и оно совпадает с тем, что человек видит на
     экране «Корзина»: список отсортирован по дате создания, и выбранной по
     умолчанию оказывается та же самая, первая.
@@ -354,17 +443,7 @@ def _plan_lines(body: dict, store_code: str) -> tuple[list[BasketLine], str]:
     """
     raw_lines = body.get("lines")
     if raw_lines is not None:
-        if not isinstance(raw_lines, list):
-            raise Refused(400, "«lines» в запросе должен быть списком позиций")
-        if len(raw_lines) > MAX_PLAN_LINES:
-            raise Refused(400, f"в запросе {len(raw_lines)} позиций — в корзине столько не бывает")
-        lines = [line for line in (_line_of(item) for item in raw_lines) if line]
-        # Запасной «если нет — беру это» ищем в той корзине, о которой наряд, если она названа.
-        try:
-            sent_basket = int(body["basket"]) if body.get("basket") is not None else None
-        except (TypeError, ValueError):
-            sent_basket = None
-        lines = cartstatus.swap_lines(lines, repo.get_store(store_code), basket_id=sent_basket)
+        lines = _custom_plan_lines(body, store_code)
         return _priced(lines, store_code), "В присланном списке нет ни одной позиции с названием."
 
     baskets = repo.list_baskets()

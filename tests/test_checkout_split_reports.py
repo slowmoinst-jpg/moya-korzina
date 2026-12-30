@@ -373,8 +373,9 @@ const total = stamp => optimize({lines, stores: [store], offers: new Map(), card
 console.log(JSON.stringify({
   fullConfirmed: confirmedCart(quote, full, 1),
   partConfirmed: confirmedCart(quote, part, 1),
-  fullLink: currentLink('vkusvill', quote, full, false, 1),
-  partLink: currentLink('vkusvill', quote, part, false, 1),
+  fullLink: currentLink('vkusvill', quote, full, false, 1, 1),
+  partLink: currentLink('vkusvill', quote, part, false, 1, 1),
+  differentBasketLink: currentLink('vkusvill', quote, part, false, 1, 2),
   fullTotal: total(full),
   partTotal: total(part),
 }));
@@ -386,6 +387,6 @@ console.log(JSON.stringify({
     )
     assert json.loads(result.stdout) == {
         "fullConfirmed": False, "partConfirmed": True,
-        "fullLink": None, "partLink": row.link,
+        "fullLink": None, "partLink": row.link, "differentBasketLink": None,
         "fullTotal": 200, "partTotal": 123,
     }

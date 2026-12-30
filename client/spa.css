@@ -3146,6 +3146,26 @@ a.cta {
 .picker-row .pic { width:42px; height:44px; flex:none; }
 .picker-row small { display:block; }
 .picker-row button { margin-left:auto; }
+.store-picker .picker-head { justify-content: space-between; }
+.store-picker .picker-head h2 { min-width: 0; overflow-wrap: anywhere; }
+.store-picker .picker-head .ibtn, .store-picker input, .store-picker .picker-row button { flex: none; }
+.store-picker .picker-row .ub-btn-dark { width: auto; padding-inline: 10px; min-height: 44px; }
+.picker-context, .picker-error { color: var(--ink2); font-size: 13px; line-height: 1.35; overflow-wrap: anywhere; }
+.picker-error { color: var(--warn); }
+.store-picker .picker-list { min-height: 0; overscroll-behavior: contain; }
+.ub-remove-fallback {
+  background: none; border: 0; color: var(--ink); font: inherit; font-size: 13px;
+  text-decoration: underline; text-underline-offset: 3px; padding: 5px 0;
+  min-height: 44px; text-align: left; cursor: pointer; overflow-wrap: anywhere;
+}
+.ub-split-row .ub-remove-fallback { grid-column: 2 / -1; justify-self: start; align-self: flex-start; }
+.ub-tile .ub-remove-fallback { font-size: 12px; text-align: center; }
+.ub-miss-sug-box > .ub-btn-ghost { min-height: 44px; height: auto; white-space: normal; }
+.store-picker .ub-search-inp { padding-inline: 12px; }
+@media (max-height: 500px) {
+  .store-picker[open] { max-height: calc(100dvh - 16px); gap: 6px; padding: 10px 12px; }
+  .picker-context { max-height: 4.05em; overflow: auto; }
+}
 
 .spa-warn-head {
   width: 100%;

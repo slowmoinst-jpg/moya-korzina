@@ -1,5 +1,5 @@
 import { CheckoutDialog } from './components/CheckoutDialog';
-import { connected, storeKey, orderLines, minimumsAfterEdit } from './utils/checkout';
+import { collectionContext, connected, storeKey, orderLines, minimumsAfterEdit, quotesForBasket } from './utils/checkout';
 import { ApkUpdateBanner } from './components/ApkUpdateBanner';
 import { MobileTabs } from './components/MobileTabs';
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -27,12 +27,14 @@ import {
   getActiveBasket,
   getActiveBasketItems,
   getHabitsClient,
+  movedWorkspace,
   groupOrdersByMonth,
 } from './engine';
 import { reportFromCollection } from './utils/unconfirmed';
 import { addTopupToBasket, type TopupSuggestion } from './utils/unifiedBasket';
 import { computeCollectionBudgetMs } from './utils/collectionBudget';
 import { availableWorkspace } from './utils/availableStores';
+import { assignFallback, targetMatches, type ReplacementTarget } from './utils/replacement';
 import { readRecovery, RecoverySessionError } from './utils/serverRecovery';
 import { isAvailableStore } from '../src/shared/storeAvailability';
 import { BasketScreen } from './screens/BasketScreen';
@@ -163,7 +165,8 @@ export const App: React.FC = () => {
       }
       prices[id] = valid;
     }
-    const storeQuotes = { ...activeWorkspace.storeQuotes };
+    const storeQuotes = quotesForBasket(activeWorkspace.storeQuotes, getActiveBasket(current)?.id);
+    if (Object.keys(storeQuotes).length !== Object.keys(activeWorkspace.storeQuotes ?? {}).length) filtered = true;
     for (const code of KorzinaBridge.cartReviews(current.lastBasketId, current.basketStamp)) {
       if (storeQuotes[code]) {
         delete storeQuotes[code];
@@ -521,7 +524,9 @@ export const App: React.FC = () => {
         let next = updater(prev);
         if (prev.lastBasketId !== next.lastBasketId || prev.basketItems !== next.basketItems ||
             prev.address !== next.address || String(prev.point) !== String(next.point)) {
-          next = { ...next, basketMinimums: minimumsAfterEdit(prev, next), basketStamp: null, storeQuotes: {} };
+          next = { ...next, basketMinimums: minimumsAfterEdit(prev, next), basketStamp: null, storeQuotes: {},
+            fallbacks: prev.lastBasketId === next.lastBasketId && prev.address === next.address &&
+              String(prev.point) === String(next.point) ? next.fallbacks : null };
           pricesVersionRef.current = null;
         }
         scheduleSaveCachedSnapshot(next);
@@ -637,6 +642,7 @@ export const App: React.FC = () => {
         pricesVersion: pricesVersionRef.current,
         allowReauth: !recoveryBlocked.current,
       });
+      live.storeQuotes = quotesForBasket(live.storeQuotes, requestedBasket);
       if (requestedBasket !== activeBasketIdRef.current || requestedPhone !== loadCachedAuth()?.phone) return;
       if (readOwner !== profile.current || readRevision !== revision.current ||
           isSyncDirty(requestedPhone) || requestId <= appliedRead.current) return;
@@ -673,6 +679,7 @@ export const App: React.FC = () => {
           storeQuotes: live.storeQuotes,
           connections: { ...prev.connections, ...live.connections },
           prices: live.prices ? { ...prev.prices, ...live.prices } : prev.prices,
+          fallbacks: live.fallbacks?.basketId === getActiveBasket(prev)?.id ? live.fallbacks : null,
           storePerks: { ...(prev.storePerks || {}), ...live.storePerks },
           basketStamp: live.basketStamp || prev.basketStamp || null,
           syncedAt: live.syncedAt,
@@ -755,6 +762,7 @@ export const App: React.FC = () => {
               ...prev, storeQuotes: live.storeQuotes,
               connections: { ...prev.connections, ...live.connections },
               prices: live.prices ? { ...prev.prices, ...live.prices } : prev.prices,
+              fallbacks: live.fallbacks?.basketId === getActiveBasket(prev)?.id ? live.fallbacks : null,
               storePerks: { ...(prev.storePerks || {}), ...live.storePerks },
               basketStamp: live.basketStamp || prev.basketStamp || null, syncedAt: live.syncedAt,
             };
@@ -917,21 +925,11 @@ export const App: React.FC = () => {
           updateCollection(checking);
           return;
         }
-        const chains = PHONE_CHAINS.map((code) => ({
-          code,
-          login: connected(ws.connections[code]) ? 'in' : 'connect',
-          cookies: code === 'magnit' ? ['mg_at'] : [],
-          sent: false,
-        }));
-
         lastCollectedKeyRef.current = `${basketStamp}::${checking.stamp}::${connectedSig}`;
         const result = KorzinaBridge.collect({
-          basket: activeBasketId,
-          stamp: checking.stamp,
-          address: ws.address || '',
-          point: ws.point,
+          ...collectionContext(ws, activeBasketId, checking.stamp),
+          preserve_order: started <= 0,
           budget_ms: remaining,
-          chains,
         }) as { starting?: string[] } | null;
         const busy = KorzinaBridge.busy();
         checking.starting = (result?.starting || [...new Set([...busy.going, ...busy.soon])]).filter(isAvailableStore);
@@ -1136,8 +1134,18 @@ export const App: React.FC = () => {
     [commitWorkspace]
   );
 
+  const handleSetFallback = useCallback(
+    (target: ReplacementTarget, choice: SearchResultItem | null, store?: string) => {
+      const current = rawWorkspaceRef.current;
+      if (!current || !targetMatches(current, target)) return false;
+      commitWorkspace(prev => assignFallback(prev, target, choice, store));
+      return true;
+    },
+    [commitWorkspace]
+  );
+
   const handleAddFromSearch = useCallback(
-    (res: SearchResultItem, store?: string, replaceId?: number) => {
+    (res: SearchResultItem, store?: string) => {
       commitWorkspace((prev) => {
         const { next, basketId } = ensureBasket(prev);
         const exists = next.products.some((p) => p.id === res.product.id);
@@ -1150,17 +1158,12 @@ export const App: React.FC = () => {
           },
         };
         const key = String(basketId);
-        const oldList = next.basketItems[key] || [];
-        const replaced = replaceId === undefined ? undefined : oldList.find(row => row.product_id === replaceId);
-        if (replaceId !== undefined && !replaced) return prev;
-        const qty = replaced?.qty ?? 1;
-        const list = oldList.filter(row => row.product_id !== replaceId);
+        const list = [...(next.basketItems[key] || [])];
         const idx = list.findIndex((i) => i.product_id === res.product.id);
         if (idx !== -1) {
-          list[idx] = { ...list[idx], qty: Math.round((list[idx].qty + qty) * 1000) / 1000,
-            preferred_store: replaced && store ? store : list[idx].preferred_store };
+          list[idx] = { ...list[idx], qty: Math.round((list[idx].qty + 1) * 1000) / 1000 };
         } else {
-          list.push({ basket_id: basketId, product_id: res.product.id, preferred_store: store, qty });
+          list.push({ basket_id: basketId, product_id: res.product.id, preferred_store: store, qty: 1 });
         }
         return {
           ...next,
@@ -1351,7 +1354,7 @@ export const App: React.FC = () => {
 
   const handleSaveAddress = useCallback(
     (address: string | null, point: [number, number] | null) => {
-      commitWorkspace((prev) => ({ ...prev, address, point }));
+      commitWorkspace((prev) => movedWorkspace(prev, address, point));
     },
     [commitWorkspace]
   );
@@ -1694,6 +1697,7 @@ export const App: React.FC = () => {
         onPickPlace={pickPlace}
         onToggleApplyBonuses={handleToggleApplyBonuses}
         onAddFromSearch={handleAddFromSearch}
+        onSetFallback={handleSetFallback}
         onAddHabit={handleAddHabit}
         onAddTopupProduct={handleAddTopupProduct}
         onClearBasket={handleClearBasket}

@@ -73,6 +73,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 
+from app import chains
 from app.carttotal import NETWORK, OURS, Total
 
 log = logging.getLogger(__name__)
@@ -400,15 +401,16 @@ def bump_link_rev() -> int:
         return nxt
 
 
-def _stamp(items, link_rev: int = 0, *, address: str = "", point: str = "", destination_rev: str = "") -> str:
+def _stamp(items, link_rev: int = 0, *, address: str = "", point: str = "", destination_rev: str = "",
+           preferred_baseline: list[tuple[int, str]] | None = None) -> str:
     """Отпечаток корзины: другой состав — другая ссылка-корзина.
 
-    Запасной товар входит в кортеж позиции только когда он задан, чтобы отпечатки
-    корзин без запасных не поменялись. При ненулевой ревизии привязок (link_rev)
-    она подмешивается в тот же 12-значный hex-хеш, чтобы формат штампа оставался
-    совместим с проверкой _stamp_text на телефоне и сервере.
+    Запасной товар входит в отпечаток, когда задан. Для старой корзины исходный
+    набор закреплений не меняет прежний stamp, а любое отличие от него учитывается,
+    в том числе снятие последнего закрепления. Формат — прежний 12-значный hex.
     """
     rows = []
+    preferences = []
     for i in items:
         pid = int(i["product_id"])
         qty = round(float(i.get("qty") or 0), 3)
@@ -417,8 +419,16 @@ def _stamp(items, link_rev: int = 0, *, address: str = "", point: str = "", dest
             rows.append((pid, qty, int(fb)))
         else:
             rows.append((pid, qty))
+        preferred = i.get("preferred_store")
+        if isinstance(preferred, str):
+            preferred = preferred.strip().lower()
+            if preferred and chains.is_active(preferred):
+                preferences.append((pid, preferred))
     pairs = sorted(rows)
     payload = repr(pairs) if not link_rev else repr((pairs, "link_rev", int(link_rev)))
+    preferences.sort()
+    if preferences != (preferred_baseline or []):
+        payload = repr((payload, "preferred_store", preferences))
     # Цена и набор доступных товаров зависят от места доставки. Сохраняем
     # прежний формат для профилей, в которых адрес ещё не выбирали.
     # Ревизия отличает возвращение в ту же точку от непрерывной сессии.
@@ -429,11 +439,31 @@ def _stamp(items, link_rev: int = 0, *, address: str = "", point: str = "", dest
 
 def stamp_of(basket_id: int) -> str:
     """Отпечаток корзины по её номеру. По нему телефон видит, менялась ли она с прошлой сборки."""
-    from app import location, repo
+    from app import db, location, repo
 
+    raw_baseline = repo.get_setting(db.PREFERRED_BASELINE_PREFIX + str(int(basket_id)))
+    baseline = None
+    if raw_baseline is not None:
+        try:
+            saved = json.loads(raw_baseline)
+            if not isinstance(saved, list):
+                raise ValueError("invalid preferred baseline")
+            baseline = []
+            for pair in saved:
+                if (not isinstance(pair, list) or len(pair) != 2 or type(pair[0]) is not int
+                        or pair[0] <= 0 or not isinstance(pair[1], str) or not pair[1].strip()):
+                    raise ValueError("invalid preferred baseline")
+                code = pair[1].strip().lower()
+                if chains.is_active(code):
+                    baseline.append((pair[0], code))
+            baseline.sort()
+        except (TypeError, ValueError):
+            # Повреждённый снимок не должен незаметно вернуть прежний stamp.
+            baseline = [(-1, "invalid")]
     return _stamp(repo.basket_items(int(basket_id)), link_rev=_link_rev(),
                   address=location.address() or "", point=location.point_key() or "",
-                  destination_rev=repo.get_setting(location.KEY_DESTINATION_REV) or "")
+                  destination_rev=repo.get_setting(location.KEY_DESTINATION_REV) or "",
+                  preferred_baseline=baseline)
 
 
 def basket_is_current(basket_id: int | None, stamp: str) -> bool:

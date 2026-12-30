@@ -135,6 +135,8 @@ class Basket:
     total: float | None = None
     minimal: float | None = None
     raw: dict = field(default_factory=dict)
+    # None — объект собран вызывающим вручную; сетевой разбор всегда ставит bool.
+    schema_valid: bool | None = None
 
     @property
     def count(self) -> int:
@@ -143,9 +145,15 @@ class Basket:
 
 def _basket(payload: dict) -> Basket:
     """Ответ сети -> корзина. Чужая форма, поэтому каждое поле необязательно."""
-    data = payload.get("data") if isinstance(payload, dict) else None
+    wrapped = isinstance(payload, dict) and "data" in payload
+    data = payload.get("data") if wrapped else None
+    wrapper_valid = not wrapped or isinstance(data, dict)
     if not isinstance(data, dict):
         data = payload if isinstance(payload, dict) else {}
+    articles = data.get("articles")
+    unavailable = data.get("unavailable_articles")
+    schema_valid = (wrapper_valid and isinstance(articles, list)
+                    and all(isinstance(row, dict) for row in articles))
 
     def num(value: Any) -> float | None:
         try:
@@ -155,11 +163,12 @@ def _basket(payload: dict) -> Basket:
 
     return Basket(
         user_hash=str(data.get("user_hash") or "") or None,
-        lines=[r for r in (data.get("articles") or []) if isinstance(r, dict)],
-        unavailable=[r for r in (data.get("unavailable_articles") or []) if isinstance(r, dict)],
+        lines=[r for r in articles if isinstance(r, dict)] if isinstance(articles, list) else [],
+        unavailable=[r for r in unavailable if isinstance(r, dict)] if isinstance(unavailable, list) else [],
         total=num(data.get("total_cost")),
         minimal=num(data.get("minimal_cost")),
         raw=data,
+        schema_valid=schema_valid,
     )
 
 

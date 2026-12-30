@@ -1726,12 +1726,11 @@ public class MainActivity extends Activity {
             if (json == null || json.trim().isEmpty()) return false;
             try {
                 final JSONObject payload = new JSONObject(json);
-                final String stamp = payload.optString("stamp", "");
-                final JSONObject collected = lastCollect;
+                final JSONObject previous = lastCollect;
+                final JSONObject collected = checkoutContext(previous, payload);
+                payload.remove("context"); // адрес и подключения не пишем в сохранённый выбор
                 JSONObject stores = payload.optJSONObject("stores");
-                if (stamp.isEmpty() || collected == null || stores == null || stores.length() == 0
-                        || !stamp.equals(collected.optString("stamp"))
-                        || payload.optInt("basket", -1) != collected.optInt("basket", -2)) return false;
+                if (collected == null || stores == null || stores.length() == 0) return false;
                 Iterator<String> codes = stores.keys();
                 while (codes.hasNext()) {
                     String code = codes.next();
@@ -1752,7 +1751,7 @@ public class MainActivity extends Activity {
                 final long until = SystemClock.uptimeMillis() + 1400;
                 handler.post(() -> {
                     try {
-                        if (epoch != PROFILE_EPOCH.get() || lastCollect != collected || currentChain >= 0 || !bridgeAllowed()
+                        if (epoch != PROFILE_EPOCH.get() || lastCollect != previous || currentChain >= 0 || !bridgeAllowed()
                                 || SystemClock.uptimeMillis() > until) return;
                         memory().edit().putString("order.current", payload.toString()).apply();
                         decide(collected);
@@ -3725,7 +3724,8 @@ public class MainActivity extends Activity {
                 final String ck = planCacheKey(r.basket, r.stamp, r.code);
                 JSONObject cached = prefetchedPlans.remove(ck);
                 Long at = prefetchedPlanAt.remove(ck);
-                if (cached != null && at != null && (SystemClock.uptimeMillis() - at) < PLAN_PREFETCH_TTL_MS) {
+                if (cached != null && !cached.optBoolean("has_fallbacks") && at != null
+                        && (SystemClock.uptimeMillis() - at) < PLAN_PREFETCH_TTL_MS) {
                     r.planAt = SystemClock.uptimeMillis();
                     applyPlanJson(r, cached, then);
                     return true;
@@ -3740,7 +3740,8 @@ public class MainActivity extends Activity {
                         if (!alive(r)) return;
                         JSONObject p = prefetchedPlans.remove(ck);
                         Long pAt = prefetchedPlanAt.remove(ck);
-                        if (p != null && pAt != null && (SystemClock.uptimeMillis() - pAt) < PLAN_PREFETCH_TTL_MS) {
+                        if (p != null && !p.optBoolean("has_fallbacks") && pAt != null
+                                && (SystemClock.uptimeMillis() - pAt) < PLAN_PREFETCH_TTL_MS) {
                             r.planAt = SystemClock.uptimeMillis();
                             applyPlanJson(r, p, then);
                         } else {
@@ -7092,6 +7093,15 @@ public class MainActivity extends Activity {
      * запуск — через DEBOUNCE_MS после последней правки.
      */
     private JSONObject decide(JSONObject payload) {
+        JSONObject order = getOrderCurrent();
+        // Если при запуске поменялись данные сервера, замену или долю подтверждает
+        // покупатель. Сохранённый выбор остаётся до его действия.
+        if (lastCollect == null && holdSelectionOnOpen(order, payload)) {
+            JSONObject idle = new JSONObject();
+            try { idle.put("starting", new JSONArray()).put("skip", new JSONObject()); }
+            catch (Exception ignored) { }
+            return idle;
+        }
         // Та же корзина с другим отпечатком — её правили; без «правки по касанию» так приходит новый товар.
         final boolean changed = lastCollect != null && !lastCollect.optString("stamp", "").isEmpty()
                 && lastCollect.optInt("basket", -1) == payload.optInt("basket", -2)
@@ -7105,7 +7115,6 @@ public class MainActivity extends Activity {
         JSONObject skip = new JSONObject();
         final String stamp = payload.optString("stamp", "");
         final int basket = payload.optInt("basket", -1);
-        JSONObject order = getOrderCurrent();
         if (order != null && !matchesOrder(order, basket, stamp)) {
             // Другая корзина с тем же составом — тоже другой заказ.
             memory().edit().remove("order.current").apply();
@@ -7233,7 +7242,7 @@ public class MainActivity extends Activity {
         // другой правки.
         Set<String> started = new HashSet<>();
         for (int i = 0; i < starting.length(); i++) started.add(starting.optString(i));
-        if (order == null && started.size() >= 2) {
+        if (order == null && !payload.optBoolean("has_fallbacks") && started.size() >= 2) {
             prefetchBatchPlans(basket, stamp, new ArrayList<>(started));
         }
         long now = SystemClock.uptimeMillis();
@@ -8187,6 +8196,8 @@ public class MainActivity extends Activity {
             SharedPreferences m = memory();
             if (System.currentTimeMillis() - m.getLong("planAt." + code, 0) > PLAN_MS) return null;
             JSONObject plan = new JSONObject(m.getString("plan." + code, "{}"));
+            // Остаток в сети меняет выбор аналога даже при прежнем составе списка.
+            if (plan.optBoolean("has_fallbacks")) return null;
             return stamp.equals(plan.optString("stamp", "-")) && basket == plan.optInt("basket", -2) ? plan : null;
         } catch (Exception e) {
             return null;
@@ -8207,6 +8218,7 @@ public class MainActivity extends Activity {
                 return noPlan(m.getLong("planAt." + code, 0) == 0 ? "наряда в памяти нет" : "наряд в памяти старше 6 ч");
             }
             JSONObject plan = new JSONObject(m.getString("plan." + code, "{}"));
+            if (plan.optBoolean("has_fallbacks")) return noPlan("наличие исходного товара нужно проверить заново");
             String verb = c.optString("verb", "");
             int pid = c.optInt("pid", 0);
             if (pid <= 0) return noPlan("нет номера товара");
@@ -9816,6 +9828,24 @@ public class MainActivity extends Activity {
                 && stamp.equals(order.optString("stamp", ""));
     }
 
+    private static boolean holdSelectionOnOpen(JSONObject order, JSONObject view) {
+        return order != null && view.optBoolean("preserve_order")
+                && (view.optBoolean("has_fallbacks")
+                    || !matchesOrder(order, view.optInt("basket", -1), view.optString("stamp", "")));
+    }
+
+    /** После обновления и возврата с сайта просмотр не запускает сборку.
+     * При нажатии на кнопку можно принять данные экрана, если фон ещё не начинал работу. */
+    private static JSONObject checkoutContext(JSONObject previous, JSONObject choice) {
+        JSONObject view = previous != null ? previous : choice.optJSONObject("context");
+        String stamp = choice.optString("stamp", "");
+        int basket = choice.optInt("basket", -1);
+        if (view == null || basket <= 0 || stamp.isEmpty() || basket != view.optInt("basket", -2)
+                || !stamp.equals(view.optString("stamp", ""))) return null;
+        JSONArray chains = view.optJSONArray("chains");
+        return chains != null && chains.length() > 0 ? view : null;
+    }
+
     /** Сравнить переданные вручную позиции с долей выбранного заказа. */
     private static boolean sameOrderLines(JSONArray left, JSONArray right) {
         if (left == null || right == null || left.length() == 0 || left.length() != right.length()) return false;
@@ -9832,6 +9862,8 @@ public class MainActivity extends Activity {
             for (int j = 0; j < right.length(); j++) {
                 JSONObject other = right.optJSONObject(j);
                 if (!used[j] && other != null && id == other.optLong("product_id", -1)
+                        && line.optLong("expected_product_id", 0) == other.optLong("expected_product_id", 0)
+                        && line.optString("expected_sku", "").equals(other.optString("expected_sku", ""))
                         && qty == other.optDouble("qty", Double.NaN)
                         && unit.equals(other.optString("unit", ""))) {
                     used[j] = true;

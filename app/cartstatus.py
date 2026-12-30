@@ -211,9 +211,13 @@ def swap_lines(lines: list, store: Any, basket_id: int | None = None) -> list:
             out.append(line)
             continue
 
-        # Для наряда нужен настоящий артикул сети
+        # Статус запасного проверен по последнему подтверждённому сопоставлению.
+        # Нельзя использовать вместо него другую, старую реальную карточку:
+        # её наличие статус выше не подтверждал.
         mapping = repo.confirmed_mapping(fb_id, st.id, real_only=True)
-        if not mapping:
+        status_mapping = repo.confirmed_mapping(fb_id, st.id)
+        if (not mapping or not mapping.get("sku") or not status_mapping
+                or mapping.get("sku") != status_mapping.get("sku")):
             out.append(line)
             continue
 

@@ -26,6 +26,7 @@ import {
 } from '../components/BasketSheets';
 import { ChainMark, Icon, MoneyWhole, ProductPic } from '../components/Icons';
 import { StoreProductPicker } from '../components/StoreProductPicker';
+import { canChoose, checkedChoice, replacementTarget, targetMatches, type ReplacementTarget } from '../utils/replacement';
 import { KorzinaBridge } from '../device';
 import {
   buildStorePartMeta,
@@ -75,7 +76,8 @@ interface BasketScreenProps {
   onUpdateQty: (productId: number, nextQty: number) => void;
   onPickPlace: (placeIndex: number) => void;
   onToggleApplyBonuses?: (next: boolean) => void;
-  onAddFromSearch: (item: SearchResultItem, store?: string, replaceId?: number) => void;
+  onAddFromSearch: (item: SearchResultItem, store?: string) => void;
+  onSetFallback: (target: ReplacementTarget, choice: SearchResultItem | null, store?: string) => boolean;
   onAddHabit: (habit: HabitItem) => void;
   onAddTopupProduct?: (item: TopupSuggestion, storeCode: string) => void;
   onClearBasket?: () => void;
@@ -107,6 +109,7 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
   onPickPlace,
   onToggleApplyBonuses,
   onAddFromSearch,
+  onSetFallback,
   onAddHabit,
   onAddTopupProduct,
   onClearBasket,
@@ -151,13 +154,15 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
   const menuRef = useRef<HTMLDivElement>(null);
   const tileTimerRef = useRef<number | null>(null);
   const searchRequestRef = useRef(0);
-  const applying = useRef(false);
+  const choosing = useRef<ReplacementTarget | null>(null);
+  const applying = useRef<ReplacementTarget | null>(null);
   const workspace = useRef(ws);
   workspace.current = ws;
 
 
   useEffect(() => {
     return () => {
+      applying.current = null;
       if (tileTimerRef.current) window.clearTimeout(tileTimerRef.current);
     };
   }, []);
@@ -188,14 +193,11 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
 
   // Close active sheets/dropdown on Escape
   useEffect(() => {
-    if (!pickerOpen && !receiptOpen && !searchOpen && !menuOpen) return;
+    if (!pickerOpen && !receiptOpen && !searchOpen && !catalog && !menuOpen) return;
     const onKey = (ev: KeyboardEvent) => {
       if (ev.key !== 'Escape') return;
-      if (searchOpen) {
-        setReplacing(null);
-        setSearchTargetStore(null);
-        setQuery('');
-        setSearchOpen(false);
+      if (searchOpen || catalog) {
+        closeSearch();
       } else if (receiptOpen) {
         setReceiptOpen(false);
       } else if (pickerOpen) {
@@ -207,7 +209,7 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [pickerOpen, receiptOpen, searchOpen, menuOpen]);
+  }, [pickerOpen, receiptOpen, searchOpen, catalog, menuOpen]);
 
   const storesByCode = useMemo(
     () => new Map(ws.stores.map((s) => [s.code, s])),
@@ -320,7 +322,14 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
     return best;
   };
 
+  const cancelChoice = () => {
+    applying.current = null;
+    setConfirmingId(null);
+    setSearchError('');
+  };
+
   const handleSearchChange = (next: string) => {
+    cancelChoice();
     searchRequestRef.current += 1;
     setSearchResults([]);
     setSearchError('');
@@ -329,6 +338,7 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
   };
 
   const openAddSearch = (storeCode: string | null) => {
+    choosing.current = null;
     setReplacing(null);
     setSearchTargetStore(storeCode);
     setPickerOpen(false);
@@ -339,8 +349,9 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
   };
 
   const openReplacementSearch = (item: BasketItemView, storeCode?: string) => {
+    choosing.current = replacementTarget(ws, item);
     setReplacing(item);
-    setSearchTargetStore(storeCode || chosen?.stores[0]?.store_code || null);
+    setSearchTargetStore(item.preferredStore || storeCode || chosen?.stores[0]?.store_code || null);
     setPickerOpen(false);
     setReceiptOpen(false);
     setSearchOpen(true);
@@ -355,11 +366,17 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
   };
 
   const closeSearch = () => {
+    choosing.current = null;
+    setCatalog(null);
     setReplacing(null);
     setSearchTargetStore(null);
     handleSearchChange('');
     setSearchOpen(false);
   };
+
+  useEffect(() => {
+    if (choosing.current && !targetMatches(ws, choosing.current)) closeSearch();
+  }, [ws]);
 
   const stepItem = (productId: number, currentQty: number, unit: 'pcs' | 'kg', delta: number) => {
     const step = stepForUnit(unit);
@@ -497,7 +514,7 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
 
   const visibleSearchResults = replacing
     ? searchResults.filter((row) =>
-        Object.keys(row.prices).some((code) => scopeCodes.includes(code))
+        scopeCodes.some(code => canChoose(ws, { item: replacing }, row, code))
       )
     : searchResults;
 
@@ -516,43 +533,62 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
     confirmKey?: number
   ) => {
     if (!targetItem || applying.current) return;
-    const request = searchRequestRef.current;
+    const inDialog = targetItem === replacing;
+    const target = inDialog ? choosing.current : replacementTarget(ws, targetItem);
+    if (!target || !targetMatches(ws, target)) return;
+    const request = { ...target };
     const keyId = confirmKey ?? targetItem.product_id;
-    applying.current = true;
+    applying.current = request;
     setConfirmingId(keyId);
     setReplaceError(null);
     try {
-      const isKnownLocalProduct = row.product.id > 0 && productsById.has(row.product.id);
-      const accepted =
-        ws.isDemo || isKnownLocalProduct
-          ? row
-          : await confirmReplacement(row, store, targetItem.product_id);
-      if (request !== searchRequestRef.current && targetItem === replacing) return;
-      onAddFromSearch(accepted, store, targetItem.product_id);
-      onNotify(`Замена выбрана: ${accepted.product.title || accepted.product.name}`);
-      if (targetItem === replacing) {
-        closeSearch();
-      }
+      if (!canChoose(ws, target, row, store)) throw { status: 409 };
+      const known = productsById.get(row.product.id);
+      const local = ws.prices[String(row.product.id)]?.[store];
+      const confirmed = known && local && local.sku === row.prices[store].sku &&
+        canChoose(ws, target, { ...row, product: known, prices: { [store]: local } }, store);
+      const accepted = ws.isDemo || confirmed ? row : await confirmReplacement(row, store, targetItem.product_id);
+      const current = workspace.current;
+      if (applying.current !== request || !targetMatches(current, target)) return;
+      if (!checkedChoice(current, target, row, accepted, store)) throw { status: 409 };
+      if (!onSetFallback(target, accepted, store)) return;
+      onNotify(`Если нет в наличии, возьмём «${accepted.product.title || accepted.product.name}»`);
+      if (inDialog) closeSearch();
     } catch (error) {
-      if (request !== searchRequestRef.current && targetItem === replacing) return;
+      if (applying.current !== request || !targetMatches(workspace.current, target)) return;
       const stale = (error as { status?: number }).status === 409;
       const msg = stale
         ? 'Магазин не подтвердил наличие этого товара — выберите другой аналог'
         : 'Не удалось проверить наличие — попробуйте ещё раз';
-      if (targetItem === replacing) {
+      if (inDialog) {
         if (stale) setSearchResults((rows) => rows.filter((r) => r.product.id !== row.product.id));
         setSearchError(msg);
       } else {
         setReplaceError({ id: targetItem.product_id, text: msg });
       }
     } finally {
-      applying.current = false;
-      setConfirmingId(null);
+      if (applying.current === request) {
+        applying.current = null;
+        setConfirmingId(null);
+      }
     }
   };
 
   const toggleStoreCollapse = (code: string) => {
     setCollapsedStores((prev) => ({ ...prev, [code]: !prev[code] }));
+  };
+
+  const fallbackControl = (item: BasketItemView, selected = false) => {
+    if (!item.fallback_product_id) return null;
+    const alt = productsById.get(item.fallback_product_id);
+    return <>
+      {!selected && <div className="ub-pack-note">{alt ? 'Если нет, возьмём «' + (alt.title || alt.name) + '»' : 'Замена недоступна'}</div>}
+      <button type="button" className="ub-remove-fallback" onClick={e => {
+        e.stopPropagation();
+        const original = byId.get(item.product_id);
+        if (original && onSetFallback(replacementTarget(ws, original), null)) onNotify('Замена отменена');
+      }}>Убрать замену</button>
+    </>;
   };
 
   const renderMissingSection = (storeCode?: string) => {
@@ -567,6 +603,10 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
 
         {missingItems.map((item) => {
           const isLastUnit = item.qty <= stepForUnit(item.unit) + 1e-9;
+          const pinned = item.preferredStore;
+          const outside = pinned && !storesInVariant.some(s => s.store_code === pinned);
+          const pinnedVariant = outside ? board.allVariants.findIndex(v =>
+            v.stores.some(s => s.store_code === pinned && s.lines.some(l => l.product_id === item.product_id))) : -1;
           const suggestion = chosenReplacementEstimate?.suggestions.get(item.product_id);
           const isBusy = confirmingId === item.product_id;
           const itemErr = replaceError?.id === item.product_id ? replaceError.text : null;
@@ -582,6 +622,7 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
                   <div className="ub-split-row-sub">
                     <span>нужно {qtyLabel(item.qty, item.unit)}</span>
                   </div>
+                  {fallbackControl(item)}
                 </div>
                 <div className="ub-mini-step">
                   <button
@@ -602,7 +643,14 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
                 </div>
               </div>
 
-              {suggestion ? (
+              {outside ? (
+                <div className="ub-miss-sug-box">
+                  <div className="ub-pack-note">Для этого товара выбран магазин «{storeNameByCode.get(pinned) || pinned}».</div>
+                  {pinnedVariant >= 0
+                    ? <button type="button" className="ub-btn-ghost" onClick={() => onPickPlace(pinnedVariant)}>Показать вариант с товаром</button>
+                    : <button type="button" className="ub-btn-ghost" onClick={() => openReplacementSearch(item, pinned)}>Подобрать аналог {where(pinned, storeNameByCode.get(pinned))}</button>}
+                </div>
+              ) : suggestion ? (
                 <div className="ub-miss-sug-box">
                   <div className="ub-miss-sug">
                     <div className="ub-sug-thumb">
@@ -641,7 +689,7 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
                     <button
                       type="button"
                       className="ub-btn-dark"
-                      disabled={isBusy}
+                      disabled={confirmingId !== null}
                       onClick={() =>
                         void applyReplacement(
                           suggestion.item,
@@ -683,13 +731,13 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
   };
 
   const renderStoreItems = (
-    storeItems: Array<{ item: BasketItemView; linePrice?: number; note?: string | null }>,
+    storeItems: Array<{ item: BasketItemView; linePrice?: number; note?: string | null; actualId?: number }>,
     storeCode: string | null
   ) => {
     if (viewMode === 'grid') {
       return (
         <div className="ub-grid">
-          {storeItems.map(({ item, linePrice, note }) => {
+          {storeItems.map(({ item, linePrice, note, actualId }) => {
             const tileKey = `${storeCode || 'all'}:${item.product_id}`;
             const isOverlay = openTileKey === tileKey;
             const isLastUnit = item.qty <= stepForUnit(item.unit) + 1e-9;
@@ -734,6 +782,7 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
                 )}
                 <div className="ub-tile-name">{item.name}</div>
                 {note && <div className="ub-pack-note">{note}</div>}
+                {fallbackControl(item, actualId != null && actualId !== item.product_id)}
               </div>
             );
           })}
@@ -754,8 +803,9 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
 
     return (
       <div className="ub-split-rows">
-        {storeItems.map(({ item, linePrice, note }) => {
-          const offerName = storeCode ? ws.prices[String(item.product_id)]?.[storeCode]?.raw_name : null;
+        {storeItems.map(({ item, linePrice, note, actualId }) => {
+          const replaced = actualId != null && actualId !== item.product_id;
+          const offerName = storeCode ? ws.prices[String(actualId ?? item.product_id)]?.[storeCode]?.raw_name : null;
           const isLastUnit = item.qty <= stepForUnit(item.unit) + 1e-9;
           return (
             <div key={item.product_id} className="ub-split-row">
@@ -770,12 +820,13 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
                       <span className="ub-row-price num">
                         <MoneyWhole value={linePrice} />
                       </span>
-                      {!note && <span>за {chargedQuantity(item, offerName)}</span>}
+                      {(!note || replaced && !note.includes(' · ')) && <span>за {chargedQuantity(item, offerName)}</span>}
                     </>
                   )}
                   {!note && linePrice === undefined && <span>{qtyLabel(item.qty, item.unit)}</span>}
                 </div>
                 {note && <div className="ub-pack-note">{note}</div>}
+                {fallbackControl(item, replaced)}
               </div>
               <div className="ub-mini-step">
                 <button
@@ -1184,12 +1235,15 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
                   ? getStoreTopupSuggestions(sb.store_code, threshold.shortfall, ws, inBasketIds, 3)
                   : [];
 
-              const storeItems = sb.lines
-                .map((ln) => {
-                  const item = byId.get(ln.product_id);
-                  return item ? { item, linePrice: ln.price, note: ln.note } : null;
-                })
-                .filter((x): x is { item: BasketItemView; linePrice: number; note: string | null } => Boolean(x));
+              const storeItems = sb.lines.flatMap(ln => {
+                const original = byId.get(ln.product_id);
+                if (!original) return [];
+                const actualId = ln.expected_product_id ?? ln.product_id;
+                const alt = actualId !== ln.product_id ? productsById.get(actualId) : null;
+                const item = alt ? { ...original, name: ln.product_name, sourceName: alt.name,
+                  photo: alt.photo ?? null, weight_g: alt.weight_g } : original;
+                return [{ item, linePrice: ln.price, note: ln.note, actualId }];
+              });
 
               return (
                 <section key={sb.store_code} className="ub-store-block">
@@ -1487,7 +1541,12 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
         onChooseReplacement={(row, storeCode) => {
           void applyReplacement(row, storeCode, replacing, row.product.id);
         }}
-        onOpenStoreCatalog={(code) => setCatalog(code)}
+        onOpenStoreCatalog={(code) => {
+          if (!replacing || !choosing.current) return;
+          cancelChoice();
+          setSearchOpen(false);
+          setCatalog(code);
+        }}
       />
 
       {/* Receipt Breakdown Bottom Sheet */}
@@ -1504,14 +1563,18 @@ export const BasketScreen: React.FC<BasketScreenProps> = ({
       />
 
       {/* Full Store Catalog Dialog (fallback for browsing specific chain catalog) */}
-      {catalog && (
+      {catalog && replacing && (
         <StoreProductPicker
           ws={ws}
           code={catalog}
           name={storeNameByCode.get(catalog) || catalog}
           quantities={inBasketMap}
-          add={onAddFromSearch}
-          close={() => setCatalog(null)}
+          replacing={replacing}
+          confirmingId={confirmingId}
+          error={searchError}
+          changeQuery={cancelChoice}
+          choose={(row, code) => void applyReplacement(row, code, replacing, row.product.id)}
+          close={closeSearch}
         />
       )}
     </div>

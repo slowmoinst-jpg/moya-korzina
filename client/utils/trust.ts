@@ -1,4 +1,5 @@
 import { linePrice } from './linePrice';
+import { canChoose } from './replacement';
 import type { Product, PurchaseRow, StoreProductPrice, UnitType } from '../../src/types';
 import type { BasketItemView } from '../engine';
 import type { SearchResultItem, WorkspaceSnapshot } from '../types';
@@ -319,7 +320,8 @@ export function estimateSingleStoreWithReplacements(
       if (!prod.active || prod.id === miss.product_id || usedIds.has(prod.id)) continue;
       if (prod.unit !== miss.unit) continue;
       const offer = ws.prices[String(prod.id)]?.[storeCode];
-      if (!offer || !offer.in_stock || offer.price <= 0 || !linePrice(prod, miss.qty, offer, storeCode)) continue;
+      if (!offer || !canChoose(ws, { item: miss },
+        { product: prod, prices: { [storeCode]: offer }, small: '', chainsCount: 1 }, storeCode)) continue;
       const sim = similarityScore(targetProd, prod);
       if (sim < 0.5) continue;
       candidates.push({

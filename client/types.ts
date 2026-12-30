@@ -30,6 +30,11 @@ export interface AuthState {
 }
 
 export interface WorkspaceSnapshot {
+  /** Выбор для конкретного адреса и сети, по исходной строке корзины. */
+  fallbacks?: {
+    basketId: number;
+    items: Record<string, Record<string, { productId: number; sku: string | null } | null>>;
+  } | null;
   phone: string;
   phoneLabel: string;
   isDemo: boolean;

@@ -317,6 +317,67 @@ def _bulk_latest_prices(product_ids: list[int] | None = None, *, calculation_onl
     return prices
 
 
+def _filter_fallback_original_prices(items: list[dict], stores: list, prices: dict | None) -> None:
+    """Убрать цену другой связи исходной строки, у которой выбран запасной."""
+    if not prices:
+        return
+    from app import cartstatus
+    from app.catalog.model import placeholder_sku
+
+    by_code = {st.code: st for st in stores if st.id is not None}
+    point = location.point_key()
+    for item in items:
+        if not item.get("fallback_product_id"):
+            continue
+        pid = int(item["product_id"])
+        offers = prices.get(str(pid), {})
+        for code, offer in list(offers.items()):
+            st = by_code.get(code)
+            mapping = repo.confirmed_mapping(pid, st.id) if st else None
+            sku = str(mapping.get("sku") or "") if mapping else ""
+            if not sku.strip() or placeholder_sku(sku, code) or sku != str(offer.get("sku") or ""):
+                del offers[code]
+                continue
+            status = cartstatus.status(pid, st, point_key=point)
+            if status not in (cartstatus.HAVE, cartstatus.GONE) or bool(offer.get("in_stock")) != (status == cartstatus.HAVE):
+                del offers[code]
+
+
+def _serialize_fallbacks(basket_id: int | None, items: list[dict], stores: list,
+                         prices: dict | None) -> dict | None:
+    """Решение по запасным строкам одной корзины для текущего адреса."""
+    from app import cartstatus
+    from app.catalog.model import placeholder_sku
+
+    with_fallback = [item for item in items if item.get("fallback_product_id")]
+    if basket_id is None or not with_fallback:
+        return None
+
+    point = location.point_key()
+    decisions = {}
+    for item in with_fallback:
+        by_store = {}
+        for st in stores:
+            if st.id is None:
+                continue
+            pid = cartstatus.fallback_in(item, st, point_key=point)
+            if pid is None:
+                by_store[st.code] = None
+                continue
+            # fallback_in проверяет последнюю подтверждённую связь, включая
+            # заглушки. Не подменяем её другим, возможно устаревшим артикулом.
+            mapping = repo.confirmed_mapping(pid, st.id)
+            sku = str(mapping.get("sku") or "") if mapping else ""
+            if placeholder_sku(sku, st.code):
+                sku = ""
+            price = (prices or {}).get(str(pid), {}).get(st.code)
+            if price and str(price.get("sku") or "") != sku:
+                sku = ""
+            by_store[st.code] = {"productId": int(pid), "sku": sku or None}
+        decisions[str(item["product_id"])] = by_store
+    return {"basketId": int(basket_id), "items": decisions}
+
+
 def _serialize_connections(stores: list) -> dict[str, dict]:
     by_code = {c.store_code: c for c in store_accounts.connections()}
     raw_runs = cartrun._all()
@@ -525,9 +586,11 @@ def serialize_workspace(phone: str) -> dict:
     next_basket_id = max((b["id"] for b in baskets), default=0) + 1
 
     basket_items: dict[str, list[dict]] = {}
+    basket_rows: dict[int, list[dict]] = {}
     for b in baskets:
         bid = b["id"]
         rows = repo.basket_items(bid)
+        basket_rows[bid] = rows
         basket_items[str(bid)] = [
             {
                 "basket_id": bid,
@@ -567,6 +630,9 @@ def serialize_workspace(phone: str) -> dict:
             pass
     if last_basket_id is None and baskets:
         last_basket_id = baskets[0]["id"]
+
+    if phone != users.DEMO:
+        _filter_fallback_original_prices(basket_rows.get(last_basket_id, []), stores, prices)
 
     store_by_id = {int(s.id): s for s in stores if s.id is not None}
     history_raw = repo.list_history(limit=600)
@@ -651,6 +717,7 @@ def serialize_workspace(phone: str) -> dict:
         "baskets": baskets,
         "nextBasketId": next_basket_id,
         "basketItems": basket_items,
+        "fallbacks": _serialize_fallbacks(last_basket_id, basket_rows.get(last_basket_id, []), stores, prices),
         "history": history,
         "receipts": receipts,
         "otherReceipts": {"count": repo.saved_receipt_count() - len(receipts), "recent": [
@@ -781,6 +848,10 @@ class UnknownBasketProduct(ValueError):
     """The submitted basket contains a line that has no persistent product."""
 
 
+class UnknownAlternative(ValueError):
+    """Не удалось однозначно определить выбранный пользователем аналог."""
+
+
 def _apply_sync(body: dict) -> bool:
     """Применить правки и сообщить, нужно ли вернуть клиенту постоянные ID."""
     # 1. Товары (включая новые из каталога с отрицательными временными ID)
@@ -877,13 +948,13 @@ def _apply_sync(body: dict) -> bool:
                     real_bid = basket_id_map.get(orig_bid)
                     if not real_bid or real_bid not in kept_ids:
                         continue
-                    previous_stores = dict(conn.execute(
-                        "SELECT product_id, preferred_store FROM basket_items WHERE basket_id=?", (real_bid,)
-                    ))
-                    previous_ids = {pid for line in conn.execute(
-                        "SELECT product_id, fallback_product_id FROM basket_items WHERE basket_id=?", (real_bid,)
-                    ) for pid in line if pid is not None}
-                    valid_pids = active_pids | previous_ids
+                    previous_lines = {pid: (fb, pref) for pid, fb, pref in conn.execute(
+                        "SELECT product_id, fallback_product_id, preferred_store FROM basket_items WHERE basket_id=?",
+                        (real_bid,),
+                    )}
+                    valid_pids = active_pids | previous_lines.keys() | {
+                        fb for fb, _ in previous_lines.values() if fb is not None
+                    }
                     conn.execute("DELETE FROM basket_items WHERE basket_id=?", (real_bid,))
                     if not isinstance(item_list, list):
                         continue
@@ -906,12 +977,22 @@ def _apply_sync(body: dict) -> bool:
                                 continue
                             # Roll back the basket transaction, including deleted rows.
                             raise UnknownBasketProduct(orig_pid)
-                        fb = item.get("fallback_product_id")
-                        fb_id = pid_map.get(int(fb), int(fb)) if fb is not None else None
-                        if fb_id not in valid_pids:
-                            fb_id = None
-                        previous = previous_stores.get(real_pid)
+                        old_fb, previous = previous_lines.get(real_pid, (None, None))
+                        # Старый APK может не знать про аналог. Убрать его можно
+                        # явным null. Ошибка импорта не должна стирать прежний выбор.
+                        fb = item.get("fallback_product_id", old_fb)
+                        fb_id = None
+                        if fb is not None:
+                            if isinstance(fb, str) and re.fullmatch(r"-?[0-9]{1,19}", fb):
+                                fb = int(fb)
+                            if type(fb) is not int:
+                                raise UnknownAlternative
+                            fb_id = pid_map.get(fb, fb)
+                            if fb_id not in valid_pids or fb_id == real_pid:
+                                raise UnknownAlternative
                         preferred_store = item.get("preferred_store", previous)
+                        if preferred_store is None and "fallback_product_id" not in item and old_fb is not None:
+                            preferred_store = previous
                         if not isinstance(preferred_store, str) or preferred_store not in store_codes:
                             # Старая привязка скрыта. Синхронизация не переносит её на новые товары.
                             preferred_store = previous if previous and not active_store(previous) else None
@@ -1613,6 +1694,8 @@ def register_routes(bp: Blueprint) -> None:
         prev_bid, prev_stamp = _active_basket_id_and_stamp()
         try:
             ids_changed = _apply_sync(body)
+        except UnknownAlternative:
+            return _json({"ok": False, "error": "Не удалось сохранить замену. Выберите другой товар или уберите замену."}, 422)
         except UnknownBasketProduct:
             return _json({"ok": False, "error": "Товар не найден. Удалите его из списка и выберите заново."}, 422)
         next_bid, next_stamp = _active_basket_id_and_stamp()
@@ -1637,7 +1720,7 @@ def register_routes(bp: Blueprint) -> None:
         import math
         from urllib.parse import urlsplit
 
-        from app import purchase, service
+        from app import cartstatus, chains, purchase, service
         from app.connectors import lenta, vkusvill
         from app.models import BasketLine
 
@@ -1662,6 +1745,18 @@ def register_routes(bp: Blueprint) -> None:
             return _json({"ok": False, "error": "Выберите товары из текущей корзины."}, 400)
         if len(ids) != len(set(ids)):
             return _json({"ok": False, "error": "Один товар указан несколько раз."}, 400)
+        expected = body.get("expectedProductIds")
+        if "expectedProductIds" in body and (
+                not isinstance(expected, list) or len(expected) != len(ids)
+                or any(type(pid) is not int or pid <= 0 for pid in expected)):
+            return _json({"ok": False, "error": "Укажите ожидаемые товары в том же порядке."}, 400)
+        expected_skus = body.get("expectedSkus")
+        if "expectedSkus" in body and (
+                not isinstance(expected_skus, list) or len(expected_skus) != len(ids)
+                or any(sku is not None and (not isinstance(sku, str)
+                       or not re.fullmatch(r"[0-9]{1,32}", sku) or int(sku) <= 0)
+                       for sku in expected_skus)):
+            return _json({"ok": False, "error": "Укажите ожидаемые артикулы в том же порядке."}, 400)
         if len(ids) > limits[code]:
             return _json({"ok": False, "error": f"В одну ссылку этой сети помещается не больше {limits[code]} позиций."}, 400)
 
@@ -1675,19 +1770,43 @@ def register_routes(bp: Blueprint) -> None:
         if any(pid not in items for pid in ids):
             return _json({"ok": False, "error": "Выбранного товара нет в текущей корзине."}, 400)
 
+        def wrong_store(item):
+            preferred = item.get("preferred_store")
+            return bool((expected is not None or expected_skus is not None) and preferred
+                        and chains.is_active(preferred) and preferred != code)
+
+        if any(wrong_store(items[pid]) for pid in ids):
+            return _json({"ok": False, "error": "Товар закреплён за другой сетью. Обновите выбор."}, 409)
+
+        point_key = location.point_key()
+        actual_ids = [cartstatus.fallback_in(items[pid], store, point_key=point_key) or pid for pid in ids]
+        if expected is not None and actual_ids != expected:
+            return _json({"ok": False, "error": "Выбранные товары изменились. Обновите корзину."}, 409)
+
+        def signature_of(item, actual_id, product, mapping):
+            return (item["name"], item.get("title"), item.get("unit"), item.get("weight_g"),
+                    float(item["qty"]), item.get("fallback_product_id"), actual_id,
+                    product.name, product.unit, product.weight_g,
+                    mapping.get("id"), str(mapping.get("sku") or ""), mapping.get("raw_name"),
+                    mapping.get("unit"), mapping.get("weight_g"))
+
         lines = []
         signatures = {}
         mappings = {}
-        skus = set()
-        for pid in ids:
+        skus = {}
+        amounts = {}
+        for index, (pid, actual_id) in enumerate(zip(ids, actual_ids)):
             item = items[pid]
-            mapping = repo.confirmed_mapping(pid, store.id)
+            product = repo.get_product(actual_id)
+            mapping = repo.confirmed_mapping(actual_id, store.id)
             sku = str((mapping or {}).get("sku") or "")
-            if not re.fullmatch(r"[0-9]{1,32}", sku) or int(sku) <= 0:
+            if expected_skus is not None and expected_skus[index] is not None and sku != expected_skus[index]:
+                return _json({"ok": False, "error": "Артикул товара изменился. Обновите выбор."}, 409)
+            if not product or not re.fullmatch(r"[0-9]{1,32}", sku) or int(sku) <= 0:
                 return _json({"ok": False, "error": "Не для всех выбранных товаров найден подтверждённый артикул магазина."}, 422)
-            if int(sku) in skus:
+            if int(sku) in skus and skus[int(sku)] != actual_id:
                 return _json({"ok": False, "error": "Несколько выбранных товаров связаны с одним артикулом магазина."}, 422)
-            skus.add(int(sku))
+            skus[int(sku)] = actual_id
             try:
                 qty = float(item["qty"])
                 pack = float(mapping.get("weight_g") or 0)
@@ -1695,17 +1814,19 @@ def register_routes(bp: Blueprint) -> None:
                 return _json({"ok": False, "error": "Не удалось определить количество или фасовку товара."}, 422)
             if not math.isfinite(qty) or qty <= 0 or not math.isfinite(pack):
                 return _json({"ok": False, "error": "Не удалось определить количество или фасовку товара."}, 422)
-            unit = str(item.get("unit") or "pcs")
+            unit = str(product.unit or "pcs")
             shop_unit = str(mapping.get("unit") or "").lower() or None
             if unit not in ("pcs", "kg"):
                 return _json({"ok": False, "error": "Не удалось определить единицу товара."}, 422)
-            if service.volume_weight_conflict(unit, shop_unit, item.get("weight_g"), pack,
-                                              item.get("name"), mapping.get("raw_name")):
+            if service.volume_weight_conflict(unit, shop_unit, product.weight_g, pack,
+                                              product.name, mapping.get("raw_name")):
                 return _json({"ok": False, "error": "Объём нельзя перевести в вес без массы. Проверьте товар вручную."}, 422)
             send_unit, send_qty = unit, qty
-            if unit == "pcs" and shop_unit == "kg":
+            # В Ленте известный вес развесной карточки — вес одной порции.
+            # Штучную строку передаём числом порций, как в line_price.
+            if unit == "pcs" and shop_unit == "kg" and not (code == "lenta" and pack > 0):
                 try:
-                    reference_grams = float(item.get("weight_g") or 0)
+                    reference_grams = float(product.weight_g or 0)
                 except (TypeError, ValueError, OverflowError):
                     reference_grams = 0
                 if not math.isfinite(reference_grams) or reference_grams <= 0:
@@ -1722,11 +1843,13 @@ def register_routes(bp: Blueprint) -> None:
             if code == "vkusvill" and (amount < vkusvill.MIN_QTY or amount > vkusvill.MAX_QTY
                                          or abs(amount - round(amount, 2)) > 1e-9):
                 return _json({"ok": False, "error": "Количество товара не помещается в одну ссылку ВкусВилла."}, 422)
-            lines.append(BasketLine(product_id=pid, name=str(item["name"]), unit=send_unit,
-                                    qty=send_qty, title=str(item.get("title") or "")))
-            signatures[pid] = (item["name"], item.get("title"), item.get("unit"), item.get("weight_g"), qty,
-                               mapping.get("id"), sku, mapping.get("unit"), mapping.get("weight_g"))
-            mappings[pid] = dict(mapping)
+            amounts[int(sku)] = amounts.get(int(sku), 0) + amount
+            if code == "vkusvill" and amounts[int(sku)] > vkusvill.MAX_QTY:
+                return _json({"ok": False, "error": "Количество товара не помещается в одну ссылку ВкусВилла."}, 422)
+            lines.append(BasketLine(product_id=actual_id, name=product.name, unit=send_unit,
+                                    qty=send_qty, title=str(item.get("title") or "") if actual_id == pid else product.name))
+            signatures[pid] = signature_of(item, actual_id, product, mapping)
+            mappings[actual_id] = dict(mapping)
 
         try:
             link = service.cart_link(code, lines, strict=True, mappings=mappings)
@@ -1738,12 +1861,22 @@ def register_routes(bp: Blueprint) -> None:
         latest_items = {int(item["product_id"]): item for item in repo.basket_items(basket)}
         if active_id != basket or active_stamp != stamp:
             return _json({"ok": False, "error": "Корзина или адрес изменились. Обновите выбор и попробуйте снова."}, 409)
-        for pid, signature in signatures.items():
+        for index, pid in enumerate(ids):
+            signature = signatures[pid]
             item = latest_items.get(pid)
-            mapping = repo.confirmed_mapping(pid, store.id)
-            if not item or not mapping or (item["name"], item.get("title"), item.get("unit"), item.get("weight_g"),
-                    float(item["qty"]), mapping.get("id"), str(mapping.get("sku") or ""),
-                    mapping.get("unit"), mapping.get("weight_g")) != signature:
+            actual_id = (cartstatus.fallback_in(item, store, point_key=point_key) or pid) if item else None
+            product = repo.get_product(actual_id) if actual_id else None
+            mapping = repo.confirmed_mapping(actual_id, store.id) if actual_id else None
+            try:
+                unchanged = bool(item and product and mapping and
+                                 (expected is None or expected[index] == actual_id) and
+                                 not wrong_store(item) and
+                                 (expected_skus is None or expected_skus[index] is None
+                                  or expected_skus[index] == str(mapping.get("sku") or "")) and
+                                 signature == signature_of(item, actual_id, product, mapping))
+            except (TypeError, ValueError, OverflowError):
+                unchanged = False
+            if not unchanged:
                 return _json({"ok": False, "error": "Данные товаров изменились. Обновите выбор и попробуйте снова."}, 409)
 
         try:
@@ -1778,25 +1911,31 @@ def register_routes(bp: Blueprint) -> None:
             except (TypeError, ValueError):
                 client_pv = None
 
+        raw_bid = request.args.get("basket")
+        target_bid = active_bid
+        if raw_bid is not None and str(raw_bid).strip() != "":
+            try:
+                target_bid = int(raw_bid)
+            except (TypeError, ValueError):
+                target_bid = active_bid
+        items = repo.basket_items(target_bid) if target_bid is not None else []
+        fallback_items = [item for item in items if item.get("fallback_product_id")]
         prices_payload: dict | None
-        if client_pv is not None and client_pv == current_pv:
+        if client_pv is not None and client_pv == current_pv and not fallback_items:
             prices_payload = None
+        elif target_bid is not None:
+            # Даже при прежней версии цен мог измениться выбор запасного или
+            # адрес. Обновляем обе стороны только строк с запасным товаром.
+            priced_items = fallback_items if client_pv == current_pv else items
+            pids = repo.priced_pids(priced_items)
+            prices_payload = _bulk_latest_prices(list(pids), calculation_only=phone != users.DEMO)
+            for pid in pids:
+                prices_payload.setdefault(str(pid), {})
         else:
-            raw_bid = request.args.get("basket")
-            target_bid = active_bid
-            if raw_bid is not None and str(raw_bid).strip() != "":
-                try:
-                    target_bid = int(raw_bid)
-                except (TypeError, ValueError):
-                    target_bid = active_bid
-            if target_bid is not None:
-                items = repo.basket_items(target_bid)
-                pids = [int(it["product_id"]) for it in items if it.get("product_id") is not None]
-                prices_payload = _bulk_latest_prices(pids, calculation_only=phone != users.DEMO)
-                for pid in pids:
-                    prices_payload.setdefault(str(pid), {})
-            else:
-                prices_payload = _bulk_latest_prices(calculation_only=phone != users.DEMO)
+            prices_payload = _bulk_latest_prices(calculation_only=phone != users.DEMO)
+
+        if phone != users.DEMO:
+            _filter_fallback_original_prices(items, stores, prices_payload)
 
         return _json(
             {
@@ -1805,6 +1944,7 @@ def register_routes(bp: Blueprint) -> None:
                 "connections": _serialize_connections(stores),
                 "prices": prices_payload,
                 "pricesVersion": current_pv,
+                "fallbacks": _serialize_fallbacks(target_bid, items, stores, prices_payload),
                 "storePerks": _active_perks(),
                 "applyBonuses": False if apply_bonuses_raw == "0" else True,
                 "basketStamp": active_stamp or None,

@@ -108,6 +108,7 @@ class BasketLine:
     adjust: dict[str, float] = field(default_factory=dict)
     title: str = ""    # название для глаз человека; name — эталон, по нему ищут и сопоставляют
     fallback: dict[str, int] = field(default_factory=dict)    # store_code -> id запасного товара
+    skus: dict[str, str] = field(default_factory=dict)        # артикулы, по которым посчитана цена
 
 
 @dataclass
@@ -122,6 +123,8 @@ class VariantLine:
     price: float               # стоимость позиции целиком (цена * qty)
     discount: float = 0.0      # доля кэшбэка, отнесённая на позицию
     note: str | None = None    # как получена цена, если она не равна цене полки
+    expected_product_id: int | None = None  # какой товар этой сети использован в расчёте
+    expected_sku: str | None = None          # артикул из снимка цены этого товара
 
 
 @dataclass

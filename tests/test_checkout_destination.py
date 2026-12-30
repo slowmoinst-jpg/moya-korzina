@@ -64,7 +64,8 @@ def workspace(tmp_path, monkeypatch):
 def runs(client):
     response = client.get("/api/runs")
     assert response.status_code == 200
-    return response.get_json()
+    snapshot = client.get("/api/sync").get_json()["snapshot"]
+    return {**response.get_json(), "lastBasketId": snapshot["lastBasketId"]}
 
 
 def client_decisions(*snapshots):
@@ -74,7 +75,7 @@ def client_decisions(*snapshots):
         pytest.skip("Для проверки функций SPA нужны Node.js и зависимости проекта")
     script = r"""
 import fs from 'node:fs';
-import {currentLink, confirmedCart} from './client/utils/checkout.ts';
+import {currentLink, confirmedCart, quotesForBasket} from './client/utils/checkout.ts';
 import {optimize} from './src/optimizer.ts';
 const states = JSON.parse(fs.readFileSync(0, 'utf8'));
 const store = {id: 1, code: 'vkusvill', name: 'ВкусВилл', delivery_fee: 0,
@@ -85,11 +86,12 @@ const results = states.map(state => {
     qty: state.testQuantities?.[index] ?? 1,
     prices: {vkusvill: price * (state.testQuantities?.[index] ?? 1)},
     in_stock: {}, notes: {}, adjust: {}}));
-  const quote = state.storeQuotes?.vkusvill;
+  const storeQuotes = quotesForBasket(state.storeQuotes, state.lastBasketId, true);
+  const quote = storeQuotes.vkusvill;
   const result = optimize({lines, stores: [store], offers: new Map(), cards: [],
-    baseline: 0, handover: {}, penalty: 0, storeQuotes: state.storeQuotes,
+    baseline: 0, handover: {}, penalty: 0, storeQuotes,
     basketStamp: state.basketStamp})[0];
-  return {link: currentLink('vkusvill', quote, state.basketStamp, false),
+  return {link: currentLink('vkusvill', quote, state.basketStamp, false, lines.length, state.lastBasketId),
     confirmed: confirmedCart(quote, state.basketStamp, 2),
     total: result.total, live: result.stores[0].live_verified};
 });

@@ -817,9 +817,54 @@ def _shortlist(chain: str, plan, only) -> tuple[list, dict]:
 
     wanted = {str(sku) for sku in only}
     out, already = [], {}
+    # У METRO несколько строк могут относиться к одному и тому же товару после
+    # подстановки аналога. Повтор по одному SKU должен учесть каждую строку,
+    # а не взять первую отметку и снова положить уже купленное.
+    groups = {}
+    if chain == "metro":
+        for line in lines:
+            groups.setdefault(str(line.sku), []).append(line)
+    duplicates = {sku: group for sku, group in groups.items() if len(group) > 1 and sku in wanted}
+    retry_rows, retry_lines = {}, {}
+    if duplicates:
+        previous = report(chain)
+        for sku, group in duplicates.items():
+            rows = [item for item in previous if str(item.get("sku") or "") == sku]
+            if len(rows) != len(group):
+                continue
+            valid = True
+            pending = []
+            for index, (line, row) in enumerate(zip(group, rows)):
+                times = pieces_of(line)[0]
+                try:
+                    put, recorded = int(row.get("put") or 0), int(row.get("times") or 0)
+                except (TypeError, ValueError):
+                    valid = False
+                    break
+                if (row.get("unknown") or recorded != times or not 0 <= put <= times
+                        or row.get("name") != line.name or row.get("qty") != line.qty
+                        or row.get("unit") != (line.per or line.unit)
+                        or bool(row.get("ok")) != (put == times)):
+                    valid = False
+                    break
+                if put < times:
+                    short = _with_qty(line, times - put)
+                    if short is None:
+                        valid = False
+                        break
+                    pending.append((short, index))
+            if valid and pending:
+                retry_rows[sku] = [dict(row) for row in rows]
+                for short, index in pending:
+                    out.append(short)
+                    retry_lines[id(short)] = (sku, index)
+        already["_metro_rows"] = retry_rows
+        already["_metro_lines"] = retry_lines
     for line in lines:
         sku = str(getattr(line, "sku", ""))
         if sku not in wanted:
+            continue
+        if sku in duplicates:
             continue
         left = _left_to_put(chain, sku)
         if left is None:
@@ -1041,7 +1086,7 @@ def _which_point(chain: str) -> str:
     return " Приложение считало по точкам: " + "; ".join(labels[:3]) + "."
 
 
-def _metro(chain: str, lines: list, items: list, state: dict) -> dict:
+def _metro(chain: str, lines: list, items: list, state: dict, retry: dict | None = None) -> dict:
     """Корзина METRO: не нажатия по карточкам, а её собственный способ наполнения.
 
     ПОЧЕМУ ЭТА СЕТЬ ИДЁТ МИМО БРАУЗЕРА. METRO единственная описала наполнение
@@ -1061,6 +1106,13 @@ def _metro(chain: str, lines: list, items: list, state: dict) -> dict:
     """
     from app import location
     from app.connectors import metro, metro_cart
+
+    retry = retry or {}
+    retry_positions = {}
+    for sku, rows in (retry.get("_metro_rows") or {}).items():
+        for index, row in enumerate(rows):
+            retry_positions[(sku, index)] = len(items)
+            items.append({**row, "earlier": bool(row.get("ok"))})
 
     # Токен спрашиваем ПЕРВЫМ и до всякой сети. Без него запись отвечает 400
     # «Basket not found» (замер 19.09.2026), и человек, нажавший «Передать», ждал
@@ -1097,26 +1149,53 @@ def _metro(chain: str, lines: list, items: list, state: dict) -> dict:
     # и писала «взяли 1 упаковку». Человек читал одно, а в корзине было другое.
     from types import SimpleNamespace
 
-    counts = {str(ln.sku): pieces_of(ln)[0] for ln in lines}
+    counts = {}
+    products = {}
+    for line in lines:
+        try:
+            sku = _metro_key(line.sku)
+        except ValueError:
+            return _done(chain, [], [], items, "Не удалось определить артикул товара METRO.", stop="error")
+        product_id = getattr(line, "product_id", None)
+        if sku in counts and (product_id is None or products[sku] is None or products[sku] != product_id):
+            return _done(chain, [], [], items,
+                         "Разные товары связаны с одним артикулом METRO. Проверьте связи.", stop="error")
+        counts[sku] = counts.get(sku, 0) + pieces_of(line)[0]
+        products[sku] = product_id
+        if counts[sku] > QTY_LIMIT:
+            return _done(chain, [], [], items,
+                         f"Для одного товара получается больше {QTY_LIMIT} упаковок. Уменьшите количество.",
+                         stop="error")
     # Что лежало ДО записи. Сеть кладёт поверх лежащего, и по одному итогу не
     # понять, сколько положили сейчас: повтор «доложить одну» при двух лежащих
     # видел бы в корзине две и отчитывался «легло», ничего не положив.
     try:
-        had = _metro_counts(metro_cart.read(store_id, user_hash))
-    except Exception:  # noqa: BLE001 — не прочиталось: считаем от пустой, как раньше
+        had = _metro_counts(metro_cart.read(store_id, user_hash), user_hash)
+    except Exception:  # noqa: BLE001 — нельзя приписывать новой покупке прежние товары
         log.info("%s: корзину до записи прочитать не вышло", chain, exc_info=True)
-        had = {}
+        why = "Не удалось проверить, что уже лежит в корзине METRO. Повторите позже."
+        for line in lines:
+            if id(line) not in (retry.get("_metro_lines") or {}):
+                items.append(_row(line, False, why, rounding_of(line)))
+        return _done(chain, [], [{"sku": str(ln.sku), "why": why} for ln in lines], items, why, stop="error")
     try:
         metro_cart.fill(store_id, user_hash,
                         [SimpleNamespace(sku=sku, qty=count) for sku, count in counts.items()])
         basket = metro_cart.read(store_id, user_hash)
+        inside = _metro_counts(basket, user_hash)
     except Exception as exc:  # noqa: BLE001 — чужая сеть: причина важнее типа
         log.warning("%s: корзину наполнить не вышло", chain, exc_info=True)
         why = f"{type(exc).__name__}: {str(exc)[:200]}"
         for line in lines:
-            items.append(_row(line, False, why, rounding_of(line)))
+            key = (retry.get("_metro_lines") or {}).get(id(line))
+            position = retry_positions.get(key)
+            if position is None:
+                items.append(_row(line, False, why, rounding_of(line), unknown=True))
+            else:
+                items[position].update(ok=False, why=why, unknown=True)
         return _done(chain, [], [{"sku": str(ln.sku), "why": why} for ln in lines], items,
-                     "METRO не приняла корзину. " + why, stop=_refusal_of(exc))
+                     "Не удалось подтвердить результат передачи в METRO. "
+                     "Проверьте корзину вручную перед повтором. " + why, stop=_refusal_of(exc))
 
     # Итог корзины, который посчитала сама сеть, — из того же ответа, которым мы
     # проверяем, что легло. Второй запрос ради итога сети не нужен (app/carttotal.py).
@@ -1126,31 +1205,50 @@ def _metro(chain: str, lines: list, items: list, state: dict) -> dict:
     _progress(chain, network_total=total.as_dict() if total else None)
 
     # Что сеть засчитала, видно по самой корзине: прибавилось — значит легло.
-    inside = _metro_counts(basket)
-    missing = {str(r.get("article") or "").strip() for r in basket.unavailable}
+    remaining = {sku: max(0, inside.get(sku, 0) - had.get(sku, 0)) for sku in counts}
+    missing = set()
+    for item in basket.unavailable:
+        try:
+            missing.add(_metro_key(item.get("article")))
+        except ValueError:
+            pass
 
     ok: list[str] = []
     failed: list[dict] = []
     for line in lines:
         sku = str(line.sku)
+        sku_key = _metro_key(sku)
         mark = rounding_of(line)
-        put = max(0, inside.get(sku, 0) - had.get(sku, 0))
-        wanted = counts.get(sku, 1)
+        wanted = pieces_of(line)[0]
+        put = min(wanted, remaining.get(sku_key, 0))
+        remaining[sku_key] = max(0, remaining.get(sku_key, 0) - put)
+        retry_key = (retry.get("_metro_lines") or {}).get(id(line))
+        position = retry_positions.get(retry_key)
+        if position is not None:
+            old = items[position]
+            put += int(old.get("put") or 0)
+            wanted = int(old.get("times") or wanted)
+            mark = old.get("note") or mark
         if put >= wanted:
             ok.append(sku)
-            items.append(_row(line, True, "", mark, put=wanted))
+            row = _row(line, True, "", mark, put=wanted)
         elif put:
             # Легла часть: в центре меньше, чем просили. Засчитать позицию целой
             # значило бы спрятать недостачу — повтор её бы не доложил, а человек
             # узнал бы на кассе. Сколько легло, помним: повтор доложит остальное.
             why = f"положено {put} из {wanted}: в торговом центре METRO не хватило"
             failed.append({"sku": sku, "why": why})
-            items.append(_row(line, False, why, mark, put=put))
+            row = _row(line, False, why, mark, put=put)
         else:
             why = ("METRO ответила, что этого товара нет в выбранном торговом центре"
-                   if sku in missing else "в корзине METRO этой позиции не видно")
+                   if sku_key in missing else "в корзине METRO этой позиции не видно")
             failed.append({"sku": sku, "why": why})
-            items.append(_row(line, False, why, mark))
+            row = _row(line, False, why, mark)
+        if position is None:
+            items.append(row)
+        else:
+            items[position].update(ok=row["ok"], why=row["why"], note=mark,
+                                   put=put, unknown=False, earlier=False)
         _progress(chain, done=len(ok) + len(failed), items=items)
 
     verdict = "" if not failed else (
@@ -1173,13 +1271,46 @@ def _refusal_of(exc: Exception) -> str:
     return "refused" if status in (401, 403, 429) else "error"
 
 
-def _metro_counts(basket) -> dict[str, int]:
-    """Сколько штук каждого артикула лежит в корзине METRO."""
+def _metro_key(value) -> str:
+    """Числовой артикул METRO в том виде, в котором он приходит в ответе."""
+    if type(value) is int:
+        number = value
+    elif isinstance(value, str) and re.fullmatch(r"[0-9]+", value.strip()):
+        number = int(value.strip())
+    else:
+        raise ValueError("Неизвестный артикул в корзине METRO")
+    if number <= 0:
+        raise ValueError("Неизвестный артикул в корзине METRO")
+    return str(number)
+
+
+def _metro_counts(basket, user_hash: str | None = None) -> dict[str, int]:
+    """Считать только полную корзину именно этого пользователя."""
+    schema = getattr(basket, "schema_valid", None)
+    actual_hash = getattr(basket, "user_hash", None)
+    if schema is False or (user_hash and actual_hash != user_hash
+                           and (actual_hash is not None or schema is not None)):
+        raise ValueError("Неизвестный формат или владелец корзины METRO")
+    lines = getattr(basket, "lines", None)
+    if not isinstance(lines, list):
+        raise ValueError("Нет списка товаров корзины METRO")
     inside: dict[str, int] = {}
-    for row in getattr(basket, "lines", None) or []:
-        key = str(row.get("article") or row.get("id") or "").strip()
-        if key:
-            inside[key] = inside.get(key, 0) + int(row.get("count") or row.get("quantity") or 1)
+    for row in lines:
+        if not isinstance(row, dict):
+            raise ValueError("Неизвестная строка корзины METRO")
+        key = _metro_key(row.get("article") if "article" in row else row.get("id"))
+        count = row.get("count") if "count" in row else row.get("quantity")
+        if type(count) is int:
+            number = count
+        elif type(count) is float and count.is_integer():
+            number = int(count)
+        elif isinstance(count, str) and re.fullmatch(r"[0-9]+", count.strip()):
+            number = int(count.strip())
+        else:
+            raise ValueError("Неизвестное количество в корзине METRO")
+        if number < 0:
+            raise ValueError("Отрицательное количество в корзине METRO")
+        inside[key] = inside.get(key, 0) + number
     return inside
 
 
@@ -1216,7 +1347,7 @@ def deliver(chain: str, phone: str, plan) -> dict:
     # по карточкам ей не нужно. Проверка входа тоже своя: METRO признаёт корзину
     # по хешу, а не по тому, написано ли на витрине «Выйти».
     if chain == "metro":
-        return _metro(chain, lines, items, state)
+        return _metro(chain, lines, items, state, getattr(plan, "already", None))
 
     # ТОЧКА РАСЧЁТА УХОДИТ В ОКНО ДО ПЕРВОГО ПЕРЕХОДА, и порядок здесь не
     # косметика. Витрина Магнита приходит с уже выбранным СВОИМ магазином

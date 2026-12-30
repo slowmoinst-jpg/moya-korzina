@@ -1,6 +1,6 @@
-import { connected as connectedStore, storeKey } from './utils/checkout';
+import { connected as connectedStore, quotesForBasket, storeKey } from './utils/checkout';
 import { linePrice } from './utils/linePrice';
-import { isAvailableStore } from '../src/shared/storeAvailability';
+import { isAvailableStore, lineStamp, usableStoreSku } from '../src/shared/storeAvailability';
 import { searchPrice } from '../src/shared/searchPrice';
 import { purchasedProducts, rankProducts } from '../src/shared/searchRank';
 import {
@@ -23,6 +23,7 @@ import type {
   Offer,
   Product,
   StoreBreakdown,
+  StoreProductPrice,
   UnitType,
   Variant,
 } from '../src/types';
@@ -47,6 +48,7 @@ export function getActiveBasket(ws: WorkspaceSnapshot): Basket | null {
 export interface BasketItemView {
   sourceName?: string;
   product_id: number;
+  fallback_product_id?: number | null;
   name: string;
   unit: UnitType;
   weight_g: number | null;
@@ -63,14 +65,26 @@ export function usablePrice(ws: WorkspaceSnapshot, snap: {source: string; expire
   return typeof expiry === 'number' && Number.isFinite(expiry) && Date.now() <= expiry;
 }
 
+/** Эти сети привязывают цены к выбранной точке (app.location.ADDRESS_STORES).
+ * Снимки корзин тоже относятся к предыдущему адресу. */
+export function movedWorkspace(ws: WorkspaceSnapshot, address: string | null,
+                               point: WorkspaceSnapshot['point']): WorkspaceSnapshot {
+  if (ws.address === address && String(ws.point) === String(point)) return ws;
+  const atAddress = new Set(['lenta', 'magnit', 'metro']);
+  const prices = ws.isDemo ? ws.prices : Object.fromEntries(Object.entries(ws.prices).map(([id, offers]) => [
+    id, Object.fromEntries(Object.entries(offers).filter(([code, offer]) => !atAddress.has(code) && !offer.from_cart)),
+  ]));
+  return { ...ws, address, point, prices, fallbacks: null, basketStamp: null, storeQuotes: {}, basketMinimums: {} };
+}
+
 export function computeBasketStamp(
   basketId: number | null,
-  items: Array<{ product_id: number; qty: number }>,
+  items: Array<{ product_id: number; qty: number; fallback_product_id?: number | null; preferredStore?: string | null }>,
   address: string | null
 ): string {
   if (basketId === null || !items.length) return '';
   const parts = items
-    .map((it) => `${it.product_id}:${it.qty}`)
+    .map((it) => lineStamp(it, it.preferredStore))
     .sort()
     .join(',');
   return `${basketId}|${parts}|${(address || '').trim().toLowerCase()}`;
@@ -84,6 +98,7 @@ export function getActiveBasketItems(ws: WorkspaceSnapshot, basketId: number | n
     const prod = byId.get(it.product_id);
     return {
       product_id: it.product_id,
+      ...(it.fallback_product_id ? { fallback_product_id: it.fallback_product_id } : {}),
       name: prod?.title || prod?.name || 'Товар',
       ...(prod?.title && prod.name !== prod.title ? { sourceName: prod.name } : {}),
       preferredStore: isAvailableStore(it.preferred_store) ? it.preferred_store : null,
@@ -93,6 +108,46 @@ export function getActiveBasketItems(ws: WorkspaceSnapshot, basketId: number | n
       photo: prod?.photo ?? null,
     };
   });
+}
+
+/** Для каждой сети строка имеет ровно одну цену. В расчёте и при передаче
+ * сохраняем ключ исходного товара, а упаковку берём у выбранного товара. */
+export function basketOffers(ws: WorkspaceSnapshot, basket: number, item: BasketItemView) {
+  const original = ws.prices[String(item.product_id)] || {};
+  const altId = item.fallback_product_id;
+  const alt = altId && altId !== item.product_id
+    ? ws.products.find(p => p.id === altId && p.active && p.unit === item.unit) : null;
+  const alternatives = alt ? ws.prices[String(alt.id)] || {} : {};
+  const selections = ws.fallbacks?.basketId === basket ? ws.fallbacks.items[String(item.product_id)] : null;
+  const codes = new Set([...Object.keys(original), ...Object.keys(alternatives)]);
+  const offers: Record<string, { product: BasketItemView; snap: StoreProductPrice }> = {};
+  for (const code of codes) {
+    if (!isAvailableStore(code) || (item.preferredStore && item.preferredStore !== code)) continue;
+    const snap = original[code];
+    // Свежая проверка магазина важнее старой цены по другой привязке.
+    const choice = !ws.isDemo && selections?.[code];
+    const localGone = !ws.basketStamp && snap && usablePrice(ws, snap) && snap.in_stock === false;
+    const preview = ws.isDemo ? !snap?.in_stock : !selections && localGone;
+    if (!choice && (!alt || !preview)) {
+      if (snap && usablePrice(ws, snap) &&
+          (!altId || (snap.store_code === code && usableStoreSku(code, snap.sku, ws.isDemo)))) {
+        offers[code] = { product: item, snap };
+      }
+      continue;
+    }
+    if (!alt) continue;
+    const price = alternatives[code];
+    if (!price?.in_stock || price.store_code !== code || !usableStoreSku(code, price.sku, ws.isDemo) || !usablePrice(ws, price)) continue;
+    if (choice && (choice.productId !== alt.id || choice.sku !== price.sku)) continue;
+    offers[code] = {
+      product: {
+        product_id: alt.id, qty: item.qty, unit: alt.unit, weight_g: alt.weight_g,
+        name: alt.title || alt.name, sourceName: alt.name, photo: alt.photo ?? null,
+      },
+      snap: price,
+    };
+  }
+  return offers;
 }
 
 export function buildBoardClient(
@@ -146,21 +201,20 @@ export function buildBoardClient(
   let baseline = 0;
 
   for (const item of items) {
-    const storePrices = ws.prices[String(item.product_id)] || {};
+    const expected: NonNullable<BasketLine['expected_products']> = {};
     const prices: Record<string, number> = {};
     const inStock: Record<string, boolean> = {};
     const notes: Record<string, string | null> = {};
     const adjust: Record<string, number> = {};
 
-    for (const [code, snap] of Object.entries(storePrices)) {
-      if (!isAvailableStore(code)) continue;
-      if (item.preferredStore && item.preferredStore !== code) continue;
-      if (!usablePrice(ws, snap)) continue;
-      const found = linePrice(item, item.qty, snap, code);
+    for (const [code, { product, snap }] of Object.entries(basketOffers(ws, basketId, item))) {
+      const found = linePrice(product, item.qty, snap, code);
       if (!found) continue;
+      if (item.fallback_product_id) expected[code] = { id: product.product_id, name: product.name, sku: snap.sku };
       prices[code] = found.value;
       inStock[code] = snap.in_stock;
-      notes[code] = found.note;
+      notes[code] = product.product_id === item.product_id ? found.note
+        : [`Вместо «${item.name}»`, found.note].filter(Boolean).join(' · ');
       adjust[code] = found.adjust;
     }
 
@@ -179,6 +233,7 @@ export function buildBoardClient(
 
     lines.push({
       product_id: item.product_id,
+      ...(item.fallback_product_id ? { expected_products: expected } : {}),
       name: item.name,
       title: item.name,
       unit: item.unit,
@@ -204,6 +259,8 @@ export function buildBoardClient(
   const handover = handoverByStore();
 
   const applyBonuses = ws.applyBonuses !== false;
+  // Состав в сети может измениться при том же отпечатке исходного списка.
+  const quotes = items.some(it => it.fallback_product_id) ? null : quotesForBasket(ws.storeQuotes, basketId, true);
   const variants = optimize({
     lines,
     stores: ws.stores,
@@ -214,7 +271,7 @@ export function buildBoardClient(
     maxStores: 2,
     handover,
     baselineLines,
-    storeQuotes: ws.storeQuotes ?? null,
+    storeQuotes: quotes,
     basketStamp: ws.basketStamp ?? null,
     storePerks: ws.storePerks ?? null,
     applyBonuses,
@@ -230,7 +287,7 @@ export function buildBoardClient(
     maxStores: 1,
     handover,
     baselineLines,
-    storeQuotes: ws.storeQuotes ?? null,
+    storeQuotes: quotes,
     basketStamp: ws.basketStamp ?? null,
     storePerks: ws.storePerks ?? null,
     applyBonuses,
@@ -558,7 +615,7 @@ export function buildStorePartMeta(
   const again = Boolean(conn && conn.again);
   const thumbs = breakdown.lines.slice(0, 5).map((ln) => ({
     name: ln.product_name,
-    photo: byId.get(ln.product_id)?.photo ?? null,
+    photo: byId.get(ln.expected_product_id ?? ln.product_id)?.photo ?? null,
   }));
 
   return {
@@ -585,12 +642,9 @@ export function computeSingleStoreTotals(
   const items = getActiveBasketItems(ws, basketId);
   const totals: Record<string, number> = {};
   for (const it of items) {
-    const pMap = ws.prices[String(it.product_id)] || {};
-    for (const [code, snap] of Object.entries(pMap)) {
-      if (!isAvailableStore(code)) continue;
-      if (!snap.in_stock || (it.preferredStore && it.preferredStore !== code)) continue;
-      if (!usablePrice(ws, snap)) continue;
-      const found = linePrice(it, it.qty, snap, code);
+    for (const [code, { product, snap }] of Object.entries(basketOffers(ws, basketId, it))) {
+      if (!snap.in_stock) continue;
+      const found = linePrice(product, it.qty, snap, code);
       if (!found) continue;
       totals[code] = Math.round(((totals[code] || 0) + found.value) * 100) / 100;
     }
