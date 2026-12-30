@@ -618,7 +618,10 @@ function buildVariant(
         card_id: offer ? offer.card_id : null,
         card_name: cardName,
         product_id: ln.product_id,
-        product_name: ln.title || ln.name,
+        ...(ln.expected_products?.[store.code]
+          ? { expected_product_id: ln.expected_products[store.code].id,
+              expected_sku: ln.expected_products[store.code].sku } : {}),
+        product_name: ln.expected_products?.[store.code]?.name || ln.title || ln.name,
         qty: ln.qty,
         unit: ln.unit,
         price,

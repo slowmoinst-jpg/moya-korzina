@@ -1,4 +1,4 @@
-import{n as e,s as t}from"./format-imi74E_D.js";import{t as n}from"./storeAvailability-CCl6G0bR.js";var r=`name,qty,note\r
+import{n as e,s as t}from"./format-imi74E_D.js";import{t as n}from"./storeAvailability-CSVUtrMa.js";var r=`name,qty,note\r
 "Масло сливочное ВКУСНОТЕЕВО Традиционное 82,5% высший сорт, без змж, 200г",2,"сливочное масло, две пачки"\r
 "Масло подсолнечное для жарки и фритюра СЛОБОДА рафинированное дезодорированное высший сорт, 1000мл",1,растительное масло\r
 "Сметана из топленых сливок ПРОСТОКВАШИНО 15%, без змж, 260г",1,сметана\r

@@ -57,7 +57,9 @@ test('оба поиска явно показывают цену за кг, а �
   const ws = workspace();
   const result = localSearchProducts(ws, 'сыр')[0];
   const picker = renderToStaticMarkup(React.createElement(StoreProductPicker, {
-    ws, code: 'magnit', name: 'Магнит', quantities: new Map(), add: () => {}, close: () => {},
+    ws, code: 'magnit', name: 'Магнит', quantities: new Map(), choose: () => {}, close: () => {},
+    replacing: { product_id: 2, name: 'Сыр', qty: 0.7, unit: 'kg', photo: null, weight_g: null },
+    confirmingId: null, error: '', changeQuery: () => {},
   }));
   assert.match(picker, /750/);
   assert.match(picker, /\/кг/);
@@ -77,7 +79,9 @@ test('фасованный товар показывает цену упаков
   const ws = workspace();
   ws.prices['1'].magnit = {...base, unit: 'pcs', weight_g: 400, price: 300};
   const picker = renderToStaticMarkup(React.createElement(StoreProductPicker, {
-    ws, code: 'magnit', name: 'Магнит', quantities: new Map(), add: () => {}, close: () => {},
+    ws, code: 'magnit', name: 'Магнит', quantities: new Map(), choose: () => {}, close: () => {},
+    replacing: { product_id: 2, name: 'Сыр', qty: 0.7, unit: 'kg', photo: null, weight_g: null },
+    confirmingId: null, error: '', changeQuery: () => {},
   }));
   assert.match(picker, /300/);
   assert.match(picker, /\/уп\. 400 г/);

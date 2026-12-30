@@ -330,6 +330,7 @@ def test_link_order_distinguishes_estimate_from_store_total(browser, spa_server,
         store = next(row for row in ws["stores"] if row["code"] == code)
         store.update(delivery_fee=0, free_delivery_from=0, min_order=0)
         quote = dict(store_code=code, status="ready", stamp="link-check", available_count=0,
+                     basket_id=1, expires_at_ms=int(time.time() * 1000) + 3600000,
                      total_count=1, missing_names=[], cart_link=f"https://{host}/basket/?share=test",
                      source="ours", totals_usable=False, items_confirmed=False)
         price = dict(store_code=code, price=119.99, sku="3390", raw_name=product_name, unit="pcs",

@@ -4,7 +4,7 @@ import type { WorkspaceSnapshot } from '../types';
 import { goods, rub, STORE_HOME_URLS } from '../../src/shared/format';
 import { requestCartLink } from '../api';
 import { KorzinaBridge } from '../device';
-import { connected, confirmedCart, currentLink, hasCurrentExtraItems, openCartForReview, orderLines, shoppingLine, storeKey, storeLink, transferWarnings } from '../utils/checkout';
+import { collectionContext, connected, confirmedCart, currentLink, hasCurrentExtraItems, openCartForReview, orderLines, shoppingLine, storeKey, storeLink, transferWarnings } from '../utils/checkout';
 import { getStoreThresholdInfo } from '../utils/unifiedBasket';
 import { ChainMark, Icon } from './Icons';
 
@@ -47,9 +47,10 @@ export function CheckoutDialog({ ws, variant, basket, listOnly, close, login, re
   const selection = JSON.stringify({ stamp, basket, stores });
   const storeUrl = (s: Variant['stores'][number]) => {
     const saved = links[s.store_code];
-    if (saved && saved.stamp === stamp) return saved.url;
+    if (saved && saved.stamp === selection) return saved.url;
+    if (s.lines.some(l => l.expected_product_id != null)) return null;
     return currentLink(s.store_code, ws.storeQuotes?.[s.store_code], stamp,
-      split || variant.missing_products.length > 0, s.lines.length);
+      split || variant.missing_products.length > 0, s.lines.length, basket);
   };
   const readyForSplit = variant.stores.every(s => {
     const c = ws.connections[s.store_code];
@@ -85,10 +86,14 @@ export function CheckoutDialog({ ws, variant, basket, listOnly, close, login, re
     setPreparing(code);
     setLinkError(null);
     try {
-      const result = await requestCartLink(code, basket, stamp, stores[code].map(l => l.product_id));
+      const lines = stores[code];
+      const expected = lines.some(l => l.expected_product_id != null)
+        ? lines.map(l => l.expected_product_id ?? l.product_id) : undefined;
+      const skus = expected ? lines.map(l => l.expected_sku ?? null) : undefined;
+      const result = await requestCartLink(code, basket, stamp, lines.map(l => l.product_id), expected, skus);
       const url = result.stamp === stamp ? storeLink(code, result.url) : null;
       if (!url) throw new Error('Ссылка не подходит к этой корзине. Обновите данные.');
-      setLinks(prev => ({ ...prev, [code]: { url, stamp } }));
+      setLinks(prev => ({ ...prev, [code]: { url, stamp: selection } }));
     } catch (e) {
       const fallback = 'Не удалось создать ссылку. Войдите в магазин или скопируйте список.';
       const status = (e as { status?: number }).status;
@@ -98,7 +103,7 @@ export function CheckoutDialog({ ws, variant, basket, listOnly, close, login, re
     }
   }
   function describe(line: Variant['stores'][number]['lines'][number]) {
-    const product = ws.products.find(p => p.id === line.product_id);
+    const product = ws.products.find(p => p.id === (line.expected_product_id ?? line.product_id));
     return shoppingLine(line, product?.weight_g, product?.name, product?.title);
   }
   function shoppingList(code: string) {
@@ -138,7 +143,7 @@ export function CheckoutDialog({ ws, variant, basket, listOnly, close, login, re
   }
   function prepare() {
     if (ws.isDemo || !stamp || !basket) return false;
-    if (!KorzinaBridge.ordered(selection)) {
+    if (!KorzinaBridge.ordered({ stamp, basket, stores, context: collectionContext(ws, basket, stamp) })) {
       setMessage('Сборка не началась. Обновите данные и попробуйте ещё раз.');
       return false;
     }
@@ -203,6 +208,7 @@ export function CheckoutDialog({ ws, variant, basket, listOnly, close, login, re
         const hasExtra = !waiting && !edited && (!(split && sent) && hasCurrentExtraItems(code, quote, stamp, basket) ||
           (sent && orderWarnings.selection === selection && orderWarnings.codes.includes(code)));
         const fromQuote = !split && !variant.missing_products.length && !!basket &&
+          !s.lines.some(l => l.expected_product_id != null) &&
           quote?.basket_id === basket && quote.store_code === code && confirmedCart(quote, stamp, s.lines.length);
         const ready = !edited && !hasExtra && (fromQuote || (sent && completed.includes(code)));
         // На витрине Дикси показана корзина со сбором, но без доставки.

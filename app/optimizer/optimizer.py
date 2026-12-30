@@ -335,6 +335,8 @@ def _build_variant(lines: list[BasketLine], combo: tuple[Store, ...], assign: li
                 product_id=line.product_id, product_name=line.title or line.name,
                 qty=line.qty, price=price, discount=share,
                 note=line.notes.get(store.code),
+                expected_product_id=line.fallback.get(store.code) or line.product_id,
+                expected_sku=getattr(line, "skus", {}).get(store.code),
             ))
         residue = round(discount - sum(v.discount for v in vlines), 2)
         if vlines and residue:

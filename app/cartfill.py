@@ -70,15 +70,72 @@ def preferred_variant(basket_id: int):
     return _pick_preferred(variants)
 
 
-def fill_store(phone: str, store, *, dry_run: bool = False, again: bool = False) -> str:
+def fill_store(phone: str, store, *, dry_run: bool = False, again: bool = False,
+               basket_id: int | None = None) -> str:
     """Одна сеть варианта: положить в кабинет, получить ссылку или сказать, почему нельзя."""
     from app import cartplan, handover, store_accounts, users
     from app.shopbrowser import cart, driver
     from app.shopbrowser import store as shopstore
 
     code = store.store_code
-    lines = store.lines or []
+    original_lines = list(store.lines or [])
+    lines = original_lines
     kind = handover.KIND_BY_STORE.get(code, handover.LIST)
+    changed_note = "Состав корзины или выбранный товар изменился — пересчитайте корзину."
+
+    if basket_id is not None:
+        from app import cartstatus, cartrun, repo
+        from app.catalog.model import placeholder_sku
+
+        shop = repo.get_store(code)
+        if not shop:
+            return changed_note
+        stamp = cartrun.stamp_of(basket_id)
+
+        def snapshot():
+            items = {int(item["product_id"]): item for item in repo.basket_items(basket_id)}
+            resolved = cartstatus.swap_lines(original_lines, shop, basket_id=basket_id)
+            if len(resolved) != len(original_lines):
+                return None
+            state = []
+            for original, actual in zip(original_lines, resolved):
+                item = items.get(original.product_id)
+                expected = getattr(original, "expected_product_id", None)
+                if (not item or abs(float(item["qty"]) - float(original.qty)) > 1e-9
+                        or (expected is not None and actual.product_id != expected)):
+                    return None
+                product = repo.get_product(actual.product_id)
+                mapping = repo.confirmed_mapping(actual.product_id, shop.id)
+                expected_sku = getattr(original, "expected_sku", None)
+                if expected_sku is not None and str((mapping or {}).get("sku") or "") != expected_sku:
+                    return None
+                if kind != handover.LINK and mapping and placeholder_sku(mapping.get("sku"), code):
+                    real = repo.confirmed_mapping(actual.product_id, shop.id, real_only=True)
+                    if real and real.get("id") != mapping.get("id"):
+                        return None
+                state.append((original.product_id, float(item["qty"]), item.get("fallback_product_id"),
+                              actual.product_id,
+                              (product.name, product.unit, product.weight_g) if product else None,
+                              tuple(mapping.get(k) for k in ("id", "sku", "raw_name", "unit", "weight_g"))
+                              if mapping else None))
+            return resolved, tuple(state)
+
+        initial = snapshot()
+        if initial is None:
+            return changed_note
+        lines, initial_state = initial
+
+        def changed():
+            current = snapshot()
+            return cartrun.stamp_of(basket_id) != stamp or current is None or current[1] != initial_state
+    else:
+        # Старые прямые вызовы без номера корзины не могут подтверждать замену из расчёта.
+        if any(getattr(line, "expected_product_id", None) is not None
+               or getattr(line, "expected_sku", None) is not None for line in original_lines):
+            return changed_note
+
+        def changed():
+            return False
 
     if kind == handover.LINK:
         # Лента и ВкусВилл принимают корзину ССЫЛКОЙ: её создаёт сеть, а корзина
@@ -86,14 +143,49 @@ def fill_store(phone: str, store, *, dry_run: bool = False, again: bool = False)
         # положить, поэтому ссылка и есть итог — её надо донести до человека.
         if dry_run:
             return f"сеть отдаст корзину ссылкой ({len(lines)} поз.)"
+        if changed():
+            return changed_note
         got = handover.for_store(code, lines)
         if got.link:
+            if changed():
+                return changed_note
             return f"корзина собрана по ссылке — откройте её, войдя в сеть: {got.link}"
         return f"ссылку сеть не выдала. {got.note}"
 
     plan = cartplan.build(code, lines, force=True, verify_prices=True)
+    if changed():
+        return changed_note
     if not plan.lines:
         return plan.note or "ни одна позиция этой сети не знакома — класть нечего"
+    if basket_id is None:
+        # В старых вызовах нет снимка корзины. Проверяем, что verify проверил
+        # тот же артикул, который cartplan собирается отправить.
+        from app import repo
+
+        shop = repo.get_store(code)
+        for line in plan.lines:
+            product_id = getattr(line, "product_id", None)
+            if not product_id:
+                continue
+            mapping = repo.confirmed_mapping(product_id, shop.id) if shop else None
+            if not mapping or str(mapping.get("sku") or "") != str(line.sku):
+                return changed_note
+    if code == "metro":
+        from app import purchase
+
+        groups = {}
+        for line in plan.lines:
+            groups.setdefault(str(line.sku), []).append(line)
+        for group in groups.values():
+            if len(group) < 2:
+                continue
+            products = {line.product_id for line in group}
+            if None in products or len(products) != 1:
+                return "Разные товары связаны с одним артикулом METRO. Проверьте связи и пересчитайте корзину."
+            count = sum(purchase.pieces(line.qty, line.unit, line.pack_g, line.per, limit=None)[0]
+                        for line in group)
+            if count > purchase.QTY_LIMIT:
+                return f"Для одного товара получается больше {purchase.QTY_LIMIT} упаковок. Уменьшите количество."
     # Сеть, чью корзину мы умеем наполнять, без входа молчит о причине: умение
     # включает только вход, сохранённый на «Кабинете» (store_accounts.mark_connected),
     # и cartplan.why_not ответил бы описанием сети вместо «войдите». Говорим прямо.
@@ -115,6 +207,8 @@ def fill_store(phone: str, store, *, dry_run: bool = False, again: bool = False)
     if dry_run:
         return f"положу в корзину {len(plan.lines)} поз. на {plan.total:.2f} ₽{unknown}"
 
+    if changed():
+        return changed_note
     started = cart.start(code, phone, plan, wait=True, again=again)
     # Передача с ожиданием закрывает рабочее место за собой, как её фоновый поток,
     # а пачке оно нужно дальше — под следующую сеть.
@@ -170,7 +264,7 @@ def run(phones: list[str] | None = None, basket: int | None = None,
                        f"{best.title}, {best.total:.2f} ₽; {where}")
             for store in best.stores:
                 try:
-                    note = fill_store(phone, store, dry_run=dry_run, again=again)
+                    note = fill_store(phone, store, dry_run=dry_run, again=again, basket_id=basket_id)
                 except Exception as exc:  # noqa: BLE001 — одна сеть не должна ронять остальные
                     log.exception("%s: корзина не передалась", store.store_code)
                     users.open_workspace(phone)

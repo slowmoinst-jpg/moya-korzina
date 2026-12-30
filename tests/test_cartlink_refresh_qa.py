@@ -175,8 +175,8 @@ def test_outdated_request_does_not_call_store(harness):
     assert calls == []
 
 
-def test_link_may_omit_unmapped_products_without_contacting_network(monkeypatch):
-    """Ограничение существующего построителя: URL не доказывает полноту состава."""
+def test_link_cannot_omit_unmapped_products_without_contacting_network(monkeypatch):
+    """Если один из товаров неизвестен, не отправляем неполную корзину."""
     from app import location, service
 
     sent = []
@@ -186,8 +186,11 @@ def test_link_may_omit_unmapped_products_without_contacting_network(monkeypatch)
     monkeypatch.setattr(location, "for_store", lambda code: None)
     monkeypatch.setattr(service, "_cart_builder", lambda code: lambda items, loc: sent.extend(items) or "https://lenta.test/cart")
     lines = [SimpleNamespace(product_id=1, qty=1), SimpleNamespace(product_id=2, qty=1)]
+    assert service.cart_link("lenta", lines) is None
+    assert sent == []
+    monkeypatch.setattr(repo, "confirmed_mapping", lambda pid, sid: {"sku": str(100 + pid)})
     assert service.cart_link("lenta", lines) == "https://lenta.test/cart"
-    assert sent == [(101, 1.0, None)]
+    assert sent == [(101, 1.0, None), (102, 1.0, None)]
 
 
 def test_real_threads_old_response_finishes_after_new_cart(tmp_path, monkeypatch):

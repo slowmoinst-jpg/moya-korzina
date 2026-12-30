@@ -1,5 +1,5 @@
 import { searchPhoton } from '../shared/addressSearch.js';
-import { isAvailableStore } from '../shared/storeAvailability.js';
+import { isAvailableStore, lineStamp, usableStoreSku } from '../shared/storeAvailability.js';
 import { searchPrice } from '../shared/searchPrice.js';
 import { linePrice, volumeWeightConflict } from '../shared/linePrice.js';
 import { matchesProductQuery, purchasedProducts, rankProducts } from '../shared/searchRank.js';
@@ -42,6 +42,29 @@ import type {
 
 export const apiRouter = Router();
 
+function fallbackIn(ws: Workspace, item: BasketItem, code: string) {
+  const id = item.fallback_product_id;
+  if (!id || id === item.product_id) return null;
+  const alt = ws.products.get(id);
+  const before = ws.prices.get(item.product_id)?.get(code);
+  const offer = ws.prices.get(id)?.get(code);
+  const fresh = (p: StoreProductPrice) => ws.phone === DEMO_PHONE ||
+    (p.source === 'live' && (p.expires_at_ms ?? Date.parse(p.fetched_at) + 6 * 3600000) > Date.now());
+  if (!alt?.active || alt.unit !== ws.products.get(item.product_id)?.unit ||
+      (before && (before.in_stock || !fresh(before))) ||
+      !offer?.in_stock || !usableStoreSku(code, offer.sku, ws.phone === DEMO_PHONE) ||
+      !fresh(offer) || !searchPrice(offer)) return null;
+  return { productId: id, sku: offer.sku };
+}
+
+function basketFallbacks(ws: Workspace, basketId: number | null) {
+  if (basketId == null) return null;
+  const lines = ws.basketItems.get(basketId)?.filter(item => item.fallback_product_id);
+  if (!lines?.length) return null;
+  return { basketId, items: Object.fromEntries(lines.map(item => [item.product_id,
+    Object.fromEntries(SEED_STORES.map(s => [s.code, fallbackIn(ws, item, s.code)]))])) };
+}
+
 export interface SerializedWorkspace {
   phone: string;
   phoneLabel: string;
@@ -59,6 +82,7 @@ export interface SerializedWorkspace {
   nextBasketId: number;
   /** basket_id (as string key) -> BasketItem[] */
   basketItems: Record<string, BasketItem[]>;
+  fallbacks: ReturnType<typeof basketFallbacks>;
   basketStamp: string | null;
   history: PurchaseRow[];
   receipts: ReceiptRecord[];
@@ -126,6 +150,7 @@ export function serializeWorkspace(ws: Workspace): SerializedWorkspace {
     baskets: ws.baskets.map((b) => ({ ...b })),
     nextBasketId: ws.nextBasketId,
     basketItems,
+    fallbacks: basketFallbacks(ws, ws.lastBasketId ?? ws.baskets[0]?.id ?? null),
     basketStamp: workspaceStamp(ws),
     history: ws.history.map((h) => ({ ...h })),
     receipts: ws.receipts.map((r) => ({ ...r })),
@@ -352,12 +377,15 @@ apiRouter.post('/sync', (req, res) => {
           .filter((it) => Number.isFinite(Number(it.product_id)) && Number(it.qty) > 0)
           .map((it) => {
             const previous = previousItems.find((item) => item.product_id === Number(it.product_id));
+            const alt = it.fallback_product_id && ws.products.get(it.fallback_product_id);
             const retiredPreference = previous?.preferred_store && !isAvailableStore(previous.preferred_store)
               ? previous.preferred_store : null;
             return {
               basket_id: bid,
               product_id: Number(it.product_id),
               qty: Math.round(Number(it.qty) * 1000) / 1000,
+              fallback_product_id: alt && alt.active && alt.id !== Number(it.product_id) &&
+                alt.unit === ws.products.get(Number(it.product_id))?.unit ? alt.id : null,
               preferred_store: SEED_STORES.some(s => s.code === it.preferred_store)
                 ? it.preferred_store : retiredPreference,
             };
@@ -632,22 +660,29 @@ apiRouter.get('/runs', (req, res) => {
       ? Number(rawBasket)
       : snap.lastBasketId;
   let prices: typeof snap.prices | null = snap.prices;
+  const fallbacks = basketFallbacks(ws, targetBasketId);
   if (targetBasketId !== null && snap.basketItems[String(targetBasketId)]) {
     const filtered: typeof snap.prices = {};
     for (const item of snap.basketItems[String(targetBasketId)]) {
       const k = String(item.product_id);
       if (snap.prices[k]) filtered[k] = snap.prices[k];
+      if (item.fallback_product_id) {
+        const id = String(item.fallback_product_id);
+        filtered[k] ??= {};
+        filtered[id] = snap.prices[id] ?? {};
+      }
     }
     prices = filtered;
   }
   const pricesVersion = Object.keys(snap.prices).length;
   const rawPv = typeof req.query.pv === 'string' ? Number(req.query.pv) : NaN;
-  if (Number.isFinite(rawPv) && rawPv === pricesVersion) {
+  if (!fallbacks && Number.isFinite(rawPv) && rawPv === pricesVersion) {
     prices = null;
   }
   res.json({
     ok: true,
     basketStamp: snap.basketStamp,
+    fallbacks,
     storeQuotes: snap.storeQuotes,
     connections: snap.connections,
     prices,
@@ -733,7 +768,7 @@ function workspaceStamp(ws: Workspace) {
 
 function computePlanStamp(basketId: number, items: BasketItem[], address: string | null): string {
   const parts = items
-    .map((it) => `${it.product_id}:${it.qty}`)
+    .map((it) => lineStamp(it, it.preferred_store))
     .sort()
     .join(',');
   return `${basketId}|${parts}|${(address || '').trim().toLowerCase()}`;
@@ -810,7 +845,11 @@ apiRouter.post('/device/cartplan', (req, res) => {
       const product = item && ws.products.get(item.product_id);
       if (!item || !product || seen.has(id) || typeof raw.qty !== 'number' ||
           !Number.isFinite(raw.qty) || raw.qty <= 0 || Math.abs(raw.qty - item.qty) > 1e-9 ||
-          raw.unit !== product.unit) {
+          raw.unit !== product.unit ||
+          (item.preferred_store && isAvailableStore(item.preferred_store) && item.preferred_store !== store) ||
+          ('expected_product_id' in raw && raw.expected_product_id !== (fallbackIn(ws, item, store)?.productId ?? id)) ||
+          ('expected_sku' in raw && (typeof raw.expected_sku !== 'string' || !raw.expected_sku ||
+            ws.prices.get(raw.expected_product_id)?.get(store)?.sku !== raw.expected_sku))) {
         res.status(409).json({ ok: false, error: 'Состав корзины изменился. Обновите выбор.' });
         return;
       }
@@ -831,9 +870,9 @@ apiRouter.post('/device/cartplan', (req, res) => {
   const search: Array<{ product_id: number; name: string; url: string; search_alt: string; clicks: number }> = [];
 
   for (const item of basketItems) {
-    const prod = ws.products.get(item.product_id);
+    const prod = ws.products.get(fallbackIn(ws, item, store)?.productId ?? item.product_id);
     if (!prod) continue;
-    const snap = ws.prices.get(item.product_id)?.get(store);
+    const snap = ws.prices.get(prod.id)?.get(store);
     if (snap && volumeWeightConflict(prod, snap, store)) {
       res.status(400).json({ ok: false, error: 'Проверьте «' + prod.name + '». Нельзя пересчитать объём в вес без массы упаковки.' });
       return;
@@ -862,6 +901,7 @@ apiRouter.post('/device/cartplan', (req, res) => {
   const existing = ws.storeQuotes.get(store);
   ws.storeQuotes.set(store, {
     store_code: store,
+    basket_id: basketId,
     status: 'collecting',
     stamp: responseStamp,
     updated_at: nowStamp(),
@@ -885,6 +925,7 @@ apiRouter.post('/device/cartplan', (req, res) => {
     basket: basketId,
     stamp: responseStamp,
     ...(basketComplete ? { basket_complete: true } : {}),
+    ...(basketItems.some(item => item.fallback_product_id) ? { has_fallbacks: true } : {}),
     total: Math.round(ourTotal * 100) / 100,
     address: ws.address,
     point: ws.point,
@@ -920,6 +961,7 @@ apiRouter.post('/device/cartprogress', (req, res) => {
 
   ws.storeQuotes.set(store, {
     store_code: store,
+    basket_id: Number.isSafeInteger(req.body?.basket) ? req.body.basket : null,
     status: 'collecting',
     stamp: typeof req.body?.stamp === 'string' ? req.body.stamp : existing?.stamp ?? null,
     updated_at: nowStamp(),
@@ -1122,6 +1164,7 @@ apiRouter.post('/device/cartreport', (req, res) => {
 
   const quote: StoreCartQuote = {
     store_code: store,
+    basket_id: Number.isSafeInteger(req.body?.basket) ? req.body.basket : null,
     status: 'ready',
     stamp: typeof req.body?.stamp === 'string' ? req.body.stamp : null,
     updated_at: now,

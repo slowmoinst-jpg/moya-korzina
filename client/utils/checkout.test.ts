@@ -11,7 +11,7 @@ import { minimumsAfterEdit, connected, confirmedCart, currentLink, hasCurrentExt
 const stamp = '010203040506';
 const url = 'https://lenta.com/basket/?share_id=test';
 const quote = {
-  store_code: 'lenta', stamp, status: 'ready', available_count: 2, total_count: 2,
+  store_code: 'lenta', basket_id: 1, stamp, status: 'ready', available_count: 2, total_count: 2,
   missing_names: [], items_confirmed: true, totals_usable: false, cart_link: url, expires_at_ms: Date.now() + 60000,
 } as unknown as StoreCartQuote;
 
@@ -25,15 +25,19 @@ test('a saved preference does not prove a usable login', () => {
 });
 
 test('a link must match the shop, the current list and the selected items', () => {
-  assert.equal(currentLink('lenta', quote, stamp, false, 2), url);
-  assert.equal(currentLink('lenta', quote, stamp, true, 2), null);
-  assert.equal(currentLink('lenta', quote, stamp, false, 1), null);
-  assert.equal(currentLink('lenta', quote, 'old', false), null);
-  assert.equal(currentLink('lenta', { ...quote, store_code: 'magnit' }, stamp, false), null);
-  assert.equal(currentLink('lenta', { ...quote, missing_names: ['Рис'] }, stamp, false, 2), null);
+  assert.equal(currentLink('lenta', quote, stamp, false, 2, 1), url);
+  assert.equal(currentLink('lenta', quote, stamp, false, 2, 2), null);
+  assert.equal(currentLink('lenta', quote, stamp, false, 2, null), null);
+  assert.equal(currentLink('lenta', { ...quote, basket_id: undefined }, stamp, false, 2, 1), null);
+  assert.equal(currentLink('lenta', { ...quote, expires_at_ms: Date.now() - 1 }, stamp, false, 2, 1), null);
+  assert.equal(currentLink('lenta', quote, stamp, true, 2, 1), null);
+  assert.equal(currentLink('lenta', quote, stamp, false, 1, 1), null);
+  assert.equal(currentLink('lenta', quote, 'old', false, 2, 1), null);
+  assert.equal(currentLink('lenta', { ...quote, store_code: 'magnit' }, stamp, false, 2, 1), null);
+  assert.equal(currentLink('lenta', { ...quote, missing_names: ['Рис'] }, stamp, false, 2, 1), null);
   assert.equal(currentLink('vkusvill', { ...quote, store_code: 'vkusvill', total_count: 21,
-    cart_link: 'https://vkusvill.ru/cart/' }, stamp, false, 21), null);
-  assert.equal(currentLink('lenta', { ...quote, total_count: 101 }, stamp, false, 101), null);
+    cart_link: 'https://vkusvill.ru/cart/' }, stamp, false, 21, 1), null);
+  assert.equal(currentLink('lenta', { ...quote, total_count: 101 }, stamp, false, 101, 1), null);
 });
 
 test('shop links only navigate to the corresponding HTTPS domain', () => {
@@ -110,6 +114,8 @@ test('добор сохраняет только свежий минимум э�
       min_order: 1200, store_total: 800, expires_at_ms: 3000 } } } as unknown as WorkspaceSnapshot;
   const limits = { lenta: { amount: 1200, until: 3000 } };
   assert.deepEqual(minimumsAfterEdit(ws, ws, 2000), limits);
+  const sameItems = { ...ws, lastBasketId: 2 };
+  assert.deepEqual(minimumsAfterEdit(sameItems, sameItems, 2000), {});
   const next = { ...ws, storeQuotes: {}, basketMinimums: limits, basketStamp: null };
   assert.deepEqual(minimumsAfterEdit(next, next, 2001), limits);
   assert.deepEqual(minimumsAfterEdit(next, next, 3000), {});

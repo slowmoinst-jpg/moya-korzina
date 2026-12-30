@@ -121,6 +121,8 @@ test('StoreCartSnapshot live min_order, service_fee, delivery=0, anti-double-dis
     storeQuotes: {
       magnit: {
         store_code: 'magnit',
+        basket_id: 1,
+        expires_at_ms: Date.now() + 60_000,
         status: 'ready',
         stamp: 'abc123',
         updated_at: '2026-12-15T10:00:00Z',
@@ -144,6 +146,8 @@ test('StoreCartSnapshot live min_order, service_fee, delivery=0, anti-double-dis
       },
       vkusvill: {
         store_code: 'vkusvill',
+        basket_id: 1,
+        expires_at_ms: Date.now() + 60_000,
         status: 'ready',
         stamp: 'abc123',
         updated_at: '2026-12-15T10:00:00Z',
@@ -195,6 +199,22 @@ test('StoreCartSnapshot live min_order, service_fee, delivery=0, anti-double-dis
   assert.equal(mag.below_min_order, true);
   assert.equal(mag.min_order_effective, 1200);
   assert.equal(mag.live_verified, true);
+  // У двух списков с одинаковыми товарами и адресом может совпасть stamp.
+  const other = { ...ws, lastBasketId: 2,
+    baskets: [...ws.baskets, { ...ws.baskets[0], id: 2 }],
+    basketItems: { ...ws.basketItems, '2': [{ ...ws.basketItems['1'][0], basket_id: 2 }] } };
+  const compared = (copy: WorkspaceSnapshot) => buildBoardClient(copy, 2, null).allVariants
+    .find(v => v.stores.length === 1 && v.stores[0].store_code === 'magnit')!.stores[0];
+  const q = ws.storeQuotes!.magnit;
+  for (const wrong of [q, { ...q, basket_id: null }, { ...q, basket_id: 2, store_code: 'lenta' },
+    { ...q, basket_id: 2, expires_at_ms: Date.now() - 1 }]) {
+    const part = compared({ ...other, storeQuotes: { magnit: wrong } });
+    assert.equal(part.live_verified, false);
+    assert.equal(part.network_total, null);
+    assert.equal(part.min_order_effective, 500);
+    assert.equal(part.total, 949);
+  }
+  assert.equal(compared({ ...other, storeQuotes: { magnit: { ...q, basket_id: 2 } } }).total, 839);
   // ВкусВилл со статусом source='ours' (MCP-оценка) не помечается live_verified
   assert.equal(vvVar.stores[0].live_verified, false);
 });

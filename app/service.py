@@ -109,7 +109,7 @@ def line_price(product_id: int, store: Store, qty: float, unit: str,
                point_key: str | None = None) -> dict | None:
     """Во что обойдётся позиция корзины в магазине. None — сравнимой цены нет.
 
-    Возвращает {"value", "adjust", "in_stock", "note"}:
+    Возвращает {"value", "adjust", "in_stock", "note", "sku"}:
       value   — ДЕНЬГИ: столько заплатит человек за то, что ляжет в корзину;
       adjust  — поправка ТОЛЬКО ДЛЯ ВЫБОРА (разная фасовка), в оплату не входит.
 
@@ -227,6 +227,7 @@ def line_price(product_id: int, store: Store, qty: float, unit: str,
         "adjust": round(adjust, 2),
         "in_stock": bool(snap.get("in_stock", 1)),
         "note": note,
+        "sku": snap.get("sp_sku"),
     }
 
 
@@ -314,6 +315,7 @@ def _drop_implausible(line: BasketLine) -> None:
             line.in_stock.pop(code, None)
             line.adjust.pop(code, None)
             line.fallback.pop(code, None)
+            line.skus.pop(code, None)
             line.notes[code] = "цена не похожа на настоящую — в расчёт не берём"
 
 
@@ -346,6 +348,8 @@ def build_basket_lines(basket_id: int) -> list[BasketLine]:
                     if found is not None:
                         line.prices[store.code] = found["value"]
                         line.in_stock[store.code] = found["in_stock"]
+                        if found.get("sku"):
+                            line.skus[store.code] = str(found["sku"])
                         if found["adjust"]:
                             line.adjust[store.code] = found["adjust"]
                         line.notes[store.code] = f"замена: {fb_prod.name}"
@@ -357,6 +361,8 @@ def build_basket_lines(basket_id: int) -> list[BasketLine]:
                 continue
             line.prices[store.code] = found["value"]
             line.in_stock[store.code] = found["in_stock"]
+            if found.get("sku"):
+                line.skus[store.code] = str(found["sku"])
             if found["adjust"]:
                 line.adjust[store.code] = found["adjust"]
             if found["note"]:
@@ -657,8 +663,11 @@ def cart_link(store_code: str, lines, *, strict: bool = False,
     # фасовки считает она (Лента — своими порциями). Всё остальное уезжает целыми
     # штуками и упаковками: 0,7 кг сыра упаковками по 400 г — две, а не «0,7»
     # (ВкусВилл) и не одна (Лента), как было, пока ссылка брала количество корзины.
-    items: list[tuple[int, float, str | None]] = []
-    seen_skus: set[int] = set()
+    # Сначала считаем каждую исходную строку, затем складываем только один и тот же товар.
+    # Иначе 0,5 + 0,5 кг в упаковках по 400 г превратились бы из четырёх упаковок в три.
+    parts: dict[int, list[tuple[float, str | None]]] = {}
+    owners: dict[int, int] = {}
+    lenta_portions: dict[int, float] = {}
     for line in lines or []:
         product_id = getattr(line, "product_id", 0)
         mapping = (mappings.get(product_id) if strict and mappings is not None
@@ -666,15 +675,13 @@ def cart_link(store_code: str, lines, *, strict: bool = False,
         sku = (mapping or {}).get("sku")
         sku_text = str(sku or "")
         if not sku or not sku_text.isdigit():
-            if strict:
-                return None
-            continue
+            return None  # Неполная ссылка молча теряла бы одну из выбранных позиций.
         if strict and (not sku_text.isascii() or len(sku_text) > 32 or int(sku_text) <= 0):
             return None
-        if strict and int(sku_text) in seen_skus:
+        sku_id = int(sku_text)
+        if sku_id in owners and owners[sku_id] != product_id:
             return None
-        if strict:
-            seen_skus.add(int(sku_text))
+        owners[sku_id] = product_id
         qty = float(getattr(line, "qty", 1) if strict else (getattr(line, "qty", 1) or 1))
         if strict and (not math.isfinite(qty) or qty <= 0):
             return None
@@ -690,6 +697,17 @@ def cart_link(store_code: str, lines, *, strict: bool = False,
             if volume_weight_conflict(per, shop_unit, mass, None,
                                       product.name if product else getattr(line, "name", None), None):
                 return None
+            portion = _grams((mapping or {}).get("weight_g"))
+            if strict and store_code == "lenta" and portion:
+                if (not math.isfinite(portion) or
+                        volume_weight_conflict("kg", "pcs", None, portion, None, mapping.get("raw_name"))):
+                    return None
+                previous = lenta_portions.setdefault(sku_id, portion)
+                if previous != portion:
+                    return None
+                count, _ = purchase.pieces(qty, shop_unit, None, "pcs", limit=None)
+                parts.setdefault(sku_id, []).append((float(count), "lenta_portion"))
+                continue
             # SPA уже передаёт пересчитанные строки с unit="kg". Ручная передача
             # присылает штуки. Если масса неизвестна, в ней сохраняем число штук.
             if mass and math.isfinite(mass):
@@ -705,7 +723,7 @@ def cart_link(store_code: str, lines, *, strict: bool = False,
                 qty < vkusvill.MIN_QTY or qty > vkusvill.MAX_QTY or abs(qty - round(qty, 2)) > 1e-9
             ):
                 return None
-            items.append((int(sku), qty, "kg"))
+            parts.setdefault(sku_id, []).append((qty, "kg"))
             continue
         if per == "kg" and (not pack or not math.isfinite(pack)):
             return None
@@ -714,14 +732,58 @@ def cart_link(store_code: str, lines, *, strict: bool = False,
         count, _ = purchase.pieces(qty, shop_unit, pack, per, limit=None)
         if strict and store_code == "vkusvill" and count > vkusvill.MAX_QTY:
             return None
-        items.append((int(sku), float(count), None))
-    if not items:
+        parts.setdefault(sku_id, []).append((float(count), None))
+    if not parts:
+        return None
+    from app.connectors import lenta, vkusvill
+
+    if len(parts) > (lenta.CART_LIMIT if store_code == "lenta" else vkusvill.CART_LIMIT):
         return None
     try:
         # Адрес нужен Ленте, чтобы спросить у себя размер фасовки развесного товара
         # (её карточка отвечает только по точке). Без него количество считается
         # по-старому, одной фасовкой на килограмм, — работает, но грубее.
         place = location.for_store(store_code)
+        items: list[tuple[int, float, str | None]] = []
+        for sku, rows in parts.items():
+            units = {unit for _, unit in rows}
+            if len(units) != 1:
+                return None
+            unit = rows[0][1]
+            if store_code == "lenta" and unit == "lenta_portion":
+                # Проверяем фактическую порцию и ограничения до создания ссылки.
+                # Иначе цена за три порции может превратиться в одну или две.
+                rules = lenta._weight_rules(sku, place)
+                if not rules or not all(rules.get(key) for key in
+                                        ("weight_verified", "pack_verified", "limits_verified")):
+                    return None
+                if rules.get("pack_g") != lenta_portions[sku]:
+                    return None
+                total = sum(qty for qty, _ in rows)
+                if total < rules["min"] or total > rules["max"] or total % rules["step"]:
+                    return None
+                items.append((sku, total, None))
+                continue
+            if store_code == "lenta" and unit == "kg" and len(rows) > 1:
+                # Лента продаёт развес порциями: для каждой строки округляем отдельно.
+                rules = lenta._weight_rules(sku, place)
+                if not rules or not all(rules.get(key) for key in
+                                        ("weight_verified", "pack_verified", "limits_verified")):
+                    return None
+                pack = rules["pack_g"]
+                total = sum(max(1, math.ceil(qty * 1000 / pack - 1e-9)) for qty, _ in rows)
+                if total < rules["min"] or total > rules["max"] or total % rules["step"]:
+                    return None
+                items.append((sku, float(total), None))
+                continue
+            total = sum(qty for qty, _ in rows)
+            if store_code == "vkusvill":
+                if (total < vkusvill.MIN_QTY or total > vkusvill.MAX_QTY
+                        or (unit == "kg" and abs(total - round(total, 2)) > 1e-9)):
+                    return None
+                if unit == "kg":
+                    total = round(total, 2)
+            items.append((sku, total, unit))
         if strict and store_code == "lenta":
             return build(items, place, strict=True)
         return build(items, place)

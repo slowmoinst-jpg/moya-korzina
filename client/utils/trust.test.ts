@@ -23,6 +23,7 @@ function makeOffer(store_code: string, price: number, in_stock = true): StorePro
     price_per_kg: null,
     in_stock,
     fetched_at: '2026-11-26T10:00:00Z',
+    expires_at_ms: Date.now() + 60000,
     source: 'live',
   };
 }
@@ -137,6 +138,12 @@ test('estimateSingleStoreWithReplacements calculates honest full-basket total wi
   assert.equal(est.estimatedTotal, 999 + 225 * 2);
   assert.equal(est.suggestions.get(1)?.item.product.id, 2);
   assert.equal(est.suggestions.get(1)?.label, 'Ваш бренд');
+  ws.prices['2'].magnit.expires_at_ms = 1;
+  ws.prices['3'].magnit.sku = 'hist-3';
+  const stale = estimateSingleStoreWithReplacements('magnit', 'Магнит', 999, 6,
+    [{ product_id: 1, name: targetCheese.name, unit: 'pcs', weight_g: 200, qty: 2, photo: null }], ws, profile);
+  assert.equal(stale.suggestions.size, 0);
+  assert.equal(stale.unresolvedCount, 1);
 });
 
 test('estimateSingleStoreWithReplacements never suggests a product already in the basket', () => {

@@ -53,9 +53,12 @@ window.mountCheckout = (mode) => {
   const part = {store_code: code, store_name: name, lines: [line], subtotal: 100,
     total: 100, discount: 0, delivery: 0};
   const stores = [part];
+  const products = [{id: 1, name: 'Молоко', unit: 'pcs'}];
   const connections = {[code]: {connected: mode !== 'login', again: false, mode: 'session'}};
   if (split) {
-    stores.push({...part, store_code: 'magnit', store_name: 'Магнит'});
+    products.push({id: 2, name: 'Хлеб', unit: 'pcs'});
+    stores.push({...part, store_code: 'magnit', store_name: 'Магнит',
+      lines: [{...line, product_id: 2, product_name: 'Хлеб'}]});
     connections.magnit = {connected: true, again: false, mode: 'session'};
   }
   window.going = mode === 'busy' ? [code] : [];
@@ -63,7 +66,8 @@ window.mountCheckout = (mode) => {
   window.warningCodes = mode === 'split-warning' ? [code] : [];
   if (mode === 'split-legacy') delete window.Korzina.orderWarnings;
   const ws = {phone: 'fixture', isDemo: mode === 'demo', address: 'Тестовый адрес',
-    basketStamp: stamp, products: [{id: 1, name: 'Молоко', unit: 'pcs'}], prices: {},
+    basketStamp: stamp, products, prices: {},
+    basketItems: {'1': products.map(p => ({basket_id: 1, product_id: p.id, qty: 1}))},
     stores: [{id: 1, code, name, min_order: 0, free_delivery_from: 0}],
     connections, storeQuotes: {[code]: quote}};
   root.render(<CheckoutDialog key={mode} ws={ws} variant={{stores, missing_products: []}} basket={1}
@@ -192,6 +196,14 @@ def test_split_warning_uses_current_native_selection_and_review_does_not_reorder
     selection = page.evaluate("window.warningSelections.at(-1)")
     assert selection["basket"] == 1 and selection["stamp"] == "basket-stamp"
     assert set(selection["stores"]) == {"pyaterochka", "magnit"}
+    assert selection["stores"]["pyaterochka"][0]["product_id"] == 1
+    assert selection["stores"]["magnit"][0]["product_id"] == 2
+    saved = page.evaluate("JSON.parse(window.calls[0].selection)")
+    context = saved.pop("context")
+    assert saved == selection
+    assert context["basket"] == saved["basket"] and context["stamp"] == saved["stamp"]
+    assert context["has_fallbacks"] is False
+    assert {c["code"] for c in context["chains"] if c["login"] == "in"} == {"pyaterochka", "magnit"}
     page.get_by_role("button", name="Проверить в магазине").click()
     calls = page.evaluate("window.calls")
     assert [call["method"] for call in calls] == ["ordered", "openStore"]

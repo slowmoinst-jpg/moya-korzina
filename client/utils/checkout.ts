@@ -1,11 +1,23 @@
 import type { WorkspaceSnapshot } from '../types';
 import type { StoreCartQuote, StoreConnection, Variant } from '../../src/types';
-import { goods, qtyLabel, STORE_HOME_URLS } from '../../src/shared/format';
+import { goods, PHONE_CHAINS, qtyLabel, STORE_HOME_URLS } from '../../src/shared/format';
 import { nameWithPack } from '../../src/shared/packSize';
 import { KorzinaBridge } from '../device';
 
 export function connected(c?: StoreConnection) {
   return !!c?.connected && !c.again && c.mode !== 'manual';
+}
+
+/** Те же подключения нужны при ручном выборе магазинов без предварительной автосборки. */
+export function collectionContext(ws: WorkspaceSnapshot, basket: number, stamp: string) {
+  return {
+    basket, stamp, address: ws.address || '', point: ws.point,
+    has_fallbacks: !!ws.basketItems[String(basket)]?.some(row => row.fallback_product_id != null),
+    chains: PHONE_CHAINS.map(code => ({
+      code, login: connected(ws.connections[code]) ? 'in' : 'connect',
+      cookies: code === 'magnit' ? ['mg_at'] : [], sent: false,
+    })),
+  };
 }
 
 export function storeKey(variant: Variant) {
@@ -17,14 +29,29 @@ export function storeKey(variant: Variant) {
 export function orderLines(variant: Variant) {
   return Object.fromEntries(variant.stores.map(s => [s.store_code, s.lines.map(line => ({
     product_id: line.product_id, name: line.product_name, qty: line.qty, unit: line.unit,
+    ...(line.expected_product_id != null ? { expected_product_id: line.expected_product_id } : {}),
+    ...(line.expected_sku ? { expected_sku: line.expected_sku } : {}),
   }))]));
 }
 
-export function currentLink(code: string, quote: StoreCartQuote | undefined,
-                            stamp: string | null | undefined, split: boolean, count?: number) {
-  if (split || !stamp || quote?.stamp !== stamp || quote.store_code !== code || !quote.cart_link) return null;
-  if (count != null && (count !== quote.total_count || !!quote.missing_names?.length ||
-      (code === 'vkusvill' && count > 20) || (code === 'lenta' && count > 100))) return null;
+function freshQuote(q: StoreCartQuote, now = Date.now()) {
+  return typeof q.expires_at_ms === 'number' && Number.isFinite(q.expires_at_ms) && q.expires_at_ms > now;
+}
+
+// Одинаковый список по одному адресу даёт одинаковый stamp даже у разных корзин.
+export function quotesForBasket(quotes: WorkspaceSnapshot['storeQuotes'], basket: number | null | undefined,
+                                freshOnly = false): Record<string, StoreCartQuote> {
+  if (!basket) return {};
+  return Object.fromEntries(Object.entries(quotes ?? {}).filter(([code, q]) =>
+    q.basket_id === basket && q.store_code === code && (!freshOnly || freshQuote(q))));
+}
+
+export function currentLink(code: string, quote: StoreCartQuote | undefined, stamp: string | null | undefined,
+                            split: boolean, count: number, basket: number | null) {
+  if (split || !basket || !stamp || quote?.basket_id !== basket || quote.stamp !== stamp ||
+      quote.store_code !== code || !quote.cart_link || !freshQuote(quote)) return null;
+  if (!count || count !== quote.total_count || !!quote.missing_names?.length ||
+      (code === 'vkusvill' && count > 20) || (code === 'lenta' && count > 100)) return null;
   return storeLink(code, quote.cart_link);
 }
 
@@ -43,8 +70,7 @@ export function storeLink(code: string, url: string) {
 
 export function confirmedCart(quote: StoreCartQuote | undefined, stamp: string | null | undefined, count: number) {
   return !!stamp && quote?.stamp === stamp && quote.status === 'ready' && quote.items_confirmed === true &&
-    !quote.has_extra_items && typeof quote.expires_at_ms === 'number' && Number.isFinite(quote.expires_at_ms) &&
-    quote.expires_at_ms > Date.now() && count > 0 &&
+    !quote.has_extra_items && freshQuote(quote) && count > 0 &&
     quote.available_count === count && quote.total_count === count && !quote.missing_names.length;
 }
 
@@ -52,8 +78,7 @@ export function hasCurrentExtraItems(code: string, quote: StoreCartQuote | undef
                                      stamp: string | null | undefined, basket: number | null, now = Date.now()) {
   return !!stamp && !!basket && quote?.basket_id === basket && quote.store_code === code &&
     quote.stamp === stamp && (quote.status === 'ready' || (quote.status === 'error' && quote.reason === 'failed')) &&
-    quote.has_extra_items === true && typeof quote.expires_at_ms === 'number' &&
-    Number.isFinite(quote.expires_at_ms) && quote.expires_at_ms > now;
+    quote.has_extra_items === true && freshQuote(quote, now);
 }
 
 /** Открывает корзину сети для сверки, не запуская распределение товаров. */
@@ -67,10 +92,11 @@ export function transferWarnings(part: Variant['stores'][number], prices: Worksp
   let capped = false;
   const counts = new Map<string, number>();
   for (const line of part.lines) {
-    const snap = prices[String(line.product_id)]?.[part.store_code];
+    const pid = line.expected_product_id ?? line.product_id;
+    const snap = prices[String(pid)]?.[part.store_code];
     const unit = String(snap?.unit || '').toLowerCase();
     const pack = snap && unit !== 'kg' && unit !== 'кг' ? snap.weight_g : null;
-    const key = snap?.sku ? 'sku:' + snap.sku : 'product:' + line.product_id;
+    const key = snap?.sku ? 'sku:' + snap.sku : 'product:' + pid;
     if (line.unit === 'kg' && !(pack && pack > 0)) {
       weighed.push(shoppingLine(line));
       if (!counts.has(key)) counts.set(key, 0);
@@ -111,10 +137,10 @@ export function minimumsAfterEdit(prev: WorkspaceSnapshot, next: WorkspaceSnapsh
   for (const [code, floor] of Object.entries(prev.basketMinimums ?? {})) {
     if (floor.until > now) kept[code] = floor;
   }
-  for (const [code, q] of Object.entries(prev.storeQuotes ?? {})) {
-    if (!prev.basketStamp || q.stamp !== prev.basketStamp || q.store_code !== code ||
+  for (const [code, q] of Object.entries(quotesForBasket(prev.storeQuotes, prev.lastBasketId))) {
+    if (!prev.basketStamp || q.stamp !== prev.basketStamp ||
         q.status !== 'ready' || !q.totals_usable || q.source !== 'network' ||
-        !q.expires_at_ms || q.expires_at_ms <= now || !Number.isFinite(q.expires_at_ms)) continue;
+        !q.expires_at_ms || !freshQuote(q, now)) continue;
     if (q.min_order != null && q.min_order > 0 && Number.isFinite(q.min_order)) {
       kept[code] = { amount: q.min_order, until: q.expires_at_ms };
     } else if (q.min_order === 0) {

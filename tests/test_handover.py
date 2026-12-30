@@ -1022,6 +1022,7 @@ def test_metro_failing_to_accept_the_cart_is_loud_on_every_line(db, monkeypatch)
         raise RuntimeError("METRO отказала на POST корзины")
 
     monkeypatch.setattr(metro_cart, "fill", refuse)
+    monkeypatch.setattr(metro_cart, "read", lambda *_args: metro_cart.Basket())
     monkeypatch.setattr(metro_cart, "writable", lambda: True)
 
     got = cart.deliver("metro", "79990000041",

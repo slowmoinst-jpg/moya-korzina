@@ -75,6 +75,7 @@ export interface BasketItem {
 
 export interface BasketLine {
   product_id: number;
+  expected_products?: Record<string, { id: number; name: string; sku: string }>;
   name: string;
   title: string;
   unit: UnitType;
@@ -86,6 +87,9 @@ export interface BasketLine {
 }
 
 export interface VariantLine {
+  /** product_id остаётся ключом исходной строки, даже при замене в одной сети. */
+  expected_product_id?: number;
+  expected_sku?: string;
   store_code: string;
   store_name: string;
   card_id: number | null;

@@ -265,10 +265,11 @@ export async function pushSyncSnapshot(snapshot: WorkspaceSnapshot, body = snaps
   return requestJson('/api/sync', { method: 'POST', body });
 }
 
-export async function requestCartLink(store: string, basket: number, stamp: string, productIds: number[]) {
+export async function requestCartLink(store: string, basket: number, stamp: string, productIds: number[],
+                                      expectedProductIds?: number[], expectedSkus?: (string | null)[]) {
   if (!isAvailableStore(store)) throw new Error('Выберите другой магазин');
   return requestJson<{ url: string; stamp: string }>('/api/cart-link', {
-    method: 'POST', body: JSON.stringify({ store, basket, stamp, productIds }),
+    method: 'POST', body: JSON.stringify({ store, basket, stamp, productIds, expectedProductIds, expectedSkus }),
   });
 }
 
@@ -280,6 +281,7 @@ export async function fetchLiveRuns(opts?: {
   storeQuotes: NonNullable<WorkspaceSnapshot['storeQuotes']>;
   connections: WorkspaceSnapshot['connections'];
   prices: WorkspaceSnapshot['prices'] | null;
+  fallbacks?: WorkspaceSnapshot['fallbacks'];
   pricesVersion?: number | null;
   storePerks: NonNullable<WorkspaceSnapshot['storePerks']>;
   applyBonuses: boolean;

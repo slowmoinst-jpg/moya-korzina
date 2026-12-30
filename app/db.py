@@ -1,6 +1,7 @@
 """SQLite: схема (раздел 4 спецификации), подключение, инициализация, сиды."""
 from __future__ import annotations
 
+import json
 import os
 import re
 import sqlite3
@@ -346,7 +347,29 @@ def _add_late_indexes(conn: sqlite3.Connection) -> None:
 # Дикси. У Магнита, Ленты, ВкусВилла и METRO единица шла от самой сети — её не трогаем.
 FALSE_KG_CHAINS = ("pyaterochka", "samokat", "fixprice", "dixy")
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
+PREFERRED_BASELINE_PREFIX = "cartrun.preferred_baseline."
+
+
+def _migrate_preferred_baselines(conn: sqlite3.Connection) -> None:
+    """Сохранить старые закрепления по корзинам без изменения пользовательских строк."""
+    from app import chains
+
+    baskets: dict[int, list[tuple[int, str]]] = {}
+    for basket_id, product_id, code in conn.execute(
+        "SELECT basket_id, product_id, preferred_store FROM basket_items "
+        "WHERE preferred_store IS NOT NULL ORDER BY basket_id, product_id"
+    ):
+        if not isinstance(code, str):
+            continue
+        code = code.strip().lower()
+        if code and chains.is_active(code):
+            baskets.setdefault(int(basket_id), []).append((int(product_id), code))
+    conn.executemany(
+        "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING",
+        [(PREFERRED_BASELINE_PREFIX + str(basket_id), json.dumps(pairs, ensure_ascii=False))
+         for basket_id, pairs in baskets.items()],
+    )
 
 
 def _migrate_dixy_case(conn: sqlite3.Connection) -> None:
@@ -417,6 +440,8 @@ def _migrate(conn: sqlite3.Connection) -> None:
         _migrate_store_sizes(conn)
     if version < 4:
         _migrate_dixy_case(conn)
+    if version < 5:
+        _migrate_preferred_baselines(conn)
     if version < SCHEMA_VERSION:
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
