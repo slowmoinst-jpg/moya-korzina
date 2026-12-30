@@ -56,6 +56,45 @@ def test_pyat_cart_explains_missing_items_and_delivery_time_without_clicking(chr
     page.close()
 
 
+def test_pyat_delivery_pause_takes_priority_and_never_changes_the_order(chromium):
+    script = _script("CHECKOUT_PAGE_JS").replace("%s", "false")
+    page = chromium.new_page(viewport={"width": 360, "height": 740})
+    page.route("**/*", lambda route: route.fulfill(content_type="text/html; charset=utf-8", body="""
+        <script>window.taps = []</script>
+        <main>Корзина<br>Выберите время доставки<br>
+          <strong>Временно без доставки</strong>
+          <span>Скоро всё заработает, а пока можно собрать корзину</span>
+          <button onclick="taps.push('refresh')">Обновить</button>
+          <div>Ваш заказ</div>
+          <button disabled onclick="taps.push('order')">Оформить заказ</button>
+        </main>
+    """))
+    page.goto("https://5ka.ru/")
+    assert page.evaluate(script) == ""
+    page.evaluate("history.pushState({}, '', '/cart?from=menu')")
+    assert page.evaluate(script) == "pyat-paused"
+    assert page.evaluate("taps") == []
+    page.locator("strong").evaluate("n => n.innerText='Временно\\nбез\\u00a0доставки'")
+    assert page.evaluate(script) == "pyat-paused"
+    page.locator("main").evaluate("n => n.prepend('Товар '.repeat(220))")
+    assert page.evaluate(script) == "pyat-paused"
+    page.locator("main").evaluate("n => n.firstChild.remove()")
+    page.locator("strong").evaluate("n => n.hidden=true")
+    assert page.evaluate(script) == "pyat-time"
+    page.locator("strong").evaluate("n => n.hidden=false")
+    page.locator("main").evaluate("n => n.prepend('Товар '.repeat(220)+'Подтвердите, что вы не робот')")
+    assert page.evaluate(script) == "challenge"
+    page.locator("main").evaluate("n => n.firstChild.replaceWith('Товар '.repeat(220)+'403 Forbidden')")
+    assert page.evaluate(script) == "blocked"
+    page.locator("main").evaluate("n => n.firstChild.remove()")
+    page.evaluate("history.replaceState({}, '', '/cart/checkout/')")
+    assert page.evaluate(script) == ""
+    page.goto("https://example.org/cart/")
+    assert page.evaluate(script) == ""
+    assert page.evaluate("taps") == []
+    page.close()
+
+
 def test_dixy_cart_waits_for_the_panel_and_never_accepts_a_banner(chromium):
     page = chromium.new_page(viewport={"width": 360, "height": 740})
     page.set_content("""

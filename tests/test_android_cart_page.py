@@ -291,6 +291,9 @@ def test_perekrestok_login_opens_x5_instead_of_clicking_the_bottom_navigation(ca
     ("<button id='order' data-testid='account'>Оформить заказ</button>", "none"),
     ("<button id='checkout' data-testid='account'><span style='display:inline-block;width:20px;height:20px'></span>Оплатить заказ</button>", "none"),
     ("<form><button id='send'>Войти</button></form>", "none"),
+    ("<form><input type=checkbox><button type=button id='send' onclick='void 0'>Войти</button></form>", "none"),
+    ("<form id='accept'></form><button form='accept' type=button id='send'>Войти</button>", "none"),
+    ("<form><div role=button id='send'>Войти</div></form>", "none"),
     ("<button id='tab'>Войти</button><div style='position:fixed;inset:0'>Принимаю условия</div>", "none"),
     ("<button id='consent'>Согласиться и <span>Войти</span></button>", "none"),
     ("<div id='consent' onclick='void 0'>Согласиться и <span>Войти</span></div>", "none"),
@@ -304,8 +307,31 @@ def test_login_tap_avoids_order_consent_and_code_submission(cart_page, markup, s
     assert tap_login(cart_page, markup) == [state, []]
 
 
+@pytest.mark.parametrize("markup, state", [
+    ("<header>Мой профиль · Мои заказы · Мои бонусы</header>", ""),
+    ("<header>Мои заказы</header><button hidden>Выйти</button>", ""),
+    ("<header>Мои заказы</header><button>Выйти из каталога</button>", ""),
+    ("<header>Мои заказы</header><a href='/login'>Войти</a>", "out"),
+    ("<header>Мои заказы</header><button>Выйти из профиля</button>", "in"),
+    ("<nav><a href='/logout'>Выйти</a></nav><label>Телефон получателя<input type=tel></label>", "in"),
+    ("<button>Выйти</button><input type=tel placeholder='Телефон'>", "form"),
+    ("<button>Выйти</button><input autocomplete=one-time-code>", "form"),
+    ("<button>Выйти</button>403 Forbidden", "vpn"),
+    ("<button>Выйти</button>Проверка браузера", "check"),
+])
+def test_metro_login_distinguishes_guest_navigation_from_the_account(cart_page, markup, state):
+    cart_page.set_content(markup)
+    assert cart_page.evaluate(login_script("metro")) == state
+
+
 def test_login_pages_use_the_fixprice_storefront_and_require_a_positive_login_check():
     source = MAIN.read_text(encoding="utf-8")
+    # «Вход» на витрине должен дождаться того же подтверждения, что и плитка в настройках.
+    button = source.split("saveLoginBtn.setOnClickListener", 1)[1].split("row.addView(saveLoginBtn", 1)[0]
+    assert "watchLoginHere(chainLinesOverride != null)" in button
+    assert "saveLogin()" not in button
+    assert source.count("saveLogin();") == 1
+    assert "saveLogin();" in source.split("private void loginFound()", 1)[1].split("\n    }", 1)[0]
     assert '"https://fix-price.com/"' in source
     assert 'https://fix-price.com/personal/' not in source
     check = source.split("private void checkLoginOnce(", 1)[1].split("private void loginFound()", 1)[0]
