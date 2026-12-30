@@ -126,6 +126,25 @@ def test_phone_gets_the_whole_cart_on_the_chains_own_cards(web):
     assert data["total"] > 0, "наш расчёт рядом с итогом сети — чтобы было с чем сравнить"
 
 
+def test_lenta_distinguishes_thirty_packages_from_a_limited_quantity(web, monkeypatch):
+    from app import cartplan
+
+    def row(sku, qty, pid):
+        return cartplan.PlanLine(sku, qty, f"Сыр {pid}", unit="pcs", pack_g=400,
+                                 per="kg", price=100, product_id=pid)
+
+    lines = [row("11", 12, 1), row("12", 12.1, 2), row("13", 6, 3), row("13", 6, 4),
+             row("14", 6, 5), row("14", 6.1, 6)]
+    monkeypatch.setattr(cartplan, "build", lambda *a, **kw: cartplan.CartPlan("lenta", lines=lines))
+    response = logged_in(web).post("/api/device/cartplan", json={"store": "lenta"})
+    assert response.status_code == 200
+    plan = response.get_json()
+    assert [(r["clicks"], r["capped"]) for r in plan["lines"]] == [
+        (30, False), (30, True), (30, False), (30, True),
+    ]
+    assert plan["lines"][2]["product_ids"] == [3, 4]
+
+
 def test_sku_limit_applies_after_merging_and_line_overflow_is_visible(web, monkeypatch):
     from app import cartplan
 

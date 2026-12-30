@@ -33,6 +33,7 @@ from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 from app import address_search, cartrun, chains, config, db, freshness, geo, location, netprice, repo, store_accounts, users
 from app.chains import is_active as active_store
 from app.catalog import nonfood
+from app.matcher.normalize import pack_size_label
 from app.models import Product
 from app.web import apk, auth, device, login as web_login
 from app.web.search_price import search_price
@@ -1166,7 +1167,7 @@ def _search_products(query: str, limit: int = 30, chain: str | None = None,
         else:
             p_prices = raw_prices
         chains_n = sum(bool(s["in_stock"] and search_price(s) is not None) for s in p_prices.values())
-        size = f"{p.weight_g:g} г" if p.weight_g else "на вес" if p.unit == "kg" else "шт"
+        size = pack_size_label(p.weight_g, p.unit, p.name, titles.get(int(p.id)))
         small_parts = [x for x in (size, p.brand or "") if x]
         if chain and not (p_prices.get(chain, {}).get("in_stock") and search_price(p_prices[chain]) is not None):
             continue
@@ -1277,7 +1278,7 @@ def _search_products(query: str, limit: int = 30, chain: str | None = None,
                         continue
                     chains_n = sum(bool(s["in_stock"]) for s in cat_prices.values())
                     unit = "kg" if h.get("unit") == "kg" else "pcs"
-                    size = f"{float(h['weight_g']):g} г" if h.get("weight_g") else "на вес" if unit == "kg" else "шт"
+                    size = pack_size_label(h.get("weight_g"), unit, name, h.get("title"))
                     small_parts = [x for x in (size, h.get("brand") or "") if x]
                     if chains_n:
                         small_parts.append("каталог · в 1 сети" if chains_n == 1 else f"каталог · в {chains_n} сетях")
@@ -1335,6 +1336,8 @@ def _search_products(query: str, limit: int = 30, chain: str | None = None,
         p = row["product"]
         if p["id"] > 0:
             p.update(photo=photos.get(p["id"]) or p.get("photo"), title=titles.get(p["id"]))
+            _, separator, rest = row["small"].partition(" · ")
+            row["small"] = pack_size_label(p.get("weight_g"), p.get("unit"), p.get("name"), p.get("title")) + separator + rest
     cards = [card for row in visible[:5] for card in pending_details.get(row["product"]["id"], [])]
     if cards:
         try:
@@ -1696,6 +1699,9 @@ def register_routes(bp: Blueprint) -> None:
             shop_unit = str(mapping.get("unit") or "").lower() or None
             if unit not in ("pcs", "kg"):
                 return _json({"ok": False, "error": "Не удалось определить единицу товара."}, 422)
+            if service.volume_weight_conflict(unit, shop_unit, item.get("weight_g"), pack,
+                                              item.get("name"), mapping.get("raw_name")):
+                return _json({"ok": False, "error": "Объём нельзя перевести в вес без массы. Проверьте товар вручную."}, 422)
             send_unit, send_qty = unit, qty
             if unit == "pcs" and shop_unit == "kg":
                 try:

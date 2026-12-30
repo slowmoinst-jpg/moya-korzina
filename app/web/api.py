@@ -498,7 +498,8 @@ def _cart_link_for_phone(payload: dict) -> dict:
     подключения. Точку и адрес берём из настроек человека, если их не прислали: телефон
     их не выбирает, они живут в app/location.py.
 
-    `items` — строки наряда: `[{product_id, name, qty, pack_g?}]`. Ответ уходит телефону
+    `items` — строки наряда: product_id, name, sku, qty, per, unit, pack_g, clicks,
+    capped и merged, если они есть. Ответ уходит телефону
     КАК ЕСТЬ: {ok, url, matched, missing, why, note}. Исключение сети/базы — причина
     по-русски, а не пятисотая: телефон должен закрыть наряд, а не зависнуть.
     """
@@ -534,7 +535,8 @@ def _cart_link_for_phone(payload: dict) -> dict:
 
 @bp.route("/device/cartlink", methods=["POST"])
 def device_cartlink():
-    """Ссылка на готовую корзину сети: {store, items: [{product_id, name, qty, pack_g?}],
+    """Ссылка на готовую корзину сети: {store, items: [{product_id, name, sku?, qty?, per?,
+    unit?, pack_g?, clicks?, capped?, merged?}],
     lat?, lon?, address?}.
 
     Ответ — как у app/storefind.cart_link: {ok, url, matched, missing, why, note}.

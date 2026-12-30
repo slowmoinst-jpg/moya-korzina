@@ -38,8 +38,8 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 
 from app import config
-from app.matcher.normalize import (NOISE_WORDS, gtin, gtin_trusted, normalize_name, parse_weight,
-                                   sold_by_weight)
+from app.matcher.normalize import (NOISE_WORDS, gtin, gtin_trusted, has_pack_size, normalize_name,
+                                   pack_size_label, parse_weight, sold_by_weight)
 
 UNITS = {"г", "гр", "кг", "мл", "л", "шт", "мг", "уп", "пач", "бут"}
 _NUMERIC = re.compile(r"^\d+([.,]\d+)?$")
@@ -578,7 +578,9 @@ def weights_agree(a: float | None, b: float | None) -> bool:
 def prepare(product: dict) -> Row:
     name = product.get("name") or ""
     weight = product.get("weight_g")
-    if not weight:
+    # У весовой Ленты порция задаётся полем weightGrams, а в названии
+    # могут стоять объём или масса, к которым относится другая цена.
+    if not weight and not (product.get("chain") == "lenta" and product.get("unit") == "kg"):
         weight, _ = parse_weight(name)
     brand = product.get("brand") or None
     # Слова — по склеенному названию без тары и надписей (glue, NOISE). Само название,
@@ -1105,6 +1107,13 @@ def canonical(group: list[tuple[Row, str, float]]) -> dict:
         brand = " ".join(sorted(caps)).capitalize() if caps else None
     barcode = next((r.barcode for r in rows if r.barcode), None)
     unit = next((r.unit for r in rows if r.unit), None)
+    name = best.name
+    # Самое подробное русское название и число иногда взяты из разных сетей.
+    # Не оставляем миллилитры без единицы. При разногласиях не дописываем размер.
+    if weight and unit != "kg" and len(rows) > 1 and not has_pack_size(name):
+        label = pack_size_label(weight, unit, *(r.name for r in rows))
+        if label.endswith((" мл", " л")):
+            name = f"{name}, {label}"
     category = next((r.category for r in rows if r.category), None)
     # norm — слова НАЗВАНИЯ в его порядке (первое слово — обычно сам товар), затем
     # остальные слова группы и марка: поиск сначала смотрит на начало названия
@@ -1113,7 +1122,7 @@ def canonical(group: list[tuple[Row, str, float]]) -> dict:
     # поиск товара человека ищет « основа», то есть начало слова, и находит одной
     # строкой и кириллицу, и латиницу, и полное слово по сокращению чека.
     folded = set().union(*(r.fwords | r.fbrand for r in rows))
-    return {"name": best.name, "weight_g": weight, "brand": brand,
+    return {"name": name, "weight_g": weight, "brand": brand,
             "barcode": barcode, "unit": unit, "category": category,
             "norm": " ".join(best.order + tuple(sorted(tail))),
             "fnorm": f" {' '.join(sorted(folded))} " if folded else None}

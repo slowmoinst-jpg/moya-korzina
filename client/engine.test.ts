@@ -1,7 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildBoardClient, computeSingleStoreTotals } from './engine';
+import { buildBoardClient, computeSingleStoreTotals, localSearchProducts } from './engine';
 import type { WorkspaceSnapshot } from './types';
+
+test('поиск показывает подтверждённый объём, даже если название на экране сокращено', () => {
+  const ws = { products: [
+    { id: 1, name: 'Сок 1L', title: 'Сок', unit: 'pcs', weight_g: 1000, active: true },
+    { id: 2, name: 'Сок', title: 'Сок 750 мл', unit: 'pcs', weight_g: 750, active: true },
+    { id: 3, name: 'Сок 200 г', title: 'Сок 200 мл', unit: 'pcs', weight_g: 200, active: true },
+    { id: 4, name: 'Сок 2 × 330 мл', unit: 'pcs', weight_g: 330, active: true },
+  ], prices: {}, history: [], connections: {} } as unknown as WorkspaceSnapshot;
+  const shown = localSearchProducts(ws, 'сок').sort((a, b) => a.product.id - b.product.id);
+  assert.deepEqual(shown.map(row => row.small), ['1 л', '750 мл', 'шт', 'шт']);
+});
 
 test('buildBoardClient demotes below-min-order variants out of Top-3 when deliverable options exist', () => {
   const ws = {

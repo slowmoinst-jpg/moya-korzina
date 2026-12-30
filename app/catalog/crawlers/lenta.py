@@ -29,6 +29,7 @@ chain_misses (app/catalog/store.py) и артикул не спрашивает�
 from __future__ import annotations
 
 import logging
+import math
 import re
 from typing import Iterator
 
@@ -36,7 +37,7 @@ from app import config
 from app.catalog.crawlers import Pace, sitemap_locs
 from app.catalog.model import ChainProduct, Crawler, Progress
 from app.connectors import mcp_client
-from app.connectors.lenta import MCP_URL, _number, _per_kg, _unit
+from app.connectors.lenta import MCP_URL, _number, _unit
 from app.matcher.normalize import parse_weight
 
 log = logging.getLogger(__name__)
@@ -52,19 +53,50 @@ DEFAULT_STORE_ID = 291
 OK, MISSING, ERROR = "ok", "missing", "error"
 
 
+_VOLUME_PACKAGE = re.compile(r"\d+(?:[.,]\d+)?\s*(?:мл|ml|л|l)", re.I)
+_AMBIGUOUS_NAME = re.compile(
+    r"\d|(?<!\w)(?:кг|гр|г|мл|л|шт|уп|kg|g|ml|l|pcs)(?!\w)"
+    r"|\b(?:упаковк|упак|пачк|комплект|набор|мультипак|блок)\w*", re.I)
+
+
+def _positive_finite(value) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) and number > 0 else None
+
+
 def to_product(item: dict) -> ChainProduct | None:
     sku, name = item.get("id"), (item.get("name") or "").strip()
     if not sku or not name:
         return None
     package = (item.get("package") or "").strip()
-    weight, _ = parse_weight(package or name)
     price = _number(item.get("price"))
     stock = _number(item.get("stock"))
-    unit = _unit(name)
-    if unit == "kg" and price:
-        # У развесного Лента отдаёт цену ПОРЦИИ (price = pricePerKg × weightGrams / 1000),
-        # а строка каталога с единицей «kg» хранит цену килограмма.
-        price = _per_kg(item, price, name) or price
+    is_weight = item.get("isWeight")
+    unit = "kg" if is_weight is True else "pcs" if is_weight is False else _unit(name)
+    if unit == "kg":
+        # Текст package/name не подтверждает размер порции: это может быть и объём,
+        # и округлённое описание. Лента считает порции по weightGrams.
+        weight = _positive_finite(item.get("weightGrams"))
+        per_kg = _positive_finite(item.get("pricePerKg"))
+        if per_kg is not None:
+            price = round(per_kg, 2)
+        elif price and math.isfinite(price) and price > 0 and weight:
+            calculated = price * 1000 / weight
+            price = round(calculated, 2) if math.isfinite(calculated) else None
+        else:
+            price = None
+    else:
+        weight, _ = parse_weight(package or name)
+        # У явно штучного товара объём иногда есть только в отдельном package.
+        # Переносим его в имя лишь когда обе строки однозначны.
+        if (is_weight is False and _unit(name) == "pcs" and not _AMBIGUOUS_NAME.search(name)
+                and _VOLUME_PACKAGE.fullmatch(package) and weight and weight > 0):
+            name = f"{name}, {package}"
     return ChainProduct(
         sku=str(sku), name=name, weight_g=weight or None, unit=unit,
         image=item["image"] if isinstance(item.get("image"), str) and item["image"].startswith(("https://", "http://")) else None,

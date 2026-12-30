@@ -4063,8 +4063,8 @@ public class MainActivity extends Activity {
             return;
         }
         r.linkAsked = true;
-        // Позиции наряда как есть: имя, артикул, количество и фасовка. Сервер сам ищет
-        // артикул Ленты по имени и берёт только точное совпадение (app/storefind.py).
+        // Количество задано в per, а упаковка и unit относятся к артикулу сети.
+        // Без per сервер может принять 0,7 кг за одну упаковку по 400 г.
         JSONObject body = new JSONObject();
         try {
             JSONArray items = new JSONArray();
@@ -4076,6 +4076,17 @@ public class MainActivity extends Activity {
                 JSONObject one = new JSONObject().put("name", name);
                 int productId = line.optInt("product_id", 0);
                 if (productId > 0) one.put("product_id", productId);
+                String sku = line.optString("sku", "").trim();
+                if (!sku.isEmpty() && !"null".equals(sku)) one.put("sku", sku);
+                String per = line.optString("per", "");
+                if ("kg".equals(per) || "pcs".equals(per)) one.put("per", per);
+                String unit = line.optString("unit", "");
+                if ("kg".equals(unit) || "pcs".equals(unit)) one.put("unit", unit);
+                int clicks = line.optInt("clicks", 0);
+                if (clicks > 0) one.put("clicks", clicks);
+                if (!line.isNull("capped")) one.put("capped", line.optBoolean("capped"));
+                JSONArray productIds = line.optJSONArray("product_ids");
+                if (productIds != null && productIds.length() > 1) one.put("merged", true);
                 double qty = line.optDouble("qty", 0);
                 if (qty > 0) one.put("qty", qty);
                 double pack = line.optDouble("pack_g", 0);
@@ -4982,7 +4993,7 @@ public class MainActivity extends Activity {
      * вовсе — рулоны не граммы.
      */
     private static final String PACK_RE =
-        "(\\d+(?:[.,]\\d+)?)\\s*(кг|kg|гр|мл|ml|г|g|л|l)(?![а-яёa-z])";
+        "(\\d{1,3} \\d{3}|\\d+(?:[.,]\\d+)?)\\s*(кг|kg|гр|миллилитр(?:а|ов)?|мл|ml|литр(?:а|ов)?|г|g|л|l)(?![а-яёa-z])";
 
     private static final Pattern PACK = Pattern.compile(
         PACK_RE, Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
@@ -5065,7 +5076,7 @@ public class MainActivity extends Activity {
     /** Граммы одной упаковки из строки: «950 г» → 950, «1 кг» → 1000, нет — 0. */
     private static double packGrams(String text) {
         if (text == null || text.isEmpty()) return 0;
-        Matcher m = PACK.matcher(text.replace('\u00a0', ' '));
+        Matcher m = PACK.matcher(text.replace('\u00a0', ' ').replace('\u202f', ' '));
         String value = "";
         String unit = "";
         // Последнее число с единицей: в «Молоко 1,8% 1 л» процент идёт раньше объёма.
@@ -5075,10 +5086,10 @@ public class MainActivity extends Activity {
         }
         if (value.isEmpty()) return 0;
         try {
-            double number = Double.parseDouble(value.replace(',', '.'));
+            double number = Double.parseDouble(value.replace(" ", "").replace(',', '.'));
             String lower = unit.toLowerCase(Locale.ROOT);
             return ("кг".equals(lower) || "kg".equals(lower)
-                || "л".equals(lower) || "l".equals(lower)) ? number * 1000 : number;
+                || lower.startsWith("л") || "l".equals(lower)) ? number * 1000 : number;
         } catch (Exception e) {
             return 0;
         }
@@ -5101,6 +5112,38 @@ public class MainActivity extends Activity {
         return Math.min(want * PACK_PART, PACK_NOISE_G);
     }
 
+    /** Единица именно этого числа в названии; пустая строка или «?» означает неизвестность. */
+    private static String packUnit(String text, double expected) {
+        if (text == null || text.isEmpty()) return "";
+        Matcher match = PACK.matcher(text.replace('\u00a0', ' ').replace('\u202f', ' '));
+        String found = "";
+        boolean volumeSeen = false;
+        while (match.find()) {
+            String unit = match.group(2).toLowerCase(Locale.ROOT);
+            boolean volume = "мл".equals(unit) || "ml".equals(unit) || unit.startsWith("миллилитр")
+                || unit.startsWith("л") || "l".equals(unit);
+            if (volume) volumeSeen = true;
+            try {
+                double value = Double.parseDouble(match.group(1).replace(" ", "").replace(',', '.'));
+                if ("кг".equals(unit) || "kg".equals(unit) || unit.startsWith("л") || "l".equals(unit)) {
+                    value *= 1000;
+                }
+                if (Math.abs(value - expected) > 1e-6) continue;
+                String foundUnit = volume ? "мл" : "г";
+                if (!found.isEmpty() && !found.equals(foundUnit)) return "?";
+                found = foundUnit;
+            } catch (NumberFormatException ignored) { }
+        }
+        return found.isEmpty() && volumeSeen ? "?" : found;
+    }
+
+    /** Сохраняем дробное значение фасовки в тексте предупреждения. */
+    private static String packValue(double value) {
+        if (Double.isNaN(value) || Double.isInfinite(value)) return String.valueOf(value);
+        return java.math.BigDecimal.valueOf(value).setScale(3, java.math.RoundingMode.HALF_UP)
+            .stripTrailingZeros().toPlainString().replace('.', ',');
+    }
+
     /** Причина отказа по фасовке или пустая строка, если сошлась или не разобрана. */
     private static String packWhy(JSONObject line, String title) {
         if (line == null) return "";
@@ -5108,7 +5151,23 @@ public class MainActivity extends Activity {
         if (want <= 0) return "";
         double card = packGrams(title);
         if (card <= 0) return "";
-        if (Math.abs(card - want) <= packTolerance(want)) return "";
+        String wantUnit = packUnit(line.optString("name", ""), want);
+        String cardUnit = packUnit(title, card);
+        // В поиске совпадение чисел ещё не подтверждает, что это тот же товар.
+        // У привязанного артикула единица в старом названии могла быть нормализована.
+        boolean conflict = line.optString("sku", "").isEmpty() && (
+            ("г".equals(wantUnit) && "мл".equals(cardUnit))
+            || ("мл".equals(wantUnit) && "г".equals(cardUnit)));
+        if (!conflict && Math.abs(card - want) <= packTolerance(want)) return "";
+        if ("мл".equals(wantUnit) || "мл".equals(cardUnit)
+                || "?".equals(wantUnit) || "?".equals(cardUnit)) {
+            String wantLabel = wantUnit.isEmpty() || "?".equals(wantUnit)
+                ? " (единица не определена)" : " " + wantUnit;
+            String cardLabel = cardUnit.isEmpty() || "?".equals(cardUnit)
+                ? " (единица не определена)" : " " + cardUnit;
+            return "карточка другого веса/объёма: в наряде " + packValue(want) + wantLabel
+                + ", на карточке " + packValue(card) + cardLabel;
+        }
         return "карточка другого веса/объёма: в наряде " + grams(want)
             + " г, на карточке " + grams(card) + " г";
     }
@@ -8171,11 +8230,15 @@ public class MainActivity extends Activity {
                     continue;
                 }
                 int clicks = line.optInt("clicks", 0);
+                if ("kg".equals(line.optString("per", "")) || "kg".equals(line.optString("unit", ""))) {
+                    return noPlan("вес после правки нужно пересчитать на сервере");
+                }
                 if (seen || clicks <= 0 || line.optDouble("qty", 0) != clicks) {
                     return noPlan(seen ? "товар в наряде дважды" : "товар не штучный: упаковок " + clicks + ", штук " + line.optDouble("qty", 0));
                 }
                 seen = true;
                 int now = "plus".equals(verb) ? clicks + 1 : "minus".equals(verb) ? clicks - 1 : 0;
+                if (now > 30 || line.optBoolean("capped")) return noPlan("проверьте число упаковок");
                 double price = line.optDouble("price", 0), fresh = Math.round(price / clicks * now * 100) / 100.0;
                 total += fresh - price;
                 if (now <= 0) {

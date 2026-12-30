@@ -411,7 +411,9 @@ def take_cartplan(body: dict) -> dict:
         if pending is not None:
             cartplan.clear_pending(store_code)
             answer = pending.as_dict()
-            answer["ok"] = True
+            answer["ok"] = not pending.incompatible
+            if pending.incompatible:
+                answer.update(lines=[], error=pending.note)
             return answer
 
     # «waiting» — просьба отдать ТОЛЬКО отложенный наряд и ничего не придумывать.
@@ -431,7 +433,9 @@ def take_cartplan(body: dict) -> dict:
     if not plan.lines and not plan.note:
         plan.note = empty_note
     answer = plan.as_dict()
-    answer["ok"] = True
+    answer["ok"] = not plan.incompatible
+    if plan.incompatible:
+        answer["error"] = plan.note
     return answer
 
 

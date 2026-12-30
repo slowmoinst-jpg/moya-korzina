@@ -8,7 +8,7 @@ import logging
 import math
 
 from app import config, freshness, location, purchase, repo
-from app.matcher.normalize import sold_by_weight
+from app.matcher.normalize import pack_size_label, sold_by_weight
 from app.models import BasketLine, Offer, Store, Variant
 
 log = logging.getLogger(__name__)
@@ -25,6 +25,20 @@ def _grams(value) -> float | None:
     except (TypeError, ValueError):
         return None
     return grams if grams > 0 else None
+
+
+def volume_weight_conflict(per: str | None, shop_unit: str | None,
+                           ref_weight_g, shop_weight_g,
+                           ref_name: str | None, shop_name: str | None) -> bool:
+    """Явный объём нельзя использовать как массу при пересчёте количества."""
+    from app.matcher.normalize import volume_only
+
+    ref_size, shop_size = _grams(ref_weight_g), _grams(shop_weight_g)
+    if per == "pcs" and shop_unit == "kg":
+        return volume_only(ref_name, size=ref_size)
+    if per == "kg" and shop_unit != "kg":
+        return volume_only(shop_name, size=shop_size)
+    return False
 
 
 def is_weighed(product_id: int, unit: str | None, name: str | None = None) -> bool:
@@ -152,6 +166,17 @@ def line_price(product_id: int, store: Store, qty: float, unit: str,
     # Порции развеса, которые сеть кладёт сама (Лента: число фасовок по weightGrams).
     portion = pack_g if (by_weight and store.code in purchase.PORTION_CHAINS) else None
 
+    # weight_g хранит и мл: проверяем размерность только когда она нужна для пересчёта.
+    if weighed and packed and volume_weight_conflict("kg", shop_unit, None, pack_g, None, snap.get("sp_name")):
+        return None
+    if portion and volume_weight_conflict("kg", "pcs", None, portion, None, snap.get("sp_name")):
+        return None
+    if not weighed and by_weight and (portion or ref_g):
+        product = repo.get_product(product_id) if product_id else None
+        if volume_weight_conflict("pcs", "kg", ref_g or portion, None,
+                                  product.name if product else None, None):
+            return None
+
     if weighed:
         if packed:
             count, note = purchase.pieces(qty, shop_unit, pack_g, "kg", limit=None)
@@ -184,8 +209,14 @@ def line_price(product_id: int, store: Store, qty: float, unit: str,
             value = price * count
             if ref_g and pack_g and abs(pack_g - ref_g) / ref_g > PACK_SAME:
                 adjust = price * (ref_g / pack_g - 1.0) * count
-                note = (f"фасовка {pack_g:g} г вместо {ref_g:g} г: для сравнения цена "
-                        f"приведена к {ref_g:g} г ({price * ref_g / pack_g:.2f} ₽ за штуку)")
+                product = repo.get_product(product_id) if product_id else None
+                offered = pack_size_label(pack_g, "pcs", snap.get("sp_name"))
+                requested = pack_size_label(ref_g, "pcs", product.name if product else None)
+                if "шт" in (offered, requested):
+                    note = "Проверьте фасовку в магазине"
+                else:
+                    note = (f"Фасовка {offered} вместо {requested}. Для сравнения "
+                            f"цена за {requested} составит {price * ref_g / pack_g:.2f} ₽")
 
     # Ноль в снимке не подтверждает бесплатный товар; при цене за кг расчёт
     # выше всё ещё может дать положительную сумму для развеса.
@@ -652,6 +683,23 @@ def cart_link(store_code: str, lines, *, strict: bool = False,
         if strict and line_unit not in ("kg", "pcs"):
             return None
         per = line_unit if strict else ("kg" if _weighed_line(product_id) else "pcs")
+        pack = _grams((mapping or {}).get("weight_g")) if shop_unit != "kg" else None
+        if per == "pcs" and shop_unit == "kg":
+            product = repo.get_product(product_id) if product_id else None
+            mass = _grams(product.weight_g) if product else None
+            if volume_weight_conflict(per, shop_unit, mass, None,
+                                      product.name if product else getattr(line, "name", None), None):
+                return None
+            # SPA уже передаёт пересчитанные строки с unit="kg". Ручная передача
+            # присылает штуки. Если масса неизвестна, в ней сохраняем число штук.
+            if mass and math.isfinite(mass):
+                qty, per = round(qty * mass / 1000, 3), "kg"
+                if not math.isfinite(qty) or qty <= 0:
+                    return None
+            elif strict:
+                return None
+        if volume_weight_conflict(per, shop_unit, None, pack, None, (mapping or {}).get("raw_name")):
+            return None
         if per == "kg" and shop_unit == "kg":
             if strict and store_code == "vkusvill" and (
                 qty < vkusvill.MIN_QTY or qty > vkusvill.MAX_QTY or abs(qty - round(qty, 2)) > 1e-9
@@ -659,8 +707,7 @@ def cart_link(store_code: str, lines, *, strict: bool = False,
                 return None
             items.append((int(sku), qty, "kg"))
             continue
-        pack = _grams((mapping or {}).get("weight_g")) if shop_unit != "kg" else None
-        if strict and per == "kg" and (not pack or not math.isfinite(pack)):
+        if per == "kg" and (not pack or not math.isfinite(pack)):
             return None
         # Без нашего потолка в 30 нажатий: ссылку собирает сеть, и свои пределы
         # (saleLimit Ленты, MAX_QTY ВкусВилла) она держит сама.

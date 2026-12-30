@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import math
 import re
 from difflib import SequenceMatcher
 from functools import lru_cache
@@ -71,6 +72,72 @@ _NUMBER_NEAR = re.compile(r"\s*[\d.,]")
 _IN_ONE_AFTER = re.compile(r"\s*(?:в|in|v)\s*-?\s*\d")
 # Номер по счёту: «Крем №1», «Сорт N 2» — цифра при знаке номера.
 _NUMBER_BEFORE = re.compile(r"(?:№|no|n)\s*\.?\s*$")
+
+
+# Подписи и проверка размерности. Ключи сопоставления из чеков сохраняют
+# прежний разбор _WEIGHT_RE, где в одном поле лежат граммы и миллилитры.
+_DECLARED_SIZE = re.compile(
+    r"(\d{1,3}[ \u00a0\u202f]\d{3}|\d+(?:[.,]\d+)?)\s*"
+    r"(кг|kg|гр|миллилитр(?:а|ов)?|мл|ml|литр(?:а|ов)?|г|g|л|l)(?![а-яёa-z])", re.I)
+_PACK_COUNT_BEFORE = re.compile(
+    r"\d+\s*(?:(?:шт|уп|пач)\.?\s*(?:[xх×*]\s*)?|[xх×*]\s*)(?:по\s*)?$", re.I)
+_PACK_COUNT_AFTER = re.compile(r"\s*(?:[xх×*]\s*\d+|\d+\s*(?:шт|уп|пач)(?![а-яёa-z]))", re.I)
+
+
+def has_pack_size(name: str | None) -> bool:
+    return bool(_DECLARED_SIZE.search(name or ""))
+
+
+def _measures(names):
+    for name in names:
+        text = name or ""
+        for match in _DECLARED_SIZE.finditer(text):
+            value, measure = match.groups()
+            measure = measure.lower()
+            number = float("".join(value.split()).replace(",", "."))
+            if measure.startswith(("л", "l", "к", "k")):
+                number *= 1000
+            multiple = bool(_PACK_COUNT_BEFORE.search(text[:match.start()])
+                            or _PACK_COUNT_AFTER.match(text[match.end():]))
+            yield number, measure.startswith(("к", "k", "г", "g")), multiple
+
+
+def volume_only(*names: str | None, size: float | None = None) -> bool:
+    """Есть объём, но нет подтверждения, что выбранное число обозначает массу."""
+    volume = False
+    for amount, mass, multiple in _measures(names):
+        if mass:
+            if size is None or (not multiple and math.isclose(amount, size, rel_tol=0, abs_tol=1e-6)):
+                return False
+        else:
+            volume = True
+    return volume
+
+
+def pack_size_label(weight_g: float | None, unit: str | None, *names: str | None) -> str:
+    """При противоречивых данных о литраже показываем только число упаковок."""
+    if unit == "kg":
+        return "на вес"
+    try:
+        size = float(weight_g or 0)
+    except (TypeError, ValueError, OverflowError):
+        return "шт"
+    if not math.isfinite(size) or size <= 0:
+        return "шт"
+    volume = mass = False
+    for amount, is_mass, multiple in _measures(names):
+        if is_mass:
+            mass = True
+            continue
+        volume = True
+        if multiple or not math.isclose(amount, size, rel_tol=0, abs_tol=1e-6):
+            return "шт"
+    if volume and mass:
+        return "шт"
+    if volume:
+        value, label = (size / 1000, "л") if size >= 1000 else (size, "мл")
+        return f"{value:g}".replace(".", ",") + f" {label}"
+    return f"{size:g} г"
 
 
 def _drop_bare_numbers(text: str) -> str:

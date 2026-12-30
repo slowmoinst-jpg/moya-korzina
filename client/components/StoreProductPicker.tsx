@@ -3,6 +3,7 @@ import { usablePrice } from '../engine';
 import { searchServerCatalog } from '../api';
 import { purchasedProducts, rankProducts } from '../../src/shared/searchRank';
 import { searchPrice } from '../../src/shared/searchPrice';
+import { packSuffix, productSize } from '../../src/shared/packSize';
 import { Icon, MoneyExact } from './Icons';
 import { SearchPic } from './SearchPic';
 import type { SearchResultItem, WorkspaceSnapshot } from '../types';
@@ -55,16 +56,22 @@ export function StoreProductPicker({ ws, code, name, quantities, add, close }: P
     <div className="picker-list">{loading && <p role="status">Ищем…</p>}
       {failed && <p role="status">Поиск по сети недоступен. Показаны сохранённые товары.</p>}
       {!loading && !results.length && <p>{query.length < 2 ? 'Введите хотя бы две буквы названия' : 'Товаров не найдено'}</p>}
-      {results.map(row => <div className="picker-row" key={row.product.id}>
-        <SearchPic item={row} /><div>
-          {searchPrice(row.prices[code]) && <div className="search-price"><MoneyExact value={searchPrice(row.prices[code])!.value} />{searchPrice(row.prices[code])!.perKg ? ' /кг' : row.product.unit === 'kg' && row.prices[code].weight_g ? ` /уп. ${row.prices[code].weight_g!.toLocaleString('ru-RU')} г` : ''}</div>}
-          <strong>{row.product.title || row.prices[code].raw_name || row.product.name}</strong>
-          {!!row.product.weight_g && <div>{row.product.weight_g.toLocaleString('ru-RU')} г</div>}
-        </div>
-        <button className="search-add" disabled={quantities.has(row.product.id)}
-          aria-label={(quantities.has(row.product.id) ? 'В корзине · ' : 'Добавить ') + row.product.name}
-          onClick={() => { add(row, code); close(); }}>
-          {quantities.has(row.product.id) ? '✓' : <Icon name="plus" />}</button>
-      </div>)}</div>
+      {results.map(row => {
+        const offer = row.prices[code];
+        const price = searchPrice(offer);
+        const suffix = price?.perKg ? ' /кг'
+          : row.product.unit === 'kg' && offer.weight_g ? packSuffix(offer.weight_g, offer.raw_name) : '';
+        return <div className="picker-row" key={row.product.id}>
+          <SearchPic item={row} /><div>
+            {price && <div className="search-price"><MoneyExact value={price.value} />{suffix}</div>}
+            <strong>{row.product.title || offer.raw_name || row.product.name}</strong>
+            {!!row.product.weight_g && <div>{productSize(row.product, offer.raw_name)}</div>}
+          </div>
+          <button className="search-add" disabled={quantities.has(row.product.id)}
+            aria-label={(quantities.has(row.product.id) ? 'В корзине · ' : 'Добавить ') + row.product.name}
+            onClick={() => { add(row, code); close(); }}>
+            {quantities.has(row.product.id) ? '✓' : <Icon name="plus" />}</button>
+        </div>;
+      })}</div>
   </dialog>;
 }

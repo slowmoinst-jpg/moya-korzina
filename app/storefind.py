@@ -26,6 +26,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import threading
 import time
 from typing import Any
@@ -48,7 +49,7 @@ CACHE_HOURS = 24.0
 # частью (появились `brand_match`/`pack_match`), а старые записи живут сутки и отдавали
 # бы ответ без новых полей — и телефон решил бы, что марка не совпала. Запись другой
 # версии считаем промахом: переспросим сеть и перезапишем.
-CACHE_VERSION = 5
+CACHE_VERSION = 6
 # Ниже этой уверенности считаем, что нашлось «похожее, но не то»: не тот товар хуже,
 # чем никакого (владелец, 18.10.2026). Порог совпадает с is_relevant в расчёте.
 CONFIDENT = 0.75
@@ -225,7 +226,7 @@ def _candidate(store_code: str, found: Candidate, pack_g: float | None,
     brand_match = bool(_brand_words(want_name) & _brand_words(found.name or ""))
     if difference == "" and brand_match and fits is not False and pct_fits is not False:
         confidence = max(confidence, 0.85 if fits is True else 0.75)
-    return {"sku": str(found.sku or ""), "url": found.url or "",
+    return {"sku": str(found.sku or ""), "url": found.url or "", "unit": found.unit,
             "name": found.name or "", "pack_g": weight_g,
             "price": found.price, "confidence": round(confidence, 2),
             "difference": difference,
@@ -397,6 +398,44 @@ def find_chains(name: str, chains: list[str] | None = None, weight_g: float | No
     return {"chains": out, "note": note}
 
 
+def _link_number(value) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        result = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return result if math.isfinite(result) and result > 0 else None
+
+
+def _link_context(product_id):
+    """Эталон и его подтверждённый товар Ленты из активного рабочего места."""
+    from app import repo, users
+
+    if not users.current() or not product_id:
+        return None, None
+    try:
+        pid = int(product_id)
+    except (TypeError, ValueError, OverflowError):
+        return None, None
+    product = repo.get_product(pid)
+    shop = repo.get_store("lenta") if product else None
+    mapping = repo.confirmed_mapping(pid, shop.id, real_only=True) if shop else None
+    return product, mapping
+
+
+def _link_multiple_products(mapping: dict | None) -> bool:
+    """Один SKU подтверждён у нескольких товаров человека: сумму округлений не восстановить."""
+    from app import repo
+
+    if not mapping or not mapping.get("id"):
+        return False
+    with repo.get_conn() as conn:
+        row = conn.execute("SELECT COUNT(DISTINCT product_id) FROM product_mapping "
+                           "WHERE store_product_id=? AND confirmed=1", (mapping["id"],)).fetchone()
+    return bool(row and row[0] > 1)
+
+
 def cart_link(store_code: str, items: list[dict], lat: float | None = None,
               lon: float | None = None, address: str | None = None) -> dict:
     """Ссылка на готовую корзину сети — сервером, без поиска в браузере телефона.
@@ -407,9 +446,10 @@ def cart_link(store_code: str, items: list[dict], lat: float | None = None,
     кнопку «Добавить в корзину» (проверено живьём: страница открывается без 403, товары
     и количество в ней есть).
 
-    `items` — строки наряда: `[{"product_id": 10, "qty": 1, "name": "...", "pack_g": 1000}]`.
-    Артикул Ленты сервер ищет САМ по русскому имени (find → MCP) и берёт только точное
-    совпадение: положить соседнюю линейку в корзину человека хуже, чем не положить.
+    `items` — строки наряда: product_id, name, sku, qty, per, unit, pack_g, clicks,
+    capped и merged. capped сообщает, срезано ли число упаковок пределом наряда.
+    Подтверждённый артикул и фасовка читаются из базы; незнакомый товар ищется по имени.
+    Для старых телефонов единицы восстанавливаются по product_id и сопоставлению.
 
     Возвращает `{ok, url, matched: [product_id], missing: [product_id], why, note}`.
     Сейчас умеет только Лента: ВкусВилл и Ветку ссылку тоже дают, но их зовёт веб-экран
@@ -423,38 +463,132 @@ def cart_link(store_code: str, items: list[dict], lat: float | None = None,
                         else "ВкусВилл собирается по подтверждённым связям на веб-экране"),
                 "note": ""}
 
+    from app import purchase, service
+    from app.matcher.normalize import unit_from_name
+
     with_sku: list[tuple[int, float, str | None]] = []
     matched: list[int] = []
     missing: list[int] = []
     substituted: list[str] = []
+
+    def refuse(reason: str) -> dict:
+        ids = []
+        for row in wanted:
+            try:
+                if row.get("product_id") is not None:
+                    ids.append(int(row["product_id"]))
+            except (TypeError, ValueError, OverflowError):
+                continue
+        return {"ok": False, "url": "", "matched": [], "missing": ids, "why": reason, "note": ""}
+
     for item in wanted:
         product_id = item.get("product_id")
         name = " ".join(str(item.get("name") or "").split())
-        qty = float(item.get("qty") or 1) or 1.0
-        pack_g = item.get("pack_g")
+        qty = _link_number(item.get("qty")) if "qty" in item else 1.0
+        if qty is None:
+            return refuse(f"Неизвестно количество товара «{name}».")
+        pack_g = _link_number(item.get("pack_g"))
         if not name:
             if product_id is not None:
                 missing.append(int(product_id))
             continue
 
-        sku = None
-        # Поиск по витрине
-        answer = find("lenta", name, pack_g=pack_g, lat=lat, lon=lon, address=address)
-        best = (answer.get("found") or [{}])[0] if answer.get("found") else {}
-        if answer.get("ok") and best.get("sku") and str(best["sku"]).isdigit():
-            sku = str(best["sku"])
-        elif best.get("sku") and str(best["sku"]).isdigit():
-            # Умные замены (Smart Substitutes): марка совпала, фасовка не спорит, уверенность достаточна
-            if best.get("brand_match") and best.get("pack_match") is not False and float(best.get("confidence") or 0) >= 0.55:
+        product, mapping = _link_context(product_id)
+        old_sku = str(item.get("sku") or "").strip()
+        best = {}
+        sku = str((mapping or {}).get("sku") or "")
+        if sku and old_sku and sku != old_sku:
+            return refuse(f"Связь товара «{name}» изменилась. Обновите корзину.")
+        if not sku:
+            answer = find("lenta", name, pack_g=pack_g, lat=lat, lon=lon, address=address)
+            best = (answer.get("found") or [{}])[0] if answer.get("found") else {}
+            if answer.get("ok") and best.get("sku") and str(best["sku"]).isdigit():
                 sku = str(best["sku"])
-                sub_name = best.get("name", "")
-                substituted.append(f"{name[:25]} -> {sub_name[:25]}")
+            elif best.get("sku") and str(best["sku"]).isdigit():
+                if best.get("brand_match") and best.get("pack_match") is not False and float(best.get("confidence") or 0) >= 0.55:
+                    sku = str(best["sku"])
+                    sub_name = best.get("name", "")
+                    substituted.append(f"{name[:25]} -> {sub_name[:25]}")
+            if sku and old_sku and sku != old_sku:
+                return refuse(f"Артикул товара «{name}» изменился. Обновите корзину.")
 
         if not sku or not sku.isdigit():
             if product_id is not None:
                 missing.append(int(product_id))
             continue
-        with_sku.append((int(sku), qty, None))
+        shop_name = (mapping or {}).get("raw_name") or best.get("name") or name
+        shop_unit = (mapping or {}).get("unit") or best.get("unit")
+        if not shop_unit and old_sku == sku:
+            shop_unit = item.get("unit")
+        shop_unit = shop_unit or unit_from_name(shop_name)
+        if shop_unit not in (None, "pcs", "kg"):
+            return refuse(f"Неизвестна единица товара «{name}» в Ленте.")
+        sent_unit = item.get("unit")
+        if sent_unit and shop_unit and sent_unit != shop_unit:
+            return refuse(f"Единица товара «{name}» изменилась. Обновите корзину.")
+        shop_pack = _link_number((mapping or {}).get("weight_g") or best.get("pack_g"))
+        if old_sku == sku and pack_g and shop_pack and not math.isclose(pack_g, shop_pack, abs_tol=1e-6):
+            return refuse(f"Фасовка товара «{name}» изменилась. Обновите корзину.")
+        if not shop_pack and old_sku == sku:
+            shop_pack = pack_g
+
+        per = item.get("per") or None
+        if per not in (None, "pcs", "kg"):
+            return refuse(f"Неизвестна единица количества товара «{name}».")
+        if product and product.unit == "pcs" and shop_unit == "kg":
+            if service.volume_weight_conflict("pcs", "kg", product.weight_g, None, product.name, None):
+                return refuse(f"Для товара «{name}» объём нельзя перевести в вес без массы.")
+            if per is None and product.weight_g:
+                # Старый телефон получил qty уже в кг от cartplan._by_kilos.
+                per = "kg"
+        if per is None and product:
+            per = product.unit if product.unit in ("kg", "pcs") else None
+        if product and product.unit == "kg" and "qty" not in item:
+            return refuse(f"Неизвестен вес товара «{name}» в корзине.")
+        if per == "pcs" and shop_unit == "kg":
+            grams = _link_number(product.weight_g if product else None)
+            if not grams:
+                return refuse(f"Неизвестен вес штуки товара «{name}».")
+            qty, per = qty * grams / 1000, "kg"
+        for flag in ("capped", "merged"):
+            if flag in item and type(item[flag]) is not bool:
+                return refuse(f"Не удалось проверить количество товара «{name}».")
+        if item.get("capped") is True:
+            return refuse(f"Количество товара «{name}» ограничено нарядом. Проверьте его вручную.")
+
+        if per == "kg" and shop_unit != "kg":
+            if not shop_pack:
+                return refuse(f"Неизвестен вес упаковки товара «{name}».")
+            if service.volume_weight_conflict("kg", shop_unit, None, shop_pack, None, shop_name):
+                return refuse(f"Для товара «{name}» объём нельзя перевести в вес без массы.")
+            if (item.get("clicks") is None and product and product.unit == "kg"
+                    and _link_multiple_products(mapping)):
+                return refuse(f"Для товара «{name}» один артикул связан с несколькими товарами: "
+                              "число упаковок старого наряда неизвестно. Обновите приложение.")
+            minimum, _ = purchase.pieces(qty, shop_unit, shop_pack, per, limit=None)
+        else:
+            if per is None and (shop_unit == "kg" or not qty.is_integer()):
+                return refuse(f"Неизвестна единица количества товара «{name}».")
+            minimum, _ = purchase.pieces(qty, shop_unit, None, per or "pcs", limit=None)
+
+        count = minimum
+        if item.get("clicks") is not None and old_sku == sku:
+            clicks = _link_number(item.get("clicks"))
+            if clicks is None or not clicks.is_integer() or clicks > purchase.QTY_LIMIT:
+                return refuse(f"Неизвестно количество упаковок товара «{name}».")
+            if clicks < minimum:
+                return refuse(f"Количество товара «{name}» изменилось. Обновите корзину.")
+            if clicks > minimum and item.get("merged") is not True:
+                return refuse(f"Число упаковок товара «{name}» не совпадает с нарядом. Обновите корзину.")
+            if (clicks == purchase.QTY_LIMIT and item.get("capped") is None
+                    and (item.get("merged") is True or per == "kg")):
+                return refuse(f"Неизвестно, ограничено ли количество товара «{name}» 30 упаковками. Обновите корзину.")
+            count = int(clicks)
+        elif minimum > purchase.QTY_LIMIT:
+            return refuse(f"Количество товара «{name}» превышает предел наряда. Проверьте его вручную.")
+
+        with_sku.append((int(sku), qty, "kg") if per == "kg" and shop_unit == "kg"
+                        else (int(sku), float(count), None))
         if product_id is not None:
             matched.append(int(product_id))
 
@@ -464,18 +598,26 @@ def cart_link(store_code: str, items: list[dict], lat: float | None = None,
 
     from app.connectors import lenta as lenta_connector
 
+    if len(with_sku) > lenta_connector.CART_LIMIT or len({row[0] for row in with_sku}) != len(with_sku):
+        return refuse("Не удалось однозначно собрать все позиции в одну ссылку.")
+
     location = configured_location("lenta")
     if address or lat is not None or lon is not None:
         location = Location(address=address, latitude=lat, longitude=lon)
     try:
-        url = lenta_connector.cart_link(with_sku, location)
+        if any(unit == "kg" for _, _, unit in with_sku):
+            url = lenta_connector.cart_link(with_sku, location, strict=True)
+        else:
+            url = lenta_connector.cart_link(with_sku, location)
     except Exception as exc:  # noqa: BLE001 — сеть не ответила: это причина, не падение
         log.warning("storefind: ссылку на корзину Ленты собрать не удалось: %s", exc)
         return {"ok": False, "url": "", "matched": matched, "missing": missing,
                 "why": f"сеть не ответила ({type(exc).__name__})", "note": ""}
     if not url:
         return {"ok": False, "url": "", "matched": matched, "missing": missing,
-                "why": "сеть не дала ссылку на корзину", "note": ""}
+                "why": ("не удалось подтвердить порцию или допустимое количество весового товара"
+                        if any(unit == "kg" for _, _, unit in with_sku)
+                        else "сеть не дала ссылку на корзину"), "note": ""}
     note_parts = []
     if substituted:
         note_parts.append(f"подобраны аналоги: {', '.join(substituted)}")

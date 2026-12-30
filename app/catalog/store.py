@@ -974,7 +974,11 @@ def upsert_products(chain: str, products: Iterable[ChainProduct], seen_at: str |
                 added += 1
                 continue
             same_name = row["name"] == p.name
-            weight = row["weight_g"] if same_name and p.weight_g is None else p.weight_g
+            # В полной карточке весового товара Ленты неизвестная порция отменяет
+            # старую оценку по тексту, куда могли попасть миллилитры. Короткая
+            # отметка seen_only уже обработана выше и ничего не сбрасывает.
+            keep_weight = same_name and p.weight_g is None and not (chain == "lenta" and p.unit == "kg")
+            weight = row["weight_g"] if keep_weight else p.weight_g
             category = row["category"] if same_name and not p.category else p.category
             changed = (not same_name or row["weight_g"] != weight or row["category"] != category
                        or bool(p.barcode and row["barcode"] != p.barcode))

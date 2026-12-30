@@ -629,6 +629,9 @@ def prepare(code: str, basket: dict, stamp: str, *, again: bool = False) -> Row:
               stamp=stamp)
     plan = cartplan.build(code, _lines(code, row.basket_id), force=True)
     row.planned, row.unknown = len(plan.lines), list(plan.unknown)[:LIST_LIMIT]
+    if plan.incompatible:
+        row.state, row.note = CANT, plan.note
+        return row
 
     ability = store_accounts.ABILITIES.get(code)
     if row.road == PHONE or (row.road != LINK and
@@ -867,6 +870,9 @@ def _by_link(row: Row) -> Row:
     lines = _lines(row.code, row.basket_id)
     plan = cartplan.build(row.code, lines, force=True)
     out = replace(row, planned=len(plan.lines), unknown=list(plan.unknown)[:LIST_LIMIT])
+    if plan.incompatible:
+        out.state, out.note, out.link = CANT, plan.note, None
+        return out
     got = handover.for_store(row.code, lines)
     if not got.link:
         out.state = FAILED
@@ -925,7 +931,7 @@ def _by_cart(phone: str, row: Row, again: bool) -> Row:
                   changes=list(plan.changes)[:LIST_LIMIT], now="кладу в корзину")
     save(out)
     if not plan.lines:
-        out.state = FAILED if plan.gone else EMPTY
+        out.state = CANT if plan.incompatible else FAILED if plan.gone else EMPTY
         out.note = plan.note or "Класть в корзину нечего."
         return out
 

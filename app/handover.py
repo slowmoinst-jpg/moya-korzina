@@ -155,6 +155,7 @@ class Handover:
     link: str | None = None
     items: list[HandoverItem] = field(default_factory=list)
     note: str = ""
+    reason: str = ""
 
     @property
     def ready(self) -> bool:
@@ -205,6 +206,10 @@ def _items(store_code: str, lines, with_urls: bool) -> list[HandoverItem]:
     for line in lines or []:
         product_id = getattr(line, "product_id", None)
         mapping = repo.confirmed_mapping(product_id, store.id) if (store and product_id) else None
+        unit = getattr(line, "unit", None)
+        if unit not in ("kg", "pcs"):
+            product = repo.get_product(product_id) if product_id else None
+            unit = product.unit if product else None
         # У BasketLine поле называется name (см. app/models.py). Обращение к
         # product_name возвращало None всегда, и имя подставлялось из сопоставления;
         # там, где сопоставления нет — у Пятёрочки и Самоката, — получалось «—»,
@@ -217,11 +222,39 @@ def _items(store_code: str, lines, with_urls: bool) -> list[HandoverItem]:
         out.append(HandoverItem(
             name=name,
             qty=float(getattr(line, "qty", 1) or 1),
-            unit=(mapping or {}).get("unit"),
+            unit=unit,
             price=getattr(line, "price", None),
             url=url,
         ))
     return out
+
+
+def _volume_conflicts(store_code: str, lines) -> list[str]:
+    """Те же несовместимые единицы, из-за которых cart_link не создаёт ссылку."""
+    from app import service
+
+    store = repo.get_store(store_code)
+    if not store:
+        return []
+    names = []
+    for line in lines or []:
+        product_id = getattr(line, "product_id", None)
+        mapping = repo.confirmed_mapping(product_id, store.id) if product_id else None
+        sku = (mapping or {}).get("sku")
+        if not sku or not str(sku).isdigit():
+            continue
+        product = repo.get_product(product_id) if product_id else None
+        per = "kg" if product and service.is_weighed(product.id, product.unit, product.name) else "pcs"
+        shop_unit = ((mapping or {}).get("unit") or "").lower() or None
+        if service.volume_weight_conflict(per, shop_unit,
+                                          product.weight_g if product else None,
+                                          (mapping or {}).get("weight_g"),
+                                          product.name if product else None,
+                                          (mapping or {}).get("raw_name")):
+            name = (getattr(line, "name", None) or getattr(line, "product_name", None)
+                    or (product.name if product else None) or "товар")
+            names.append(name)
+    return names
 
 
 def for_store(store_code: str, lines) -> Handover:
@@ -247,6 +280,12 @@ def for_store(store_code: str, lines) -> Handover:
             kind = result.kind = LIST
             result.note = ("Ссылку на корзину получить не вышло — вот список позиций, "
                            "соберите их в приложении магазина.")
+            conflicts = _volume_conflicts(store_code, lines)
+            if conflicts:
+                names = ", ".join(f"«{name}»" for name in conflicts)
+                result.reason = (f"Для {names} указан объём. Чтобы рассчитать вес, "
+                                 "проверьте массу упаковки в магазине.")
+                result.note = f"{result.note} {result.reason}"
 
     result.items = _items(store_code, lines, with_urls=(kind in (ITEMS, SEARCH)))
     return result
@@ -261,4 +300,4 @@ def as_text(handover: Handover) -> str:
         qty = f"{item.qty:g}"
         unit = " кг" if item.unit == "kg" else " шт"
         rows.append(f"— {item.name} · {qty}{unit}")
-    return "\n".join([head, *rows])
+    return "\n".join([head, *rows, *([handover.reason] if handover.reason else [])])

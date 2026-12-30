@@ -1,4 +1,5 @@
 import { NBSP, num, plural, qtyLabel, where, wholeText } from '../../src/shared/format';
+import { packLabel } from '../../src/shared/packSize';
 import type { BasketItem, Store, StoreBreakdown, Variant } from '../../src/types';
 import type { ClientBoard, WorkspaceSnapshot } from '../types';
 import { usablePrice, type BasketItemView } from '../engine';
@@ -11,11 +12,14 @@ export function productLineName(name: string): string {
 
 // Сумма строки относится ко всему количеству. Развес в целых упаковках
 // показывается отдельно в примечании расчёта linePrice.
-export function chargedQuantity(item: Pick<BasketItemView, 'unit' | 'qty' | 'weight_g'>): string {
+export function chargedQuantity(
+  item: Pick<BasketItemView, 'unit' | 'qty' | 'weight_g' | 'sourceName'> & {name?: string},
+  offerName?: string | null,
+): string {
   if (item.unit === 'kg') return qtyLabel(item.qty, item.unit);
   const count = Math.max(1, Math.ceil(item.qty - 1e-9));
-  if (!item.weight_g || item.weight_g <= 0) return qtyLabel(count, item.unit);
-  const pack = item.weight_g >= 1000 ? `${num(item.weight_g / 1000)} кг` : `${num(item.weight_g)} г`;
+  const pack = packLabel(item.weight_g, item.name, item.sourceName, offerName);
+  if (!pack) return qtyLabel(count, item.unit);
   return count > 1 ? `${num(count)} × ${pack}` : pack;
 }
 
